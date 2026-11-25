@@ -1,0 +1,6 @@
+{
+  "name": "Offline YouTube",
+  "description": "Minimalist offline video and audio library with custom playlists, batch downloads, and overnight scheduling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

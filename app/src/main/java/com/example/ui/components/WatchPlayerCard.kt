@@ -1,0 +1,752 @@
+package com.example.ui.components
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.view.LayoutInflater
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.data.model.MediaItemEntity
+import com.example.data.model.YouTubeFeedClip
+import com.example.ui.theme.LocalExtendedColors
+
+@OptIn(UnstableApi::class)
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun WatchPlayerCard(
+    clip: YouTubeFeedClip,
+    savedEntity: MediaItemEntity?,
+    onBookmarkToggle: () -> Unit,
+    onDownloadVideo: () -> Unit,
+    onDownloadAudio: () -> Unit,
+    onScheduleOvernight: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onPlayOffline: (MediaItemEntity) -> Unit,
+    onStreamCaptured: (String, String) -> Unit = { _, _ -> },
+    isResolvingStream: Boolean = false,
+    streamUserAgent: String? = null,
+    streamCookieHeader: String? = null,
+    streamBlockReason: String? = null,
+    streamRequiresSignIn: Boolean = false,
+    autoPlayNonce: Long = 0L,
+    onRequestResolveStream: () -> Unit = {},
+    onOpenYouTubeSignIn: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val extendedColors = LocalExtendedColors.current
+    val isBookmarked = savedEntity?.isBookmarkedForDownload == true
+    val isDownloaded = savedEntity?.isOfflineVideoAvailable == true
+    val isAudioDownloaded = savedEntity?.isOfflineAudioAvailable == true
+    val activeDirectStream = if (!clip.youtubeVideoId.isNullOrBlank()) {
+        clip.directStreamUrl
+    } else {
+        clip.directStreamUrl ?: savedEntity?.directStreamUrl
+    }
+
+    var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
+    var exoError by remember(clip.id, activeDirectStream) { mutableStateOf(false) }
+    var webError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
+    var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
+
+    LaunchedEffect(clip.id, autoPlayNonce) {
+        if (autoPlayNonce > 0L && !isDownloaded) {
+            playerStarted = true
+        }
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp
+    ) {
+        Column {
+            // 16:9 Player Frame (Thumbnail preview until Play tapped; then ExoPlayer or WebView)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    !playerStarted -> {
+                        if (!clip.thumbnailUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = clip.thumbnailUrl,
+                                contentDescription = clip.title,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.35f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                onClick = {
+                                    if (isDownloaded && savedEntity != null) {
+                                        onPlayOffline(savedEntity)
+                                    } else {
+                                        playerStarted = true
+                                        onRequestResolveStream()
+                                    }
+                                },
+                                shape = androidx.compose.foundation.shape.CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .size(60.dp)
+                                    .testTag("watch_card_play_trigger")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isDownloaded) "Play offline" else "Watch clip",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    isDownloaded && savedEntity != null && (exoError || webError) -> {
+                        AsyncImage(
+                            model = clip.thumbnailUrl,
+                            contentDescription = clip.title,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        Button(
+                            onClick = { onPlayOffline(savedEntity) },
+                            modifier = Modifier.testTag("play_offline_fallback_button")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Play Offline Copy")
+                        }
+                    }
+
+                    isResolvingStream && activeDirectStream.isNullOrBlank() -> {
+                        if (!clip.thumbnailUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = clip.thumbnailUrl,
+                                contentDescription = clip.title,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.6f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(36.dp)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = "Loading video stream...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                            }
+                        }
+                    }
+
+                    !activeDirectStream.isNullOrBlank() && !exoError -> {
+                        val inlinePlayer = remember(clip.id, activeDirectStream, streamUserAgent, streamCookieHeader) {
+                            val streamHost = runCatching { Uri.parse(activeDirectStream).host.orEmpty() }.getOrDefault("")
+                            val sendCookie = !streamCookieHeader.isNullOrBlank() &&
+                                (streamHost.equals("youtube.com", true) || streamHost.endsWith(".youtube.com", true))
+                            val isHlsStream = activeDirectStream.contains(".m3u8", ignoreCase = true) ||
+                                activeDirectStream.contains("hls_playlist", ignoreCase = true)
+                            val httpFactory = DefaultHttpDataSource.Factory()
+                                .setAllowCrossProtocolRedirects(true)
+                                .apply {
+                                    if (!streamUserAgent.isNullOrBlank()) {
+                                        setUserAgent(streamUserAgent)
+                                    }
+                                    if (sendCookie) {
+                                        setDefaultRequestProperties(mapOf("Cookie" to streamCookieHeader!!))
+                                    }
+                                }
+                            val mediaItem = MediaItem.Builder()
+                                .setUri(activeDirectStream)
+                                .apply {
+                                    if (isHlsStream) {
+                                        setMimeType(MimeTypes.APPLICATION_M3U8)
+                                    }
+                                }
+                                .build()
+                            ExoPlayer.Builder(context)
+                                .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+                                .build()
+                                .apply {
+                                    addListener(object : Player.Listener {
+                                        override fun onPlayerError(error: PlaybackException) {
+                                            exoError = true
+                                        }
+                                    })
+                                    setMediaItem(mediaItem)
+                                    prepare()
+                                    playWhenReady = true
+                                }
+                        }
+
+                        DisposableEffect(inlinePlayer) {
+                            onDispose {
+                                inlinePlayer.release()
+                            }
+                        }
+
+                        AndroidView(
+                            factory = { ctx ->
+                                (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    player = inlinePlayer
+                                    useController = true
+                                }
+                            },
+                            update = { view ->
+                                if (view.player !== inlinePlayer) {
+                                    view.player = inlinePlayer
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    streamBlockReason != null && !forceWebPlayer -> {
+                        if (!clip.thumbnailUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = clip.thumbnailUrl,
+                                contentDescription = clip.title,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.80f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(14.dp)
+                            ) {
+                                Text(
+                                    text = streamBlockReason,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (streamRequiresSignIn) {
+                                        Button(
+                                            onClick = onOpenYouTubeSignIn,
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("watch_card_signin_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.AccountCircle,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Sign in to YouTube")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { forceWebPlayer = true },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("watch_card_try_web_button")
+                                    ) {
+                                        Text("Try Web Player")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(clip.sourceUrl))
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Open Link")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    !webError -> {
+                        val targetEmbed = clip.embedUrl
+                        val youtubeWatchUrl = clip.youtubeVideoId?.let {
+                            "https://m.youtube.com/watch?v=$it"
+                        }
+                        val webViewKey = "${clip.id}_${youtubeWatchUrl ?: targetEmbed ?: clip.sourceUrl}"
+                        var capturedOnce by remember(webViewKey) { mutableStateOf(false) }
+
+                        val webView = remember(webViewKey) {
+                            runCatching {
+                                WebView(context).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    val cookieManager = CookieManager.getInstance()
+                                    cookieManager.setAcceptCookie(true)
+                                    cookieManager.setAcceptThirdPartyCookies(this, true)
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.mediaPlaybackRequiresUserGesture = false
+                                    settings.cacheMode = WebSettings.LOAD_DEFAULT
+                                    settings.userAgentString =
+                                        "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                    webChromeClient = WebChromeClient()
+                                    webViewClient = object : WebViewClient() {
+                                        override fun onLoadResource(view: WebView?, url: String?) {
+                                            super.onLoadResource(view, url)
+                                            if (!capturedOnce && !url.isNullOrBlank()) {
+                                                val clean = url.lowercase().substringBefore('?').substringBefore('#')
+                                                val isCaptureTarget = (clean.endsWith(".mp4") ||
+                                                    clean.endsWith(".m4a") ||
+                                                    clean.endsWith(".mp3") ||
+                                                    clean.endsWith(".webm")) &&
+                                                    !url.contains("googlevideo.com", ignoreCase = true)
+                                                if (isCaptureTarget) {
+                                                    capturedOnce = true
+                                                    onStreamCaptured(clip.id, url)
+                                                }
+                                            }
+                                        }
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?
+                                        ) {
+                                            if (request?.isForMainFrame == true) {
+                                                webError = true
+                                            }
+                                        }
+
+                                        override fun onRenderProcessGone(
+                                            view: WebView?,
+                                            detail: android.webkit.RenderProcessGoneDetail?
+                                        ): Boolean {
+                                            webError = true
+                                            return true
+                                        }
+                                    }
+
+                                    when {
+                                        youtubeWatchUrl != null -> {
+                                            loadUrl(youtubeWatchUrl)
+                                        }
+                                        !targetEmbed.isNullOrBlank() -> {
+                                            val embedHtml = """
+                                                <!DOCTYPE html>
+                                                <html>
+                                                  <body style="margin:0;padding:0;background:#0B0C0E;overflow:hidden;">
+                                                    <iframe
+                                                      width="100%"
+                                                      height="100%"
+                                                      style="position:fixed;top:0;left:0;width:100%;height:100%;border:0;"
+                                                      src="$targetEmbed"
+                                                      referrerpolicy="strict-origin-when-cross-origin"
+                                                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                                                      allowfullscreen>
+                                                    </iframe>
+                                                  </body>
+                                                </html>
+                                            """.trimIndent()
+                                            val baseOrigin = when {
+                                                targetEmbed.contains("vimeo.com") -> "https://player.vimeo.com"
+                                                else -> "https://${context.packageName}/"
+                                            }
+                                            loadDataWithBaseURL(baseOrigin, embedHtml, "text/html", "utf-8", null)
+                                        }
+                                        else -> {
+                                            loadUrl(clip.sourceUrl)
+                                        }
+                                    }
+                                }
+                            }.getOrNull()
+                        }
+
+                        if (webView == null) {
+                            LaunchedEffect(webViewKey) {
+                                webError = true
+                            }
+                        } else {
+                            DisposableEffect(webViewKey) {
+                                onDispose {
+                                    webView.stopLoading()
+                                    webView.destroy()
+                                }
+                            }
+
+                            AndroidView(
+                                factory = { webView },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    else -> {
+                        AsyncImage(
+                            model = clip.thumbnailUrl,
+                            contentDescription = clip.title,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.72f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.WifiOff,
+                                    contentDescription = "Offline",
+                                    tint = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "Online stream unavailable",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (savedEntity != null && isDownloaded) {
+                                        Button(
+                                            onClick = { onPlayOffline(savedEntity) },
+                                            modifier = Modifier.height(48.dp)
+                                        ) {
+                                            Text("Play Offline Copy")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            exoError = false
+                                            webError = false
+                                            forceWebPlayer = false
+                                            onRequestResolveStream()
+                                        },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("watch_card_retry_button")
+                                    ) {
+                                        Text("Retry")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(clip.sourceUrl))
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Open Link")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Metadata + Quick Action Pills
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = clip.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = clip.platformName.uppercase(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = clip.channelName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (isDownloaded || isAudioDownloaded || !activeDirectStream.isNullOrBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = extendedColors.offlineReady.copy(alpha = 0.14f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = "Ready",
+                                    tint = extendedColors.offlineReady,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = when {
+                                        isDownloaded -> "OFFLINE"
+                                        isAudioDownloaded -> "MP3/AUDIO"
+                                        else -> "STREAM READY"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extendedColors.offlineReady
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Quick Access Buttons Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuickActionPill(
+                        icon = if (isDownloaded) Icons.Rounded.PlayArrow else Icons.Rounded.Download,
+                        label = if (isDownloaded) "Watch Offline" else "Save Video",
+                        highlighted = true,
+                        onClick = {
+                            if (isDownloaded && savedEntity != null) {
+                                onPlayOffline(savedEntity)
+                            } else {
+                                onDownloadVideo()
+                            }
+                        },
+                        testTag = "quick_save_video_button"
+                    )
+
+                    QuickActionPill(
+                        icon = Icons.Rounded.Headphones,
+                        label = if (isAudioDownloaded) "Listen Audio" else "MP3 / Audio",
+                        highlighted = false,
+                        onClick = onDownloadAudio,
+                        testTag = "quick_save_audio_button"
+                    )
+
+                    QuickActionPill(
+                        icon = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                        label = if (isBookmarked) "Bookmarked" else "Bookmark",
+                        highlighted = isBookmarked,
+                        onClick = onBookmarkToggle,
+                        testTag = "quick_bookmark_button"
+                    )
+
+                    QuickActionPill(
+                        icon = Icons.Rounded.Bedtime,
+                        label = "Overnight",
+                        highlighted = false,
+                        onClick = onScheduleOvernight,
+                        testTag = "quick_overnight_button"
+                    )
+
+                    QuickActionPill(
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        label = "Playlist",
+                        highlighted = false,
+                        onClick = onAddToPlaylist,
+                        testTag = "quick_playlist_button"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickActionPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    val containerColor = if (highlighted) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+    val contentColor = if (highlighted) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        modifier = Modifier
+            .height(48.dp)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = contentColor
+            )
+        }
+    }
+}

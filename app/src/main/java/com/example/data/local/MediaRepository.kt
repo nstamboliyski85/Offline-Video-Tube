@@ -1,0 +1,351 @@
+package com.example.data.local
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.data.model.DownloadMediaType
+import com.example.data.model.DownloadStatus
+import com.example.data.model.ExtractionStatus
+import com.example.data.model.FolderEntity
+import com.example.data.model.FolderMediaCrossRef
+import com.example.data.model.FolderWithContent
+import com.example.data.model.MediaItemEntity
+import com.example.data.model.PlaylistEntity
+import com.example.data.model.PlaylistMediaCrossRef
+import com.example.data.model.PlaylistWithItems
+import com.example.data.model.YouTubeFeedClip
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+class MediaRepository(
+    private val context: Context,
+    private val dao: MediaDao
+) {
+    val allMedia: Flow<List<MediaItemEntity>> = dao.observeAllMedia()
+    val watchedClips: Flow<List<MediaItemEntity>> = dao.observeWatchedClips()
+    val offlineVideos: Flow<List<MediaItemEntity>> = dao.observeOfflineVideos()
+    val offlineAudio: Flow<List<MediaItemEntity>> = dao.observeOfflineAudio()
+    val queueAndBookmarks: Flow<List<MediaItemEntity>> = dao.observeQueueAndBookmarks()
+    val playlistsWithItems: Flow<List<PlaylistWithItems>> = dao.observePlaylistsWithItems()
+    val foldersWithContent: Flow<List<FolderWithContent>> = dao.observeFoldersWithContent()
+
+    fun observeOrderedPlaylistItems(playlistId: Long): Flow<List<MediaItemEntity>> =
+        dao.observePlaylistItemsOrdered(playlistId)
+
+    fun observeOrderedFolderItems(folderId: Long): Flow<List<MediaItemEntity>> =
+        dao.observeFolderItemsOrdered(folderId)
+
+    suspend fun saveOrMarkWatched(clip: YouTubeFeedClip): MediaItemEntity {
+        val existing = dao.getMediaById(clip.id)
+        val now = System.currentTimeMillis()
+        val persistedDirectUrl = if (!clip.youtubeVideoId.isNullOrBlank()) {
+            null
+        } else {
+            clip.directStreamUrl ?: existing?.directStreamUrl
+        }
+        val updated = existing?.copy(
+            title = clip.title.ifBlank { existing.title },
+            channelName = clip.channelName.ifBlank { existing.channelName },
+            directStreamUrl = persistedDirectUrl,
+            embedUrl = clip.embedUrl ?: existing.embedUrl,
+            platformName = clip.platformName.ifBlank { existing.platformName },
+            thumbnailUrl = clip.thumbnailUrl ?: existing.thumbnailUrl,
+            durationSeconds = if (clip.durationSeconds > 0L) clip.durationSeconds else existing.durationSeconds,
+            watchedAt = now
+        ) ?: MediaItemEntity(
+            id = clip.id,
+            title = clip.title,
+            channelName = clip.channelName,
+            sourceUrl = clip.sourceUrl,
+            directStreamUrl = persistedDirectUrl,
+            embedUrl = clip.embedUrl,
+            platformName = clip.platformName,
+            youtubeVideoId = clip.youtubeVideoId,
+            thumbnailUrl = clip.thumbnailUrl,
+            durationSeconds = clip.durationSeconds,
+            watchedAt = now
+        )
+        dao.upsertMedia(updated)
+        return updated
+    }
+
+    suspend fun toggleBookmark(clip: YouTubeFeedClip): Boolean {
+        val existing = dao.getMediaById(clip.id)
+        if (existing == null) {
+            dao.upsertMedia(
+                MediaItemEntity(
+                    id = clip.id,
+                    title = clip.title,
+                    channelName = clip.channelName,
+                    sourceUrl = clip.sourceUrl,
+                    directStreamUrl = clip.directStreamUrl,
+                    embedUrl = clip.embedUrl,
+                    platformName = clip.platformName,
+                    youtubeVideoId = clip.youtubeVideoId,
+                    thumbnailUrl = clip.thumbnailUrl,
+                    durationSeconds = clip.durationSeconds,
+                    isBookmarkedForDownload = true
+                )
+            )
+            return true
+        }
+        val next = !existing.isBookmarkedForDownload
+        dao.setBookmarked(existing.id, next)
+        return next
+    }
+
+    suspend fun toggleBookmarkById(id: String) {
+        val existing = dao.getMediaById(id) ?: return
+        dao.setBookmarked(id, !existing.isBookmarkedForDownload)
+    }
+
+    suspend fun updateCapturedStreamUrl(id: String, streamUrl: String) {
+        dao.updateDirectStreamUrl(id, streamUrl)
+    }
+
+    suspend fun prepareForDownload(
+        clip: YouTubeFeedClip,
+        downloadType: DownloadMediaType,
+        scheduledTimeMillis: Long?
+    ): MediaItemEntity {
+        val existing = dao.getMediaById(clip.id)
+        val status = if (scheduledTimeMillis != null) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED
+        val persistedDirectUrl = if (!clip.youtubeVideoId.isNullOrBlank()) {
+            null
+        } else {
+            clip.directStreamUrl ?: existing?.directStreamUrl
+        }
+        val entity = (existing ?: MediaItemEntity(
+            id = clip.id,
+            title = clip.title,
+            channelName = clip.channelName,
+            sourceUrl = clip.sourceUrl,
+            directStreamUrl = persistedDirectUrl,
+            embedUrl = clip.embedUrl,
+            platformName = clip.platformName,
+            youtubeVideoId = clip.youtubeVideoId,
+            thumbnailUrl = clip.thumbnailUrl,
+            durationSeconds = clip.durationSeconds
+        )).copy(
+            directStreamUrl = persistedDirectUrl,
+            embedUrl = clip.embedUrl ?: existing?.embedUrl,
+            downloadStatus = status,
+            downloadType = downloadType,
+            scheduledTimeMillis = scheduledTimeMillis,
+            isBookmarkedForDownload = if (scheduledTimeMillis != null) true else (existing?.isBookmarkedForDownload ?: false),
+            errorMessage = null
+        )
+        dao.upsertMedia(entity)
+        return entity
+    }
+
+    suspend fun updateDownloadQueueState(
+        id: String,
+        status: DownloadStatus,
+        downloadType: DownloadMediaType,
+        scheduledTimeMillis: Long?
+    ) {
+        dao.updateDownloadQueueState(
+            id = id,
+            status = status,
+            downloadType = downloadType,
+            scheduledTimeMillis = scheduledTimeMillis,
+            errorMessage = null
+        )
+    }
+
+    suspend fun updateAudioExtraction(
+        id: String,
+        status: ExtractionStatus,
+        progress: Int,
+        localAudioPath: String?,
+        bitrateKbps: Int,
+        errorMessage: String? = null
+    ) {
+        dao.updateAudioExtraction(id, status, progress, localAudioPath, bitrateKbps, errorMessage)
+    }
+
+    suspend fun updatePlaybackPosition(id: String, positionMs: Long) {
+        dao.updatePlaybackPosition(id, positionMs)
+    }
+
+    suspend fun getMediaById(id: String): MediaItemEntity? = dao.getMediaById(id)
+
+    suspend fun deleteOfflineMedia(id: String) = withContext(Dispatchers.IO) {
+        val item = dao.getMediaById(id) ?: return@withContext
+        item.localVideoPath?.let { File(it).takeIf(File::exists)?.delete() }
+        item.localAudioPath?.let { File(it).takeIf(File::exists)?.delete() }
+        dao.deleteMediaById(id)
+    }
+
+    suspend fun importLocalMediaUri(uri: Uri): MediaItemEntity = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri).orEmpty()
+        var displayName = "Imported Clip"
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    displayName = cursor.getString(idx) ?: displayName
+                }
+            }
+        }
+
+        val isAudio = mime.startsWith("audio/") ||
+            displayName.endsWith(".mp3", true) ||
+            displayName.endsWith(".m4a", true)
+        val ext = displayName.substringAfterLast('.', if (isAudio) "m4a" else "mp4")
+        val id = "local_${UUID.randomUUID().toString().take(8)}"
+        val targetDir = File(context.filesDir, if (isAudio) "offline_audio" else "offline_videos").apply { mkdirs() }
+        val targetFile = File(targetDir, "$id.$ext")
+
+        resolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(targetFile).use { output ->
+                input.copyTo(output)
+            }
+        } ?: error("Cannot read selected file")
+
+        val entity = MediaItemEntity(
+            id = id,
+            title = displayName.substringBeforeLast('.').ifBlank { displayName },
+            channelName = "Imported Device Media",
+            sourceUrl = uri.toString(),
+            watchedAt = System.currentTimeMillis(),
+            downloadStatus = DownloadStatus.COMPLETED,
+            downloadType = if (isAudio) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
+            downloadProgress = 100,
+            downloadedBytes = targetFile.length(),
+            totalBytes = targetFile.length(),
+            localVideoPath = if (!isAudio) targetFile.absolutePath else null,
+            localAudioPath = if (isAudio) targetFile.absolutePath else null,
+            audioExtractionStatus = if (isAudio) ExtractionStatus.COMPLETED else ExtractionStatus.NONE
+        )
+        dao.upsertMedia(entity)
+        entity
+    }
+
+    // Custom Folders
+    suspend fun createFolder(
+        name: String,
+        description: String = "",
+        iconKey: String = "folder"
+    ): Long {
+        return dao.insertFolder(
+            FolderEntity(
+                name = name.trim(),
+                description = description.trim(),
+                iconKey = iconKey.ifBlank { "folder" }
+            )
+        )
+    }
+
+    suspend fun renameFolder(
+        folderId: Long,
+        name: String,
+        description: String = "",
+        iconKey: String = "folder"
+    ) {
+        dao.updateFolder(
+            folderId = folderId,
+            name = name.trim(),
+            description = description.trim(),
+            iconKey = iconKey.ifBlank { "folder" }
+        )
+    }
+
+    suspend fun deleteFolder(folderId: Long) {
+        dao.deleteFolder(folderId)
+    }
+
+    suspend fun addMediaToFolder(folderId: Long, mediaId: String) {
+        val nextSortOrder = dao.getMaxFolderSortOrder(folderId) + 1
+        dao.addMediaToFolder(
+            FolderMediaCrossRef(
+                folderId = folderId,
+                mediaId = mediaId,
+                sortOrder = nextSortOrder
+            )
+        )
+    }
+
+    suspend fun removeMediaFromFolder(folderId: Long, mediaId: String) {
+        dao.removeMediaFromFolder(folderId, mediaId)
+    }
+
+    suspend fun moveMediaOrderInFolder(folderId: Long, mediaId: String, moveUp: Boolean) {
+        val refs = dao.getFolderCrossRefs(folderId).toMutableList()
+        val index = refs.indexOfFirst { it.mediaId == mediaId }
+        if (index < 0) return
+        val targetIndex = if (moveUp) index - 1 else index + 1
+        if (targetIndex !in refs.indices) return
+        val moved = refs.removeAt(index)
+        refs.add(targetIndex, moved)
+        refs.forEachIndexed { idx, ref ->
+            dao.updateFolderItemSortOrder(folderId, ref.mediaId, idx)
+        }
+    }
+
+    // Playlists
+    suspend fun createPlaylist(
+        name: String,
+        description: String = "",
+        folderId: Long? = null
+    ): Long {
+        return dao.insertPlaylist(
+            PlaylistEntity(
+                name = name.trim(),
+                description = description.trim(),
+                folderId = folderId
+            )
+        )
+    }
+
+    suspend fun renamePlaylist(
+        playlistId: Long,
+        name: String,
+        description: String = "",
+        folderId: Long? = null
+    ) {
+        dao.updatePlaylist(playlistId, name.trim(), description.trim(), folderId)
+    }
+
+    suspend fun movePlaylistToFolder(playlistId: Long, folderId: Long?) {
+        dao.movePlaylistToFolder(playlistId, folderId)
+    }
+
+    suspend fun deletePlaylist(playlistId: Long) {
+        dao.deletePlaylist(playlistId)
+    }
+
+    suspend fun addMediaToPlaylist(playlistId: Long, mediaId: String) {
+        val nextSortOrder = dao.getMaxPlaylistSortOrder(playlistId) + 1
+        dao.addMediaToPlaylist(
+            PlaylistMediaCrossRef(
+                playlistId = playlistId,
+                mediaId = mediaId,
+                sortOrder = nextSortOrder
+            )
+        )
+    }
+
+    suspend fun removeMediaFromPlaylist(playlistId: Long, mediaId: String) {
+        dao.removeMediaFromPlaylist(playlistId, mediaId)
+    }
+
+    suspend fun moveMediaOrderInPlaylist(playlistId: Long, mediaId: String, moveUp: Boolean) {
+        val refs = dao.getPlaylistCrossRefs(playlistId).toMutableList()
+        val index = refs.indexOfFirst { it.mediaId == mediaId }
+        if (index < 0) return
+        val targetIndex = if (moveUp) index - 1 else index + 1
+        if (targetIndex !in refs.indices) return
+        val moved = refs.removeAt(index)
+        refs.add(targetIndex, moved)
+        refs.forEachIndexed { idx, ref ->
+            dao.updatePlaylistItemSortOrder(playlistId, ref.mediaId, idx)
+        }
+    }
+}

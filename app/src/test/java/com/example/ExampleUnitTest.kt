@@ -1,0 +1,101 @@
+package com.example
+
+import com.example.data.remote.YouTubeFeedService
+import com.example.ui.util.formatBytes
+import com.example.ui.util.formatDurationSeconds
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ExampleUnitTest {
+
+    private val feedService = YouTubeFeedService()
+
+    @Test
+    fun extractYouTubeId_handlesStandardShortAndShortsUrls() {
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("https://youtu.be/dQw4w9WgXcQ?t=12"))
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("https://youtube.com/shorts/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("dQw4w9WgXcQ"))
+        assertNull(feedService.extractYouTubeId("not-a-valid-video"))
+    }
+
+    @Test
+    fun isDirectMediaUrl_detectsVideoAudioAndHlsUrls() {
+        assertTrue(feedService.isDirectMediaUrl("https://example.com/media/clip.mp4"))
+        assertTrue(feedService.isDirectMediaUrl("https://example.com/audio/track.mp3?token=abc"))
+        assertTrue(feedService.isDirectMediaUrl("https://cdn.example.org/stream/playlist.m3u8"))
+        assertTrue(feedService.isDirectMediaUrl("https://example.com/podcast/ep1.m4a"))
+        assertFalse(feedService.isDirectMediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertFalse(feedService.isDirectMediaUrl("https://vimeo.com/76979871"))
+    }
+
+    @Test
+    fun looksLikeUrl_and_normalizeUrl_handleMultiplePlatforms() {
+        assertTrue(feedService.looksLikeUrl("vimeo.com/76979871"))
+        assertTrue(feedService.looksLikeUrl("https://archive.org/details/BigBuckBunny_328"))
+        assertFalse(feedService.looksLikeUrl("lofi study music"))
+        assertEquals("https://vimeo.com/76979871", feedService.normalizeUrl("vimeo.com/76979871"))
+        assertEquals("https://example.com/a.mp3", feedService.normalizeUrl("https://example.com/a.mp3"))
+    }
+
+    @Test
+    fun formatHelpers_returnExpectedStrings() {
+        assertEquals("09:56", formatDurationSeconds(596))
+        assertEquals("1:01:05", formatDurationSeconds(3665))
+        assertEquals("1.5 MB", formatBytes(1_572_864L))
+    }
+
+    @Test
+    fun parseDurationText_and_extractYtInitialDataJson_parseSearchMetadata() {
+        assertEquals(272L, feedService.parseDurationText("4:32"))
+        assertEquals(3735L, feedService.parseDurationText("1:02:15"))
+        assertEquals(0L, feedService.parseDurationText("LIVE"))
+
+        val html = """<html><script>var ytInitialData = {"contents":{"nested":{"title":"{braces}"}}};</script></html>"""
+        assertEquals(
+            """{"contents":{"nested":{"title":"{braces}"}}}""",
+            feedService.extractYtInitialDataJson(html)
+        )
+    }
+
+    @Test
+    fun buildSapisidAuthHeader_generatesValidHashWhenCookiePresent() {
+        val header = feedService.buildSapisidAuthHeader("PREF=tz=UTC; SAPISID=test_sapisid_value; SID=abc")
+        assertTrue(header != null && Regex("^SAPISIDHASH \\d+_[0-9a-f]{40}$").matches(header))
+        assertNull(feedService.buildSapisidAuthHeader("PREF=tz=UTC; VISITOR_INFO1_LIVE=xyz"))
+    }
+
+    @Test
+    fun extractYouTubeId_rejectsPlainElevenLetterSearchWords() {
+        assertNull(feedService.extractYouTubeId("documentary"))
+        assertNull(feedService.extractYouTubeId("programming"))
+        assertEquals("abc-123_XYZ", feedService.extractYouTubeId("abc-123_XYZ"))
+    }
+
+    @Test
+    fun parsePlayerCipherOps_and_applyCipherOps_decipherSyntheticSignature() {
+        val fakeJs = """
+            var xH={
+                aa:function(a){a.reverse()},
+                bb:function(a,b){var c=a[0];a[0]=a[b%a.length];a[b%a.length]=c},
+                cc:function(a,b){a.splice(0,b)}
+            };
+            var dSig=function(a){a=a.split("");xH.cc(a,1);xH.aa(a);xH.bb(a,2);return a.join("")};
+            c&&d.set("sig",encodeURIComponent(dSig(a)));
+        """.trimIndent()
+        val ops = feedService.parsePlayerCipherOps(fakeJs)
+        assertTrue(ops != null && ops.size == 3)
+        // Input: "012345" -> splice(1) => "12345" -> reverse => "54321" -> swap(2) => "34521"
+        assertEquals("34521", feedService.applyCipherOps("012345", ops!!))
+    }
+
+    @Test
+    fun extractBalancedJsonAfter_extractsYtInitialPlayerResponse() {
+        val html = """<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Test {1}"}};</script>"""
+        val extracted = feedService.extractBalancedJsonAfter(html, listOf("var ytInitialPlayerResponse = "))
+        assertEquals("""{"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Test {1}"}}""", extracted)
+    }
+}
