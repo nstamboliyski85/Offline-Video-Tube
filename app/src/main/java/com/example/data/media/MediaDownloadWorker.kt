@@ -184,14 +184,23 @@ class MediaDownloadWorker(
             val videoDir = File(applicationContext.filesDir, "offline_videos").apply { mkdirs() }
             val audioDir = File(applicationContext.filesDir, "offline_audio").apply { mkdirs() }
 
-            val request = Request.Builder()
+            val isYouTubeCdn = url.contains("googlevideo.com", ignoreCase = true) ||
+                url.contains("youtube.com", ignoreCase = true)
+            val requestBuilder = Request.Builder()
                 .url(url)
                 .header(
                     "User-Agent",
                     userAgent?.takeIf { it.isNotBlank() }
                         ?: "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 )
-                .build()
+            if (isYouTubeCdn) {
+                requestBuilder.header("Referer", "https://www.youtube.com/")
+                requestBuilder.header("Origin", "https://www.youtube.com")
+                feedService.getYouTubeCookieHeader()?.let { cookie ->
+                    requestBuilder.header("Cookie", cookie)
+                }
+            }
+            val request = requestBuilder.build()
 
             feedService.httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {

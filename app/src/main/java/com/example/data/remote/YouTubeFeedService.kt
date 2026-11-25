@@ -912,12 +912,21 @@ class YouTubeFeedService {
             if (innerTubeUrl != null) {
                 return@withContext innerTubeUrl
             }
+            if (!item.directStreamUrl.isNullOrBlank() && !item.directStreamUrl.contains(".m3u8", true)) {
+                val isAudio = item.directStreamUrl.endsWith(".mp3", true) || item.directStreamUrl.endsWith(".m4a", true)
+                return@withContext StreamResolutionResult.DirectUrl(item.directStreamUrl, isAudioOnly = isAudio, userAgent = DESKTOP_USER_AGENT)
+            }
+            val playbackRes = resolveYouTubePlaybackUrl(videoId)
+            if (playbackRes is PlaybackResolutionResult.Stream && !playbackRes.url.contains(".m3u8", true)) {
+                val isAudio = preferAudioOnly || playbackRes.url.contains("mime=audio", ignoreCase = true)
+                return@withContext StreamResolutionResult.DirectUrl(
+                    url = playbackRes.url,
+                    isAudioOnly = isAudio,
+                    userAgent = playbackRes.userAgent
+                )
+            }
             return@withContext StreamResolutionResult.Unavailable(
-                if (isYouTubeSignedIn()) {
-                    "YouTube blocked direct progressive download for this video. You can watch it in the player or try another clip."
-                } else {
-                    "YouTube requires sign-in for this clip. Sign in from the Watch tab and retry."
-                }
+                "YouTube restricts direct file downloads for this video. You can watch it online in the app, use open-access HD streams, or import local media."
             )
         }
 

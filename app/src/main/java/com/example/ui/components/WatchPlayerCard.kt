@@ -237,8 +237,10 @@ fun WatchPlayerCard(
                     !activeDirectStream.isNullOrBlank() && !exoError -> {
                         val inlinePlayer = remember(clip.id, activeDirectStream, streamUserAgent, streamCookieHeader) {
                             val streamHost = runCatching { Uri.parse(activeDirectStream).host.orEmpty() }.getOrDefault("")
-                            val sendCookie = !streamCookieHeader.isNullOrBlank() &&
-                                (streamHost.equals("youtube.com", true) || streamHost.endsWith(".youtube.com", true))
+                            val isYouTubeRelated = streamHost.equals("youtube.com", true) ||
+                                streamHost.endsWith(".youtube.com", true) ||
+                                streamHost.equals("googlevideo.com", true) ||
+                                streamHost.endsWith(".googlevideo.com", true)
                             val isHlsStream = activeDirectStream.contains(".m3u8", ignoreCase = true) ||
                                 activeDirectStream.contains("hls_playlist", ignoreCase = true)
                             val httpFactory = DefaultHttpDataSource.Factory()
@@ -247,8 +249,16 @@ fun WatchPlayerCard(
                                     if (!streamUserAgent.isNullOrBlank()) {
                                         setUserAgent(streamUserAgent)
                                     }
-                                    if (sendCookie) {
-                                        setDefaultRequestProperties(mapOf("Cookie" to streamCookieHeader!!))
+                                    val headers = mutableMapOf<String, String>()
+                                    if (isYouTubeRelated) {
+                                        headers["Referer"] = "https://www.youtube.com/"
+                                        headers["Origin"] = "https://www.youtube.com"
+                                    }
+                                    if (!streamCookieHeader.isNullOrBlank()) {
+                                        headers["Cookie"] = streamCookieHeader!!
+                                    }
+                                    if (headers.isNotEmpty()) {
+                                        setDefaultRequestProperties(headers)
                                     }
                                 }
                             val mediaItem = MediaItem.Builder()
