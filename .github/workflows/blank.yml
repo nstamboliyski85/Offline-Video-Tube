@@ -19,15 +19,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       # Uncomment if your app reads an API key from local.properties
       # - name: Inject API key
       #   run: echo "GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}" >> local.properties
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
+      - name: Generate gradlew if missing and build Debug APK
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --no-daemon
+          fi
+          chmod +x gradlew
+          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
