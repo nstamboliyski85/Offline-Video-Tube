@@ -29,10 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -61,15 +58,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.data.model.DownloadMediaType
+import com.example.data.media.AppCache
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.WatchUiState
@@ -94,23 +94,23 @@ fun WatchScreen(
     onRefreshFeeds: () -> Unit,
     onWatchClip: (YouTubeFeedClip) -> Unit,
     onWatchSavedEntity: (MediaItemEntity) -> Unit,
-    onToggleBookmark: (YouTubeFeedClip) -> Unit,
-    onDownloadClip: (YouTubeFeedClip, DownloadMediaType) -> Unit,
-    onScheduleOvernight: (YouTubeFeedClip) -> Unit,
     onAddToPlaylist: (YouTubeFeedClip) -> Unit,
     onPlayOffline: (MediaItemEntity) -> Unit,
     onPlayOfflineAudio: (MediaItemEntity) -> Unit,
     onExtractOfflineAudio: (MediaItemEntity) -> Unit,
+    onExtractAudioFromClip: (YouTubeFeedClip) -> Unit,
     onStreamCaptured: (String, String) -> Unit,
     onRequestResolveStream: (YouTubeFeedClip) -> Unit,
     onOpenYouTubeSignIn: () -> Unit,
     onImportLocalMedia: () -> Unit,
+    onSaveFromCache: (YouTubeFeedClip) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
     val listState = rememberLazyListState()
     var selectedTab by remember { mutableStateOf(WatchFeedTab.ALL) }
+    val cacheTick by AppCache.cacheUpdates.collectAsStateWithLifecycle()
 
     LaunchedEffect(watchState.activeSearchQuery, watchState.isSearchingYouTube) {
         if (watchState.activeSearchQuery.isNotBlank() || watchState.isSearchingYouTube) {
@@ -224,16 +224,13 @@ fun WatchScreen(
                 WatchPlayerCard(
                     clip = active,
                     savedEntity = activeSaved,
-                    onBookmarkToggle = { onToggleBookmark(active) },
-                    onDownloadVideo = { onDownloadClip(active, DownloadMediaType.VIDEO) },
                     onDownloadAudio = {
                         when {
                             activeSaved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(activeSaved)
                             activeSaved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(activeSaved)
-                            else -> onDownloadClip(active, DownloadMediaType.AUDIO_ONLY)
+                            else -> onExtractAudioFromClip(active)
                         }
                     },
-                    onScheduleOvernight = { onScheduleOvernight(active) },
                     onAddToPlaylist = { onAddToPlaylist(active) },
                     onPlayOffline = onPlayOffline,
                     onStreamCaptured = onStreamCaptured,
@@ -244,7 +241,8 @@ fun WatchScreen(
                     streamRequiresSignIn = watchState.activeStreamRequiresSignIn,
                     autoPlayNonce = watchState.autoPlayRequestNonce,
                     onRequestResolveStream = { onRequestResolveStream(active) },
-                    onOpenYouTubeSignIn = onOpenYouTubeSignIn
+                    onOpenYouTubeSignIn = onOpenYouTubeSignIn,
+                    onSaveFromCache = { onSaveFromCache(active) }
                 )
             }
         }
@@ -411,15 +409,22 @@ fun WatchScreen(
                 }
             } else {
                 items(watchState.searchResults, key = { "search_${it.id}" }) { clip ->
+                    val saved = allMediaMap[clip.id]
                     FeedClipRowCard(
                         clip = clip,
-                        savedEntity = allMediaMap[clip.id],
+                        savedEntity = saved,
+                        cacheTick = cacheTick,
                         onWatch = { onWatchClip(clip) },
-                        onToggleBookmark = { onToggleBookmark(clip) },
-                        onDownloadVideo = { onDownloadClip(clip, DownloadMediaType.VIDEO) },
-                        onDownloadAudio = { onDownloadClip(clip, DownloadMediaType.AUDIO_ONLY) },
-                        onScheduleOvernight = { onScheduleOvernight(clip) },
-                        onAddToPlaylist = { onAddToPlaylist(clip) }
+                        onPlayOffline = { saved?.let(onPlayOffline) },
+                        onExtractAudio = {
+                            when {
+                                saved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(saved)
+                                saved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(saved)
+                                else -> onExtractAudioFromClip(clip)
+                            }
+                        },
+                        onAddToPlaylist = { onAddToPlaylist(clip) },
+                        onSaveFromCache = { onSaveFromCache(clip) }
                     )
                 }
             }
@@ -430,7 +435,7 @@ fun WatchScreen(
             if (watchedClips.isEmpty()) {
                 item {
                     Text(
-                        text = "Clips you watch appear here so you can bookmark or save them offline anytime.",
+                        text = "Clips you watch appear here and cache locally so you can save them offline anytime.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = extendedColors.mutedText,
                         modifier = Modifier.padding(vertical = 24.dp)
@@ -454,12 +459,18 @@ fun WatchScreen(
                     FeedClipRowCard(
                         clip = asClip,
                         savedEntity = entity,
+                        cacheTick = cacheTick,
                         onWatch = { onWatchSavedEntity(entity) },
-                        onToggleBookmark = { onToggleBookmark(asClip) },
-                        onDownloadVideo = { onDownloadClip(asClip, DownloadMediaType.VIDEO) },
-                        onDownloadAudio = { onDownloadClip(asClip, DownloadMediaType.AUDIO_ONLY) },
-                        onScheduleOvernight = { onScheduleOvernight(asClip) },
-                        onAddToPlaylist = { onAddToPlaylist(asClip) }
+                        onPlayOffline = { onPlayOffline(entity) },
+                        onExtractAudio = {
+                            when {
+                                entity.isOfflineAudioAvailable -> onPlayOfflineAudio(entity)
+                                entity.isOfflineVideoAvailable -> onExtractOfflineAudio(entity)
+                                else -> onExtractAudioFromClip(asClip)
+                            }
+                        },
+                        onAddToPlaylist = { onAddToPlaylist(asClip) },
+                        onSaveFromCache = { onSaveFromCache(asClip) }
                     )
                 }
             }
@@ -470,19 +481,26 @@ fun WatchScreen(
             item {
                 SectionHeaderRow(
                     title = "Open-Access HD Streams",
-                    subtitle = "Ready for batch download & MP3/M4A audio extraction"
+                    subtitle = "Watch to cache locally, then download from cache & convert to MP3/M4A"
                 )
             }
             items(filteredOpenAccess, key = { "open_${it.id}" }) { clip ->
+                val saved = allMediaMap[clip.id]
                 FeedClipRowCard(
                     clip = clip,
-                    savedEntity = allMediaMap[clip.id],
+                    savedEntity = saved,
+                    cacheTick = cacheTick,
                     onWatch = { onWatchClip(clip) },
-                    onToggleBookmark = { onToggleBookmark(clip) },
-                    onDownloadVideo = { onDownloadClip(clip, DownloadMediaType.VIDEO) },
-                    onDownloadAudio = { onDownloadClip(clip, DownloadMediaType.AUDIO_ONLY) },
-                    onScheduleOvernight = { onScheduleOvernight(clip) },
-                    onAddToPlaylist = { onAddToPlaylist(clip) }
+                    onPlayOffline = { saved?.let(onPlayOffline) },
+                    onExtractAudio = {
+                        when {
+                            saved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(saved)
+                            saved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(saved)
+                            else -> onExtractAudioFromClip(clip)
+                        }
+                    },
+                    onAddToPlaylist = { onAddToPlaylist(clip) },
+                    onSaveFromCache = { onSaveFromCache(clip) }
                 )
             }
         }
@@ -492,7 +510,7 @@ fun WatchScreen(
             item {
                 SectionHeaderRow(
                     title = "YouTube Channels",
-                    subtitle = "Watch & bookmark clips for later or overnight"
+                    subtitle = "Stream clips to cache them locally and download directly from cache"
                 )
             }
             if (watchState.isLoadingFeed && filteredFeeds.isEmpty()) {
@@ -508,15 +526,22 @@ fun WatchScreen(
                 }
             } else {
                 items(filteredFeeds, key = { "yt_${it.id}" }) { clip ->
+                    val saved = allMediaMap[clip.id]
                     FeedClipRowCard(
                         clip = clip,
-                        savedEntity = allMediaMap[clip.id],
+                        savedEntity = saved,
+                        cacheTick = cacheTick,
                         onWatch = { onWatchClip(clip) },
-                        onToggleBookmark = { onToggleBookmark(clip) },
-                        onDownloadVideo = { onDownloadClip(clip, DownloadMediaType.VIDEO) },
-                        onDownloadAudio = { onDownloadClip(clip, DownloadMediaType.AUDIO_ONLY) },
-                        onScheduleOvernight = { onScheduleOvernight(clip) },
-                        onAddToPlaylist = { onAddToPlaylist(clip) }
+                        onPlayOffline = { saved?.let(onPlayOffline) },
+                        onExtractAudio = {
+                            when {
+                                saved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(saved)
+                                saved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(saved)
+                                else -> onExtractAudioFromClip(clip)
+                            }
+                        },
+                        onAddToPlaylist = { onAddToPlaylist(clip) },
+                        onSaveFromCache = { onSaveFromCache(clip) }
                     )
                 }
             }
@@ -550,25 +575,56 @@ private fun SectionHeaderRow(
 private fun FeedClipRowCard(
     clip: YouTubeFeedClip,
     savedEntity: MediaItemEntity?,
+    cacheTick: Long,
     onWatch: () -> Unit,
-    onToggleBookmark: () -> Unit,
-    onDownloadVideo: () -> Unit,
-    onDownloadAudio: () -> Unit,
-    onScheduleOvernight: () -> Unit,
-    onAddToPlaylist: () -> Unit
+    onPlayOffline: () -> Unit,
+    onExtractAudio: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onSaveFromCache: () -> Unit
 ) {
+    val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
-    val isBookmarked = savedEntity?.isBookmarkedForDownload == true
     val isOffline = savedEntity?.isOfflineVideoAvailable == true
+    val isAudioOffline = savedEntity?.isOfflineAudioAvailable == true
+    val cacheStatus = remember(
+        clip.id,
+        clip.directStreamUrl,
+        savedEntity?.directStreamUrl,
+        cacheTick
+    ) {
+        AppCache.getClipCacheStatus(
+            context = context,
+            clipId = clip.id,
+            directStreamUrl = clip.directStreamUrl ?: savedEntity?.directStreamUrl,
+            youtubeVideoId = clip.youtubeVideoId ?: savedEntity?.youtubeVideoId
+        )
+    }
+    val isFullyCached = cacheStatus.isFullyCached
+    val isPartiallyCached = cacheStatus.isPartiallyCached
+
+    val cardBorderColor = when {
+        isOffline -> extendedColors.offlineReady
+        isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.45f)
+        else -> extendedColors.subtleBorder
+    }
+    val cardContainerColor = if (isOffline) {
+        extendedColors.offlineReady.copy(alpha = 0.08f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.medium)
-            .clickable(onClick = onWatch)
+            .border(
+                width = if (isOffline) 1.5.dp else 1.dp,
+                color = cardBorderColor,
+                shape = MaterialTheme.shapes.medium
+            )
+            .clickable(onClick = { if (isOffline) onPlayOffline() else onWatch() })
             .testTag("feed_clip_${clip.id}"),
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface
+        color = cardContainerColor
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -586,6 +642,42 @@ private fun FeedClipRowCard(
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
+                    if (isOffline || isFullyCached || isPartiallyCached) {
+                        val badgeBg = if (isPartiallyCached && !isOffline && !isFullyCached) {
+                            extendedColors.scheduledAmber.copy(alpha = 0.92f)
+                        } else {
+                            extendedColors.offlineReady.copy(alpha = 0.92f)
+                        }
+                        Surface(
+                            color = badgeBg,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "Cache status",
+                                    tint = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        isOffline -> "SAVED"
+                                        isFullyCached -> "CACHED"
+                                        else -> "${cacheStatus.progressPercent}%"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.surface
+                                )
+                            }
+                        }
+                    }
                     if (clip.durationSeconds > 0L) {
                         Surface(
                             color = MaterialTheme.colorScheme.background.copy(alpha = 0.8f),
@@ -610,9 +702,10 @@ private fun FeedClipRowCard(
                     Text(
                         text = clip.title,
                         style = MaterialTheme.typography.titleSmall,
+                        fontWeight = if (isOffline) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = if (isOffline) extendedColors.offlineReady else MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -628,13 +721,29 @@ private fun FeedClipRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (isOffline || isBookmarked) {
+                    if (isOffline || isFullyCached || isPartiallyCached) {
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = if (isOffline) "SAVED OFFLINE" else "BOOKMARKED",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isOffline) extendedColors.offlineReady else extendedColors.scheduledAmber
-                        )
+                        val statusColor = if (isPartiallyCached && !isOffline && !isFullyCached) {
+                            extendedColors.scheduledAmber
+                        } else {
+                            extendedColors.offlineReady
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = statusColor.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = when {
+                                    isOffline -> "✓ DOWNLOADED FROM CACHE"
+                                    isFullyCached -> "✓ CACHED 100% — READY"
+                                    else -> "CACHING ${cacheStatus.progressPercent}%"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -654,32 +763,34 @@ private fun FeedClipRowCard(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = "Watch clip")
                 }
                 IconButton(
-                    onClick = onToggleBookmark,
-                    modifier = Modifier.testTag("clip_bookmark_${clip.id}")
+                    onClick = { if (isOffline) onPlayOffline() else onSaveFromCache() },
+                    enabled = isOffline || isFullyCached,
+                    modifier = Modifier
+                        .alpha(if (isOffline || isFullyCached) 1f else 0.4f)
+                        .testTag("clip_download_${clip.id}")
                 ) {
                     Icon(
-                        imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
-                        contentDescription = "Bookmark for download",
-                        tint = if (isBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        imageVector = if (isOffline) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                        contentDescription = if (isOffline) "Downloaded from cache" else "Download from cache",
+                        tint = when {
+                            isOffline -> extendedColors.offlineReady
+                            isFullyCached -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
                 IconButton(
-                    onClick = onDownloadVideo,
-                    modifier = Modifier.testTag("clip_download_${clip.id}")
+                    onClick = onExtractAudio,
+                    enabled = isOffline || isAudioOffline || isFullyCached,
+                    modifier = Modifier
+                        .alpha(if (isOffline || isAudioOffline || isFullyCached) 1f else 0.4f)
+                        .testTag("clip_audio_${clip.id}")
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Download video")
-                }
-                IconButton(
-                    onClick = onDownloadAudio,
-                    modifier = Modifier.testTag("clip_audio_${clip.id}")
-                ) {
-                    Icon(Icons.Rounded.Headphones, contentDescription = "Download audio")
-                }
-                IconButton(
-                    onClick = onScheduleOvernight,
-                    modifier = Modifier.testTag("clip_overnight_${clip.id}")
-                ) {
-                    Icon(Icons.Rounded.Bedtime, contentDescription = "Schedule overnight")
+                    Icon(
+                        Icons.Rounded.Headphones,
+                        contentDescription = "Extract or play audio",
+                        tint = if (isAudioOffline) extendedColors.audioIndigo else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 IconButton(
                     onClick = onAddToPlaylist,

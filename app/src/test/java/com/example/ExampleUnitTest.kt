@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.data.media.AppCache
+import com.example.data.media.CachedClipStatus
 import com.example.data.remote.YouTubeFeedService
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
@@ -97,5 +99,22 @@ class ExampleUnitTest {
         val html = """<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Test {1}"}};</script>"""
         val extracted = feedService.extractBalancedJsonAfter(html, listOf("var ytInitialPlayerResponse = "))
         assertEquals("""{"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Test {1}"}}""", extracted)
+    }
+
+    @Test
+    fun cachedClipStatus_and_cacheKeyForClip_reflectCacheCompleteness() {
+        assertEquals("clip_abc123", AppCache.cacheKeyForClip("abc123"))
+
+        val empty = CachedClipStatus(null, 0L, -1L, isFullyCached = false, progressPercent = 0)
+        assertFalse(empty.isInCache)
+        assertFalse(empty.isPartiallyCached)
+
+        val partial = CachedClipStatus("clip_abc123", 512L, 1024L, isFullyCached = false, progressPercent = 50)
+        assertTrue(partial.isInCache)
+        assertTrue(partial.isPartiallyCached)
+
+        val full = CachedClipStatus("clip_abc123", 1024L, 1024L, isFullyCached = true, progressPercent = 100)
+        assertTrue(full.isInCache)
+        assertFalse(full.isPartiallyCached)
     }
 }

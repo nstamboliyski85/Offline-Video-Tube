@@ -33,10 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
-import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Headphones
@@ -56,8 +53,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -79,6 +79,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.media.AppCache
 import com.example.ui.theme.LocalExtendedColors
 
 @OptIn(UnstableApi::class)
@@ -87,10 +88,7 @@ import com.example.ui.theme.LocalExtendedColors
 fun WatchPlayerCard(
     clip: YouTubeFeedClip,
     savedEntity: MediaItemEntity?,
-    onBookmarkToggle: () -> Unit,
-    onDownloadVideo: () -> Unit,
     onDownloadAudio: () -> Unit,
-    onScheduleOvernight: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onPlayOffline: (MediaItemEntity) -> Unit,
     onStreamCaptured: (String, String) -> Unit = { _, _ -> },
@@ -102,11 +100,11 @@ fun WatchPlayerCard(
     autoPlayNonce: Long = 0L,
     onRequestResolveStream: () -> Unit = {},
     onOpenYouTubeSignIn: () -> Unit = {},
+    onSaveFromCache: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
-    val isBookmarked = savedEntity?.isBookmarkedForDownload == true
     val isDownloaded = savedEntity?.isOfflineVideoAvailable == true
     val isAudioDownloaded = savedEntity?.isOfflineAudioAvailable == true
     val activeDirectStream = if (!clip.youtubeVideoId.isNullOrBlank()) {
@@ -114,6 +112,17 @@ fun WatchPlayerCard(
     } else {
         clip.directStreamUrl ?: savedEntity?.directStreamUrl
     }
+    val cacheTick by AppCache.cacheUpdates.collectAsStateWithLifecycle()
+    val cacheStatus = remember(clip.id, activeDirectStream, cacheTick) {
+        AppCache.getClipCacheStatus(
+            context = context,
+            clipId = clip.id,
+            directStreamUrl = activeDirectStream,
+            youtubeVideoId = clip.youtubeVideoId
+        )
+    }
+    val isFullyCached = cacheStatus.isFullyCached
+    val isPartiallyCached = cacheStatus.isPartiallyCached
 
     var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
     var exoError by remember(clip.id, activeDirectStream) { mutableStateOf(false) }
@@ -129,7 +138,11 @@ fun WatchPlayerCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large),
+            .border(
+                width = if (isDownloaded) 1.5.dp else 1.dp,
+                color = if (isDownloaded) extendedColors.offlineReady.copy(alpha = 0.7f) else extendedColors.subtleBorder,
+                shape = MaterialTheme.shapes.large
+            ),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp
@@ -261,17 +274,26 @@ fun WatchPlayerCard(
                                         setDefaultRequestProperties(headers)
                                     }
                                 }
-                            val simpleCache = com.example.data.media.AppCache.getInstance(context)
+                            val simpleCache = AppCache.getInstance(context)
                             val cacheDataSourceFactory = androidx.media3.datasource.cache.CacheDataSource.Factory()
                                 .setCache(simpleCache)
                                 .setUpstreamDataSourceFactory(httpFactory)
                                 .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+                            AppCache.registerClipStream(
+                                context = context,
+                                clipId = clip.id,
+                                streamUrl = activeDirectStream,
+                                youtubeVideoId = clip.youtubeVideoId
+                            )
 
                             val mediaItem = MediaItem.Builder()
                                 .setUri(activeDirectStream)
                                 .apply {
                                     if (isHlsStream) {
                                         setMimeType(MimeTypes.APPLICATION_M3U8)
+                                    } else {
+                                        setCustomCacheKey(AppCache.cacheKeyForClip(clip.id))
                                     }
                                 }
                                 .build()
@@ -283,6 +305,20 @@ fun WatchPlayerCard(
                                         override fun onPlayerError(error: PlaybackException) {
                                             exoError = true
                                         }
+
+                                        override fun onPlaybackStateChanged(playbackState: Int) {
+                                            if (playbackState == Player.STATE_ENDED) {
+                                                AppCache.markClipFullyBuffered(context, clip.id)
+                                            }
+                                            AppCache.notifyCacheChanged()
+                                        }
+
+                                        override fun onIsLoadingChanged(isLoading: Boolean) {
+                                            if (!isLoading && bufferedPercentage >= 100 && duration > 0L) {
+                                                AppCache.markClipFullyBuffered(context, clip.id)
+                                            }
+                                            AppCache.notifyCacheChanged()
+                                        }
                                     })
                                     setMediaItem(mediaItem)
                                     prepare()
@@ -290,8 +326,19 @@ fun WatchPlayerCard(
                                 }
                         }
 
+                        LaunchedEffect(inlinePlayer, clip.id) {
+                            while (true) {
+                                delay(800L)
+                                if (inlinePlayer.bufferedPercentage >= 100 && inlinePlayer.duration > 0L) {
+                                    AppCache.markClipFullyBuffered(context, clip.id)
+                                }
+                                AppCache.notifyCacheChanged()
+                            }
+                        }
+
                         DisposableEffect(inlinePlayer) {
                             onDispose {
+                                AppCache.notifyCacheChanged()
                                 inlinePlayer.release()
                             }
                         }
@@ -629,20 +676,16 @@ fun WatchPlayerCard(
                             )
                         }
                     }
-    val isCached = remember(clip.id, activeDirectStream) {
-        runCatching {
-            val cache = com.example.data.media.AppCache.getInstance(context)
-            cache.keys.any { key ->
-                key.contains(clip.id) || (!activeDirectStream.isNullOrBlank() && key.contains(activeDirectStream))
-            }
-        }.getOrDefault(false)
-    }
-
-                    if (isDownloaded || isAudioDownloaded || isCached || !activeDirectStream.isNullOrBlank()) {
+                    if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached) {
                         Spacer(Modifier.width(8.dp))
+                        val badgeColor = if (isPartiallyCached && !isDownloaded && !isFullyCached) {
+                            extendedColors.scheduledAmber
+                        } else {
+                            extendedColors.offlineReady
+                        }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = extendedColors.offlineReady.copy(alpha = 0.14f)
+                            color = badgeColor.copy(alpha = 0.16f)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -650,20 +693,20 @@ fun WatchPlayerCard(
                             ) {
                                 Icon(
                                     Icons.Rounded.CheckCircle,
-                                    contentDescription = "Ready",
-                                    tint = extendedColors.offlineReady,
+                                    contentDescription = "Status",
+                                    tint = badgeColor,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = when {
-                                        isDownloaded -> "OFFLINE"
+                                        isDownloaded -> "SAVED FROM CACHE"
                                         isAudioDownloaded -> "MP3/AUDIO"
-                                        isCached -> "CACHED READY"
-                                        else -> "STREAM READY"
+                                        isFullyCached -> "CACHED 100%"
+                                        else -> "CACHING ${cacheStatus.progressPercent}%"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = extendedColors.offlineReady
+                                    color = badgeColor
                                 )
                             }
                         }
@@ -681,13 +724,19 @@ fun WatchPlayerCard(
                 ) {
                     QuickActionPill(
                         icon = if (isDownloaded) Icons.Rounded.PlayArrow else Icons.Rounded.Download,
-                        label = if (isDownloaded) "Watch Offline" else "Save Video",
-                        highlighted = true,
+                        label = when {
+                            isDownloaded -> "Watch Offline"
+                            isFullyCached -> "Save from Cache"
+                            isPartiallyCached -> "Caching ${cacheStatus.progressPercent}%"
+                            else -> "Play to Cache"
+                        },
+                        highlighted = isFullyCached || isDownloaded,
+                        enabled = isFullyCached || isDownloaded,
                         onClick = {
                             if (isDownloaded && savedEntity != null) {
                                 onPlayOffline(savedEntity)
-                            } else {
-                                onDownloadVideo()
+                            } else if (isFullyCached) {
+                                onSaveFromCache()
                             }
                         },
                         testTag = "quick_save_video_button"
@@ -696,25 +745,10 @@ fun WatchPlayerCard(
                     QuickActionPill(
                         icon = Icons.Rounded.Headphones,
                         label = if (isAudioDownloaded) "Listen Audio" else "MP3 / Audio",
-                        highlighted = false,
+                        highlighted = isAudioDownloaded,
+                        enabled = isAudioDownloaded || isDownloaded || isFullyCached,
                         onClick = onDownloadAudio,
                         testTag = "quick_save_audio_button"
-                    )
-
-                    QuickActionPill(
-                        icon = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
-                        label = if (isBookmarked) "Bookmarked" else "Bookmark",
-                        highlighted = isBookmarked,
-                        onClick = onBookmarkToggle,
-                        testTag = "quick_bookmark_button"
-                    )
-
-                    QuickActionPill(
-                        icon = Icons.Rounded.Bedtime,
-                        label = "Overnight",
-                        highlighted = false,
-                        onClick = onScheduleOvernight,
-                        testTag = "quick_overnight_button"
                     )
 
                     QuickActionPill(
@@ -735,6 +769,7 @@ private fun QuickActionPill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     highlighted: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     testTag: String
 ) {
@@ -751,10 +786,12 @@ private fun QuickActionPill(
 
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(12.dp),
         color = containerColor,
         modifier = Modifier
             .height(48.dp)
+            .alpha(if (enabled) 1f else 0.5f)
             .testTag(testTag)
     ) {
         Row(

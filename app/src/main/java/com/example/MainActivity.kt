@@ -1,9 +1,6 @@
 package com.example
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,12 +26,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Settings
@@ -63,10 +60,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -74,15 +69,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.data.model.DownloadStatus
 import com.example.ui.MainViewModel
 import com.example.ui.components.FullOfflinePlayerScreen
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.YouTubeSignInDialog
+import com.example.ui.screens.CachedScreen
 import com.example.ui.screens.LibraryScreen
-import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.WatchScreen
 import com.example.ui.theme.OfflineYouTubeTheme
 import com.example.ui.theme.ThemePreference
@@ -95,7 +89,7 @@ data object WatchRoute
 data object LibraryRoute
 
 @Serializable
-data object QueueRoute
+data object CachedRoute
 
 class MainActivity : ComponentActivity() {
 
@@ -134,7 +128,6 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OfflineYouTubeApp(viewModel: MainViewModel) {
-    val context = LocalContext.current
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -146,7 +139,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val watchedClips by viewModel.watchedClips.collectAsStateWithLifecycle()
     val offlineVideos by viewModel.offlineVideos.collectAsStateWithLifecycle()
     val offlineAudio by viewModel.offlineAudio.collectAsStateWithLifecycle()
-    val queueAndBookmarks by viewModel.queueAndBookmarks.collectAsStateWithLifecycle()
+    val cachedClips by viewModel.cachedClips.collectAsStateWithLifecycle()
+    val cachedSearchQuery by viewModel.cachedSearchQuery.collectAsStateWithLifecycle()
     val folders by viewModel.foldersWithContent.collectAsStateWithLifecycle()
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderOrderedItems by viewModel.openedFolderOrderedItems.collectAsStateWithLifecycle()
@@ -161,32 +155,13 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val activePlayer by viewModel.playbackController.activePlayer.collectAsStateWithLifecycle()
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
-    val pendingQueueCount = remember(queueAndBookmarks) {
-        queueAndBookmarks.count { it.downloadStatus != DownloadStatus.COMPLETED }
-    }
+    val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
 
     // Zero-permission SAF media importer (supports video & audio)
     val importMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let { viewModel.importLocalMedia(it) }
-    }
-
-    // Runtime notification permission for Android 13+ background download progress
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { /* Gracefully continue regardless of grant/deny */ }
-
-    fun ensureNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
     }
 
     LaunchedEffect(Unit) {
@@ -266,7 +241,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                         ) {
                             val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
                             val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
-                            val isQueue = currentDestination?.hasRoute<QueueRoute>() == true
+                            val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
                             NavigationBarItem(
                                 selected = isWatch,
@@ -293,24 +268,24 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 modifier = Modifier.testTag("nav_library")
                             )
                             NavigationBarItem(
-                                selected = isQueue,
-                                onClick = { navigateTab(QueueRoute) },
+                                selected = isCached,
+                                onClick = { navigateTab(CachedRoute) },
                                 icon = {
                                     BadgedBox(
                                         badge = {
-                                            if (pendingQueueCount > 0) {
-                                                Badge { Text("$pendingQueueCount") }
+                                            if (cachedBadgeCount > 0) {
+                                                Badge { Text("$cachedBadgeCount") }
                                             }
                                         }
                                     ) {
                                         Icon(
-                                            if (isQueue) Icons.Rounded.DownloadForOffline else Icons.Outlined.DownloadForOffline,
-                                            contentDescription = "Queue"
+                                            if (isCached) Icons.Rounded.Cached else Icons.Outlined.Cached,
+                                            contentDescription = "Cached"
                                         )
                                     }
                                 },
-                                label = { Text("Queue") },
-                                modifier = Modifier.testTag("nav_queue")
+                                label = { Text("Cached") },
+                                modifier = Modifier.testTag("nav_cached")
                             )
                         }
                     }
@@ -325,7 +300,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 if (isWideScreen) {
                     val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
                     val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
-                    val isQueue = currentDestination?.hasRoute<QueueRoute>() == true
+                    val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight(),
@@ -354,23 +329,23 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                             label = { Text("Library") }
                         )
                         NavigationRailItem(
-                            selected = isQueue,
-                            onClick = { navigateTab(QueueRoute) },
+                            selected = isCached,
+                            onClick = { navigateTab(CachedRoute) },
                             icon = {
                                 BadgedBox(
                                     badge = {
-                                        if (pendingQueueCount > 0) {
-                                            Badge { Text("$pendingQueueCount") }
+                                        if (cachedBadgeCount > 0) {
+                                            Badge { Text("$cachedBadgeCount") }
                                         }
                                     }
                                 ) {
                                     Icon(
-                                        if (isQueue) Icons.Rounded.DownloadForOffline else Icons.Outlined.DownloadForOffline,
-                                        contentDescription = "Queue"
+                                        if (isCached) Icons.Rounded.Cached else Icons.Outlined.Cached,
+                                        contentDescription = "Cached"
                                     )
                                 }
                             },
-                            label = { Text("Queue") }
+                            label = { Text("Cached") }
                         )
                     }
                 }
@@ -391,6 +366,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                         ) {
                             composable<WatchRoute> {
                                 WatchScreen(
+                                    onSaveFromCache = viewModel::saveClipFromCache,
                                     watchState = watchState,
                                     allMediaMap = allMediaMap,
                                     watchedClips = watchedClips,
@@ -400,15 +376,6 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onRefreshFeeds = viewModel::refreshFeeds,
                                     onWatchClip = viewModel::watchClip,
                                     onWatchSavedEntity = viewModel::watchSavedEntity,
-                                    onToggleBookmark = viewModel::toggleBookmark,
-                                    onDownloadClip = { clip, type ->
-                                        ensureNotificationPermission()
-                                        viewModel.downloadClipNow(clip, type)
-                                    },
-                                    onScheduleOvernight = { clip ->
-                                        ensureNotificationPermission()
-                                        viewModel.scheduleClipOvernight(clip, com.example.data.model.DownloadMediaType.VIDEO)
-                                    },
                                     onAddToPlaylist = viewModel::showPlaylistPickerForClip,
                                     onPlayOffline = { item ->
                                         viewModel.playbackController.playItem(item, audioOnly = false)
@@ -417,6 +384,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                         viewModel.playbackController.playItem(item, audioOnly = true)
                                     },
                                     onExtractOfflineAudio = viewModel::extractAudioFromItem,
+                                    onExtractAudioFromClip = viewModel::extractAudioFromClip,
                                     onStreamCaptured = viewModel::onStreamCaptured,
                                     onRequestResolveStream = viewModel::ensureActiveStreamResolved,
                                     onOpenYouTubeSignIn = { showYouTubeSignInDialog = true },
@@ -445,15 +413,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onToggleBatchSelect = viewModel::toggleBatchItemSelection,
                                     onSelectAllBatch = viewModel::selectAllBatchItems,
                                     onClearBatch = viewModel::clearBatchSelection,
-                                    onBatchDownload = { type ->
-                                        ensureNotificationPermission()
-                                        viewModel.batchDownloadSelected(type)
-                                    },
                                     onBatchExtractAudio = viewModel::batchExtractAudioSelected,
-                                    onBatchScheduleOvernight = {
-                                        ensureNotificationPermission()
-                                        viewModel.batchScheduleOvernightSelected()
-                                    },
                                     onBatchAddToPlaylist = {
                                         viewModel.showPlaylistPickerForIds(selectedBatchIds.toList())
                                     },
@@ -508,30 +468,24 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 )
                             }
 
-                            composable<QueueRoute> {
-                                QueueScreen(
-                                    settings = settings,
-                                    queueItems = queueAndBookmarks,
-                                    onToggleOvernight = { enabled ->
-                                        if (enabled) ensureNotificationPermission()
-                                        viewModel.setOvernightScheduleEnabled(enabled)
+                            composable<CachedRoute> {
+                                CachedScreen(
+                                    cachedClips = cachedClips,
+                                    searchQuery = cachedSearchQuery,
+                                    onSearchChange = viewModel::setCachedSearchQuery,
+                                    onWatchClip = { clip ->
+                                        viewModel.watchClip(clip)
+                                        navigateTab(WatchRoute)
                                     },
-                                    onUpdateOvernightTime = { h, m ->
-                                        ensureNotificationPermission()
-                                        viewModel.updateOvernightTime(h, m)
+                                    onPlayOffline = { item, audioOnly ->
+                                        viewModel.playbackController.playItem(item, audioOnly = audioOnly)
                                     },
-                                    onSetWifiOnly = viewModel::setWifiOnly,
-                                    onSetChargingOnly = viewModel::setChargingOnly,
-                                    onBatchDownloadAll = { type ->
-                                        ensureNotificationPermission()
-                                        viewModel.batchDownloadAllBookmarks(type)
+                                    onDownloadFromCache = { clip ->
+                                        viewModel.saveClipFromCache(clip)
                                     },
-                                    onCancelActive = viewModel::cancelActiveDownloads,
-                                    onStartOrRetryItem = { item, type ->
-                                        ensureNotificationPermission()
-                                        viewModel.retryOrStartDownload(item, type)
-                                    },
-                                    onToggleBookmark = viewModel::toggleBookmarkById
+                                    onExtractAudioFromClip = viewModel::extractAudioFromClip,
+                                    onRemoveFromCache = viewModel::removeClipFromCache,
+                                    onClearAllCache = viewModel::clearAllCache
                                 )
                             }
                         }
@@ -618,8 +572,6 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onDismiss = { showSettingsSheet = false },
             onThemeSelect = viewModel::setThemePreference,
             onAudioBitrateSelect = viewModel::setAudioQualityKbps,
-            onWifiOnlyChange = viewModel::setWifiOnly,
-            onChargingOnlyChange = viewModel::setChargingOnly,
             onAutoExtractAudioChange = viewModel::setAutoExtractAudio
         )
     }

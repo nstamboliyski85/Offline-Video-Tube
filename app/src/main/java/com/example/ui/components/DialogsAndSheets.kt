@@ -543,8 +543,6 @@ fun SettingsSheet(
     onDismiss: () -> Unit,
     onThemeSelect: (ThemePreference) -> Unit,
     onAudioBitrateSelect: (Int) -> Unit,
-    onWifiOnlyChange: (Boolean) -> Unit,
-    onChargingOnlyChange: (Boolean) -> Unit,
     onAutoExtractAudioChange: (Boolean) -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -606,22 +604,8 @@ fun SettingsSheet(
             Spacer(Modifier.height(12.dp))
 
             SettingSwitchRow(
-                title = "Wi-Fi Only Downloads",
-                subtitle = "Save mobile data on batch & overnight downloads",
-                checked = settings.wifiOnlyDownload,
-                onCheckedChange = onWifiOnlyChange,
-                testTag = "settings_wifi_only"
-            )
-            SettingSwitchRow(
-                title = "Require Charging Overnight",
-                subtitle = "Run scheduled overnight batches only while plugged in",
-                checked = settings.chargingOnlyOvernight,
-                onCheckedChange = onChargingOnlyChange,
-                testTag = "settings_charging_only"
-            )
-            SettingSwitchRow(
-                title = "Auto-Extract Audio on Download",
-                subtitle = "Automatically build an offline audio track after video download",
+                title = "Auto-Extract Audio on Save",
+                subtitle = "Automatically build an offline audio track after downloading from cache",
                 checked = settings.autoExtractAudioOnDownload,
                 onCheckedChange = onAutoExtractAudioChange,
                 testTag = "settings_auto_extract"

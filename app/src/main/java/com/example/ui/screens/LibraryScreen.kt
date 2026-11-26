@@ -31,12 +31,10 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
@@ -81,7 +79,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
-import com.example.data.model.DownloadMediaType
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
@@ -114,9 +111,7 @@ fun LibraryScreen(
     onToggleBatchSelect: (String) -> Unit,
     onSelectAllBatch: (List<String>) -> Unit,
     onClearBatch: () -> Unit,
-    onBatchDownload: (DownloadMediaType) -> Unit,
     onBatchExtractAudio: () -> Unit,
-    onBatchScheduleOvernight: () -> Unit,
     onBatchAddToPlaylist: () -> Unit,
     onBatchDelete: () -> Unit,
     onPlayOffline: (MediaItemEntity, Boolean) -> Unit,
@@ -369,28 +364,12 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilledTonalButton(
-                                onClick = { onBatchDownload(DownloadMediaType.VIDEO) },
-                                modifier = Modifier.testTag("batch_download_btn")
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Download")
-                            }
-                            FilledTonalButton(
                                 onClick = onBatchExtractAudio,
                                 modifier = Modifier.testTag("batch_extract_audio_btn")
                             ) {
                                 Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("To Audio")
-                            }
-                            FilledTonalButton(
-                                onClick = onBatchScheduleOvernight,
-                                modifier = Modifier.testTag("batch_overnight_btn")
-                            ) {
-                                Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Overnight")
                             }
                             FilledTonalButton(
                                 onClick = onBatchAddToPlaylist,
@@ -701,12 +680,17 @@ private fun LibraryMediaCard(
     val extendedColors = LocalExtendedColors.current
     var menuExpanded by remember { mutableStateOf(false) }
 
+    val isFromCache = item.isOfflineVideoAvailable && !item.id.startsWith("local_")
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isSelected) 1.5.dp else 1.dp,
-                color = if (isSelected) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                width = if (isSelected || isFromCache) 1.5.dp else 1.dp,
+                color = when {
+                    isSelected -> MaterialTheme.colorScheme.primary
+                    isFromCache -> extendedColors.offlineReady.copy(alpha = 0.6f)
+                    else -> extendedColors.subtleBorder
+                },
                 shape = MaterialTheme.shapes.medium
             )
             .combinedClickable(
@@ -722,7 +706,7 @@ private fun LibraryMediaCard(
             )
             .testTag("lib_item_${item.id}"),
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface
+        color = if (isFromCache) extendedColors.offlineReady.copy(alpha = 0.06f) else MaterialTheme.colorScheme.surface
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -779,10 +763,17 @@ private fun LibraryMediaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         if (item.isOfflineVideoAvailable) {
                             StatusBadge(
-                                text = "VIDEO • ${formatBytes(item.downloadedBytes)}",
+                                text = if (isFromCache) {
+                                    "DOWNLOADED FROM CACHE • ${formatBytes(item.downloadedBytes)}"
+                                } else {
+                                    "VIDEO • ${formatBytes(item.downloadedBytes)}"
+                                },
                                 color = extendedColors.offlineReady
                             )
                         }

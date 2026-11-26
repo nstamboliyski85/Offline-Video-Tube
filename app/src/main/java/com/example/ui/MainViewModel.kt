@@ -8,9 +8,10 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.MediaRepository
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.UserSettings
+import com.example.data.media.AppCache
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
-import com.example.data.media.DownloadScheduler
+import com.example.data.media.CachedClipStatus
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.DownloadMediaType
@@ -22,7 +23,8 @@ import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
 import com.example.data.remote.YouTubeFeedService
 import com.example.ui.theme.ThemePreference
-import com.example.ui.util.formatTimeOfDay
+import kotlinx.coroutines.Dispatchers
+import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -45,6 +47,26 @@ enum class LibraryFilter {
     AUDIO,
     PLAYLISTS
 }
+
+data class CachedClipUiItem(
+    val clip: YouTubeFeedClip,
+    val savedEntity: MediaItemEntity?,
+    val cacheStatus: CachedClipStatus
+)
+
+private fun MediaItemEntity.toFeedClip(): YouTubeFeedClip = YouTubeFeedClip(
+    id = id,
+    title = title,
+    channelName = channelName,
+    sourceUrl = sourceUrl,
+    directStreamUrl = directStreamUrl,
+    embedUrl = embedUrl,
+    platformName = platformName,
+    youtubeVideoId = youtubeVideoId,
+    thumbnailUrl = thumbnailUrl,
+    durationSeconds = durationSeconds,
+    isDirectDownloadable = !directStreamUrl.isNullOrBlank()
+)
 
 data class WatchUiState(
     val searchOrUrlInput: String = "",
@@ -75,7 +97,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = MediaRepository(application, database.mediaDao())
     private val prefsRepository = UserPreferencesRepository(application)
     private val feedService = YouTubeFeedService()
-    private val downloadScheduler = DownloadScheduler(application)
     private val audioExtractor = AudioExtractor(application)
 
     val playbackController = OfflinePlaybackController(
@@ -101,9 +122,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val offlineAudio: StateFlow<List<MediaItemEntity>> = repository.offlineAudio
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val queueAndBookmarks: StateFlow<List<MediaItemEntity>> = repository.queueAndBookmarks
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val playlistsWithItems: StateFlow<List<PlaylistWithItems>> = repository.playlistsWithItems
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -114,6 +132,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         WatchUiState(openAccessClips = feedService.getOpenAccessDirectClips())
     )
     val watchState: StateFlow<WatchUiState> = _watchState.asStateFlow()
+
+    private val _cachedSearchQuery = MutableStateFlow("")
+    val cachedSearchQuery: StateFlow<String> = _cachedSearchQuery.asStateFlow()
+
+    val cachedClips: StateFlow<List<CachedClipUiItem>> = combine(
+        AppCache.cacheUpdates,
+        allMedia,
+        _watchState
+    ) { _, mediaList, watch ->
+        val appContext = getApplication<Application>()
+        val savedById = mediaList.associateBy { it.id }
+        val candidates = linkedMapOf<String, YouTubeFeedClip>()
+        watch.activeClip?.let { candidates[it.id] = it }
+        watch.searchResults.forEach { candidates.putIfAbsent(it.id, it) }
+        watch.openAccessClips.forEach { candidates.putIfAbsent(it.id, it) }
+        watch.feedClips.forEach { candidates.putIfAbsent(it.id, it) }
+        mediaList.forEach { entity ->
+            candidates.putIfAbsent(entity.id, entity.toFeedClip())
+        }
+
+        candidates.values.mapNotNull { clip ->
+            val saved = savedById[clip.id]
+            val streamHint = clip.directStreamUrl ?: saved?.directStreamUrl
+            val status = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: saved?.youtubeVideoId
+            )
+            if (status.isInCache) {
+                CachedClipUiItem(
+                    clip = clip,
+                    savedEntity = saved,
+                    cacheStatus = status
+                )
+            } else {
+                null
+            }
+        }.sortedWith(
+            compareByDescending<CachedClipUiItem> { it.cacheStatus.isFullyCached }
+                .thenByDescending { it.savedEntity?.isOfflineVideoAvailable == true }
+                .thenByDescending { it.cacheStatus.cachedBytes }
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _libraryFilter = MutableStateFlow(LibraryFilter.ALL)
     val libraryFilter: StateFlow<LibraryFilter> = _libraryFilter.asStateFlow()
@@ -435,156 +497,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarEvents.tryEmit(message)
     }
 
-    fun toggleBookmark(clip: YouTubeFeedClip) {
-        viewModelScope.launch {
-            val bookmarked = repository.toggleBookmark(clip)
-            _snackbarEvents.tryEmit(
-                if (bookmarked) "Bookmarked for download" else "Removed from download bookmarks"
-            )
-        }
+    fun setCachedSearchQuery(query: String) {
+        _cachedSearchQuery.value = query
     }
 
-    fun toggleBookmarkById(id: String) {
-        viewModelScope.launch {
-            repository.toggleBookmarkById(id)
-        }
-    }
+    fun saveClipFromCache(clip: YouTubeFeedClip, extractAudioAfter: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val existing = repository.getMediaById(clip.id)
+            val streamHint = clip.directStreamUrl ?: existing?.directStreamUrl
+            val status = AppCache.getClipCacheStatus(
+                context = context,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
 
-    fun downloadClipNow(clip: YouTubeFeedClip, downloadType: DownloadMediaType) {
-        viewModelScope.launch {
-            val entity = repository.prepareForDownload(
-                clip = clip,
-                downloadType = downloadType,
-                scheduledTimeMillis = null
-            )
-            val wifiOnly = userSettings.value.wifiOnlyDownload
-            downloadScheduler.enqueueImmediateBatch(listOf(entity.id), wifiOnly = wifiOnly)
-            val label = if (downloadType == DownloadMediaType.AUDIO_ONLY) "audio" else "video"
-            _snackbarEvents.tryEmit(
-                if (wifiOnly) "Queued $label download (Wi-Fi saver active)" else "Downloading $label now"
-            )
-        }
-    }
-
-    fun scheduleClipOvernight(clip: YouTubeFeedClip, downloadType: DownloadMediaType) {
-        viewModelScope.launch {
-            val settings = userSettings.value
-            val nextRun = downloadScheduler.computeNextRunMillis(settings.overnightHour, settings.overnightMinute)
-            repository.prepareForDownload(
-                clip = clip,
-                downloadType = downloadType,
-                scheduledTimeMillis = nextRun
-            )
-            prefsRepository.setOvernightSchedule(true, settings.overnightHour, settings.overnightMinute)
-            downloadScheduler.scheduleOvernightBatch(
-                hour = settings.overnightHour,
-                minute = settings.overnightMinute,
-                wifiOnly = settings.wifiOnlyDownload,
-                chargingOnly = settings.chargingOnlyOvernight
-            )
-            val timeLabel = formatTimeOfDay(settings.overnightHour, settings.overnightMinute)
-            _snackbarEvents.tryEmit("Scheduled for overnight download at $timeLabel")
-        }
-    }
-
-    fun retryOrStartDownload(item: MediaItemEntity, downloadType: DownloadMediaType = item.downloadType) {
-        viewModelScope.launch {
-            repository.updateDownloadQueueState(
-                id = item.id,
-                status = DownloadStatus.QUEUED,
-                downloadType = downloadType,
-                scheduledTimeMillis = null
-            )
-            downloadScheduler.enqueueImmediateBatch(
-                mediaIds = listOf(item.id),
-                wifiOnly = userSettings.value.wifiOnlyDownload
-            )
-            _snackbarEvents.tryEmit("Queued: ${item.title}")
-        }
-    }
-
-    fun batchDownloadAllBookmarks(downloadType: DownloadMediaType = DownloadMediaType.VIDEO) {
-        viewModelScope.launch {
-            val pending = queueAndBookmarks.value.filter {
-                it.downloadStatus != DownloadStatus.COMPLETED && it.downloadStatus != DownloadStatus.DOWNLOADING
-            }
-            if (pending.isEmpty()) {
-                _snackbarEvents.tryEmit("No bookmarked or pending clips in queue")
+            if (!status.isInCache) {
+                _snackbarEvents.tryEmit("Clip is not cached yet. Watch the video first to cache it.")
                 return@launch
             }
-            pending.forEach { item ->
-                repository.updateDownloadQueueState(
-                    id = item.id,
-                    status = DownloadStatus.QUEUED,
-                    downloadType = downloadType,
+            if (!status.isFullyCached) {
+                _snackbarEvents.tryEmit("Clip is only ${status.progressPercent}% cached. Finish watching so it caches 100% before downloading.")
+                return@launch
+            }
+
+            val videosDir = File(context.filesDir, "offline_videos").apply { mkdirs() }
+            val outFile = File(videosDir, "offline_video_${clip.id}.mp4")
+            val exported = AppCache.exportCachedClipToFile(
+                context = context,
+                clipId = clip.id,
+                outFile = outFile,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+
+            if (exported && outFile.exists() && outFile.length() > 0L) {
+                val entity = repository.prepareForDownload(
+                    clip = clip,
+                    downloadType = DownloadMediaType.VIDEO,
                     scheduledTimeMillis = null
                 )
-            }
-            downloadScheduler.enqueueImmediateBatch(
-                mediaIds = pending.map { it.id },
-                wifiOnly = userSettings.value.wifiOnlyDownload
-            )
-            _snackbarEvents.tryEmit("Batch download started for ${pending.size} clips")
-        }
-    }
-
-    fun setOvernightScheduleEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            val s = userSettings.value
-            prefsRepository.setOvernightSchedule(enabled, s.overnightHour, s.overnightMinute)
-            if (enabled) {
-                downloadScheduler.scheduleOvernightBatch(
-                    hour = s.overnightHour,
-                    minute = s.overnightMinute,
-                    wifiOnly = s.wifiOnlyDownload,
-                    chargingOnly = s.chargingOnlyOvernight
+                database.mediaDao().updateDownloadProgress(
+                    id = entity.id,
+                    status = DownloadStatus.COMPLETED,
+                    progress = 100,
+                    downloadedBytes = outFile.length(),
+                    totalBytes = outFile.length(),
+                    localVideoPath = outFile.absolutePath,
+                    localAudioPath = entity.localAudioPath,
+                    errorMessage = null
                 )
-                val timeLabel = formatTimeOfDay(s.overnightHour, s.overnightMinute)
-                _snackbarEvents.tryEmit("Overnight batch armed for $timeLabel")
+                _snackbarEvents.tryEmit("Downloaded from cache: \"${clip.title}\"")
+                if (extractAudioAfter || userSettings.value.autoExtractAudioOnDownload) {
+                    val updated = repository.getMediaById(entity.id)
+                    if (updated != null && !updated.isOfflineAudioAvailable) {
+                        extractAudioFromItem(updated)
+                    }
+                }
             } else {
-                downloadScheduler.cancelOvernightSchedule()
-                _snackbarEvents.tryEmit("Overnight schedule paused")
+                _snackbarEvents.tryEmit("Could not export cached video. Watch the clip again to refresh its cache.")
             }
         }
     }
 
-    fun updateOvernightTime(hour: Int, minute: Int) {
+    fun extractAudioFromClip(clip: YouTubeFeedClip) {
         viewModelScope.launch {
-            val s = userSettings.value
-            prefsRepository.setOvernightSchedule(true, hour, minute)
-            downloadScheduler.scheduleOvernightBatch(
-                hour = hour,
-                minute = minute,
-                wifiOnly = s.wifiOnlyDownload,
-                chargingOnly = s.chargingOnlyOvernight
+            val existing = repository.getMediaById(clip.id)
+            when {
+                existing?.isOfflineAudioAvailable == true -> {
+                    playbackController.playItem(existing, audioOnly = true)
+                }
+                existing?.isOfflineVideoAvailable == true -> {
+                    extractAudioFromItem(existing)
+                }
+                else -> {
+                    saveClipFromCache(clip, extractAudioAfter = true)
+                }
+            }
+        }
+    }
+
+    fun removeClipFromCache(clip: YouTubeFeedClip) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val context = getApplication<Application>()
+            val existing = repository.getMediaById(clip.id)
+            AppCache.removeClipFromCache(
+                context = context,
+                clipId = clip.id,
+                directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
             )
-            _snackbarEvents.tryEmit("Overnight download time set to ${formatTimeOfDay(hour, minute)}")
+            _snackbarEvents.tryEmit("Removed \"${clip.title}\" from stream cache")
         }
     }
 
-    fun setWifiOnly(wifiOnly: Boolean) {
-        viewModelScope.launch {
-            prefsRepository.setWifiOnlyDownload(wifiOnly)
-            val s = userSettings.value
-            if (s.overnightEnabled) {
-                downloadScheduler.scheduleOvernightBatch(s.overnightHour, s.overnightMinute, wifiOnly, s.chargingOnlyOvernight)
-            }
+    fun clearAllCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            AppCache.clearAllCache(getApplication<Application>())
+            _snackbarEvents.tryEmit("Cleared stream cache")
         }
-    }
-
-    fun setChargingOnly(chargingOnly: Boolean) {
-        viewModelScope.launch {
-            prefsRepository.setChargingOnlyOvernight(chargingOnly)
-            val s = userSettings.value
-            if (s.overnightEnabled) {
-                downloadScheduler.scheduleOvernightBatch(s.overnightHour, s.overnightMinute, s.wifiOnlyDownload, chargingOnly)
-            }
-        }
-    }
-
-    fun cancelActiveDownloads() {
-        downloadScheduler.cancelAllActiveDownloads()
-        _snackbarEvents.tryEmit("Cancelled active download batch")
     }
 
     fun extractAudioFromItem(item: MediaItemEntity) {
@@ -699,44 +711,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedBatchIds.value = emptySet()
     }
 
-    fun batchDownloadSelected(downloadType: DownloadMediaType = DownloadMediaType.VIDEO) {
-        val ids = _selectedBatchIds.value.toList()
-        if (ids.isEmpty()) return
-        viewModelScope.launch {
-            ids.forEach { id ->
-                repository.updateDownloadQueueState(
-                    id = id,
-                    status = DownloadStatus.QUEUED,
-                    downloadType = downloadType,
-                    scheduledTimeMillis = null
-                )
-            }
-            downloadScheduler.enqueueImmediateBatch(ids, wifiOnly = userSettings.value.wifiOnlyDownload)
-            clearBatchSelection()
-            _snackbarEvents.tryEmit("Batch download queued for ${ids.size} items")
-        }
-    }
-
-    fun batchScheduleOvernightSelected() {
-        val ids = _selectedBatchIds.value.toList()
-        if (ids.isEmpty()) return
-        viewModelScope.launch {
-            val s = userSettings.value
-            val nextRun = downloadScheduler.computeNextRunMillis(s.overnightHour, s.overnightMinute)
-            ids.forEach { id ->
-                repository.updateDownloadQueueState(
-                    id = id,
-                    status = DownloadStatus.SCHEDULED,
-                    downloadType = DownloadMediaType.VIDEO,
-                    scheduledTimeMillis = nextRun
-                )
-            }
-            prefsRepository.setOvernightSchedule(true, s.overnightHour, s.overnightMinute)
-            downloadScheduler.scheduleOvernightBatch(s.overnightHour, s.overnightMinute, s.wifiOnlyDownload, s.chargingOnlyOvernight)
-            clearBatchSelection()
-            _snackbarEvents.tryEmit("Scheduled ${ids.size} items for ${formatTimeOfDay(s.overnightHour, s.overnightMinute)}")
-        }
-    }
 
     fun batchExtractAudioSelected() {
         val ids = _selectedBatchIds.value.toList()
