@@ -1107,6 +1107,8 @@ class YouTubeFeedService {
         }
 
         var lastBlock: PlaybackResolutionResult.Blocked? = null
+        var hlsFallback: PlaybackResolutionResult.Stream? = null
+
         for (client in clients) {
             when (
                 val result = fetchInnerTubeStream(
@@ -1119,7 +1121,13 @@ class YouTubeFeedService {
                     watchContext = watchContext
                 )
             ) {
-                is PlaybackResolutionResult.Stream -> return@withContext result
+                is PlaybackResolutionResult.Stream -> {
+                    if (!result.isHls) {
+                        return@withContext result
+                    } else if (hlsFallback == null) {
+                        hlsFallback = result
+                    }
+                }
                 is PlaybackResolutionResult.Blocked -> {
                     if (lastBlock == null || result.requiresSignIn) {
                         lastBlock = result
@@ -1138,9 +1146,17 @@ class YouTubeFeedService {
                 playerJsPath = watchContext.playerJsPath
             ).let { htmlResult ->
                 if (htmlResult is PlaybackResolutionResult.Stream) {
-                    return@withContext htmlResult
+                    if (!htmlResult.isHls) {
+                        return@withContext htmlResult
+                    } else if (hlsFallback == null) {
+                        hlsFallback = htmlResult
+                    }
                 }
             }
+        }
+
+        if (hlsFallback != null) {
+            return@withContext hlsFallback
         }
 
         // iOS Safari mobile web fallback — frequently provides un-ciphered hlsManifestUrl

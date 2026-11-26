@@ -2,6 +2,10 @@ package com.example.data.media
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -17,15 +21,28 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.coroutines.resume
 
 sealed class AudioExtractionResult {
     data class Success(val outputPath: String, val sizeBytes: Long) : AudioExtractionResult()
     data class Failure(val reason: String) : AudioExtractionResult()
+}
+
+internal fun isAacAudioMime(mime: String?): Boolean {
+    val normalized = mime?.trim()?.lowercase() ?: return false
+    return normalized == MediaFormat.MIMETYPE_AUDIO_AAC.lowercase() ||
+        normalized == "audio/aac" ||
+        normalized == "audio/mp4a"
+}
+
+internal fun findFirstAudioTrackIndex(trackMimes: List<String?>): Int {
+    return trackMimes.indexOfFirst { mime ->
+        mime?.trim()?.startsWith("audio/", ignoreCase = true) == true
+    }
 }
 
 class AudioExtractor(private val context: Context) {
@@ -57,6 +74,51 @@ class AudioExtractor(private val context: Context) {
             }
         }
 
+        // Inspect tracks first and perform fast lossless MediaExtractor -> MediaMuxer remux for AAC tracks
+        // (avoids MediaCodec failures on emulators/devices when the source video already contains AAC audio).
+        val probeAndRemux = withContext(Dispatchers.IO) {
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(inputFile.absolutePath)
+                val trackMimes = (0 until extractor.trackCount).map { idx ->
+                    runCatching { extractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME) }.getOrNull()
+                }
+                val audioTrackIndex = findFirstAudioTrackIndex(trackMimes)
+                if (audioTrackIndex < 0) {
+                    return@withContext AudioExtractionResult.Failure("This video has no audio track.")
+                }
+
+                val audioMime = trackMimes[audioTrackIndex]
+                if (isAacAudioMime(audioMime)) {
+                    val format = extractor.getTrackFormat(audioTrackIndex)
+                    val remuxed = remuxAudioTrack(
+                        extractor = extractor,
+                        audioTrackIndex = audioTrackIndex,
+                        format = format,
+                        outputFile = outputFile,
+                        onProgress = onProgress
+                    )
+                    if (remuxed && outputFile.exists() && outputFile.length() > 0L) {
+                        return@withContext AudioExtractionResult.Success(
+                            outputPath = outputFile.absolutePath,
+                            sizeBytes = outputFile.length()
+                        )
+                    }
+                    if (outputFile.exists()) outputFile.delete()
+                }
+                null // Fall back to Media3 Transformer for non-AAC tracks or remux failure
+            } catch (_: Exception) {
+                if (outputFile.exists()) outputFile.delete()
+                null
+            } finally {
+                runCatching { extractor.release() }
+            }
+        }
+
+        if (probeAndRemux != null) {
+            return probeAndRemux
+        }
+
         return withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { continuation ->
                 var completed = false
@@ -68,13 +130,20 @@ class AudioExtractor(private val context: Context) {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             if (!completed && continuation.isActive) {
                                 completed = true
-                                onProgress(100)
-                                continuation.resume(
-                                    AudioExtractionResult.Success(
-                                        outputPath = outputFile.absolutePath,
-                                        sizeBytes = outputFile.length()
+                                if (outputFile.exists() && outputFile.length() > 0L) {
+                                    onProgress(100)
+                                    continuation.resume(
+                                        AudioExtractionResult.Success(
+                                            outputPath = outputFile.absolutePath,
+                                            sizeBytes = outputFile.length()
+                                        )
                                     )
-                                )
+                                } else {
+                                    if (outputFile.exists()) outputFile.delete()
+                                    continuation.resume(
+                                        AudioExtractionResult.Failure("Extracted audio file was empty.")
+                                    )
+                                }
                             }
                         }
 
@@ -85,6 +154,7 @@ class AudioExtractor(private val context: Context) {
                         ) {
                             if (!completed && continuation.isActive) {
                                 completed = true
+                                if (outputFile.exists()) outputFile.delete()
                                 continuation.resume(
                                     AudioExtractionResult.Failure(
                                         exportException.localizedMessage ?: "Audio extraction failed"
@@ -132,6 +202,72 @@ class AudioExtractor(private val context: Context) {
                     }
                 }
             }
+        }
+    }
+
+    private fun remuxAudioTrack(
+        extractor: MediaExtractor,
+        audioTrackIndex: Int,
+        format: MediaFormat,
+        outputFile: File,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        return try {
+            extractor.selectTrack(audioTrackIndex)
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                -1L
+            }
+            val maxInput = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
+            } else {
+                512 * 1024
+            }
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxTrackIndex = muxer.addTrack(format)
+            muxer.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(maxInput)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var lastPct = 5
+            onProgress(lastPct)
+
+            while (true) {
+                bufferInfo.offset = 0
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                bufferInfo.flags = extractor.sampleFlags
+                muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
+
+                if (durationUs > 0L) {
+                    val pct = ((bufferInfo.presentationTimeUs * 95L) / durationUs).toInt().coerceIn(5, 99)
+                    if (pct > lastPct + 4) {
+                        lastPct = pct
+                        onProgress(pct)
+                    }
+                }
+                if (!extractor.advance()) break
+            }
+
+            onProgress(100)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
         }
     }
 

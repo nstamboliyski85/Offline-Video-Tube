@@ -102,7 +102,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playbackController = OfflinePlaybackController(
         context = application,
         scope = viewModelScope,
-        onPersistPosition = { id, pos -> repository.updatePlaybackPosition(id, pos) }
+        onPersistPosition = { id, pos -> repository.updatePlaybackPosition(id, pos) },
+        onPlaybackError = { message -> _snackbarEvents.tryEmit(message) }
     )
 
     val playerState: StateFlow<OfflinePlayerState> = playbackController.state
@@ -439,24 +440,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val videoId = clip.youtubeVideoId ?: return
         streamResolveJob = viewModelScope.launch {
             val result = feedService.resolveYouTubePlaybackUrl(videoId)
+            val appContext = getApplication<Application>()
+            val resolvedResult = if (result is YouTubeFeedService.PlaybackResolutionResult.Blocked) {
+                val cacheStatus = AppCache.getClipCacheStatus(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = clip.directStreamUrl,
+                    youtubeVideoId = videoId
+                )
+                val cachedUrl = AppCache.getRegisteredStreamUrl(appContext, clip.id)
+                if (cacheStatus.isFullyCached && !cachedUrl.isNullOrBlank()) {
+                    YouTubeFeedService.PlaybackResolutionResult.Stream(
+                        url = cachedUrl,
+                        isHls = false
+                    )
+                } else {
+                    result
+                }
+            } else {
+                result
+            }
             _watchState.update { state ->
                 val current = state.activeClip
                 if (current != null && current.id == clip.id) {
-                    when (result) {
+                    when (resolvedResult) {
                         is YouTubeFeedService.PlaybackResolutionResult.Stream -> state.copy(
                             activeClip = current.copy(
-                                directStreamUrl = result.url,
-                                isDirectDownloadable = !result.isHls
+                                directStreamUrl = resolvedResult.url,
+                                isDirectDownloadable = !resolvedResult.isHls
                             ),
-                            activeStreamUserAgent = result.userAgent,
-                            activeStreamCookieHeader = result.cookieHeader,
+                            activeStreamUserAgent = resolvedResult.userAgent,
+                            activeStreamCookieHeader = resolvedResult.cookieHeader,
                             activeStreamBlockReason = null,
                             activeStreamRequiresSignIn = false,
                             isResolvingActiveStream = false
                         )
                         is YouTubeFeedService.PlaybackResolutionResult.Blocked -> state.copy(
-                            activeStreamBlockReason = result.reason,
-                            activeStreamRequiresSignIn = result.requiresSignIn,
+                            activeStreamBlockReason = resolvedResult.reason,
+                            activeStreamRequiresSignIn = resolvedResult.requiresSignIn,
                             isResolvingActiveStream = false
                         )
                     }
@@ -468,11 +489,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun watchSavedEntity(item: MediaItemEntity) {
-        if (item.isOfflineVideoAvailable) {
+        val videoExists = item.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+        if (videoExists) {
             playbackController.playItem(item, audioOnly = false, openFullPlayer = true)
             return
         }
-        if (item.isOfflineAudioAvailable) {
+        val audioExists = item.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+        if (audioExists) {
             playbackController.playItem(item, audioOnly = true, openFullPlayer = true)
             return
         }
@@ -505,6 +528,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val existing = repository.getMediaById(clip.id)
+            val existingVideoFile = existing?.localVideoPath?.let(::File)
+            if (existingVideoFile != null && existingVideoFile.exists() && existingVideoFile.length() > 0L) {
+                if (extractAudioAfter) {
+                    extractAudioFromItem(existing)
+                } else {
+                    _snackbarEvents.tryEmit("Already downloaded from cache: \"${clip.title}\"")
+                }
+                return@launch
+            }
+
             val streamHint = clip.directStreamUrl ?: existing?.directStreamUrl
             val status = AppCache.getClipCacheStatus(
                 context = context,
@@ -564,11 +597,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun extractAudioFromClip(clip: YouTubeFeedClip) {
         viewModelScope.launch {
             val existing = repository.getMediaById(clip.id)
+            val audioFileOk = existing?.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+            val videoFileOk = existing?.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
             when {
-                existing?.isOfflineAudioAvailable == true -> {
+                audioFileOk && existing != null -> {
                     playbackController.playItem(existing, audioOnly = true)
                 }
-                existing?.isOfflineVideoAvailable == true -> {
+                videoFileOk && existing != null -> {
                     extractAudioFromItem(existing)
                 }
                 else -> {
@@ -600,12 +635,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun extractAudioFromItem(item: MediaItemEntity) {
-        val videoPath = item.localVideoPath
-        if (videoPath.isNullOrBlank()) {
-            _snackbarEvents.tryEmit("Download the video first to extract high-quality audio")
-            return
-        }
         viewModelScope.launch {
+            val appContext = getApplication<Application>()
+            var videoPath = item.localVideoPath
+            var videoFile = videoPath?.let(::File)
+
+            if (videoFile == null || !videoFile.exists() || videoFile.length() == 0L) {
+                val status = AppCache.getClipCacheStatus(
+                    context = appContext,
+                    clipId = item.id,
+                    directStreamUrl = item.directStreamUrl,
+                    youtubeVideoId = item.youtubeVideoId
+                )
+                if (status.isFullyCached) {
+                    val videosDir = File(appContext.filesDir, "offline_videos").apply { mkdirs() }
+                    val restored = File(videosDir, "offline_video_${item.id}.mp4")
+                    val ok = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        AppCache.exportCachedClipToFile(
+                            context = appContext,
+                            clipId = item.id,
+                            outFile = restored,
+                            directStreamUrl = item.directStreamUrl,
+                            youtubeVideoId = item.youtubeVideoId
+                        )
+                    }
+                    if (ok && restored.exists() && restored.length() > 0L) {
+                        videoPath = restored.absolutePath
+                        videoFile = restored
+                        database.mediaDao().updateDownloadProgress(
+                            id = item.id,
+                            status = DownloadStatus.COMPLETED,
+                            progress = 100,
+                            downloadedBytes = restored.length(),
+                            totalBytes = restored.length(),
+                            localVideoPath = restored.absolutePath,
+                            localAudioPath = item.localAudioPath,
+                            errorMessage = null
+                        )
+                    }
+                }
+            }
+
+            if (videoPath.isNullOrBlank() || videoFile == null || !videoFile.exists() || videoFile.length() == 0L) {
+                _snackbarEvents.tryEmit("Download the video from cache first to convert to audio")
+                return@launch
+            }
             val bitrate = userSettings.value.audioQualityKbps
             repository.updateAudioExtraction(
                 id = item.id,

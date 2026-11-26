@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -22,6 +23,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+
+internal fun resolveInitialStartPositionMs(savedPositionMs: Long, durationSeconds: Long): Long {
+    val safePos = savedPositionMs.coerceAtLeast(0L)
+    if (durationSeconds <= 0L) return safePos
+    val durationMs = durationSeconds * 1000L
+    return if (safePos >= (durationMs - 2500L).coerceAtLeast(0L)) 0L else safePos
+}
 
 data class OfflinePlayerState(
     val currentItem: MediaItemEntity? = null,
@@ -50,7 +58,8 @@ private data class PendingQueuePlayback(
 class OfflinePlaybackController(
     context: Context,
     private val scope: CoroutineScope,
-    private val onPersistPosition: suspend (String, Long) -> Unit
+    private val onPersistPosition: suspend (String, Long) -> Unit,
+    private val onPlaybackError: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -86,9 +95,32 @@ class OfflinePlaybackController(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val player = _activePlayer.value ?: return
-            if (playbackState == Player.STATE_READY) {
-                _state.update { it.copy(durationMs = player.duration.coerceAtLeast(0L)) }
+            when (playbackState) {
+                Player.STATE_READY -> {
+                    _state.update { it.copy(durationMs = player.duration.coerceAtLeast(0L)) }
+                }
+                Player.STATE_ENDED -> {
+                    positionJob?.cancel()
+                    val finishedId = _state.value.currentItem?.id
+                    val totalDur = player.duration.coerceAtLeast(0L)
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            positionMs = totalDur,
+                            durationMs = totalDur
+                        )
+                    }
+                    if (finishedId != null) {
+                        scope.launch(Dispatchers.IO) { onPersistPosition(finishedId, 0L) }
+                    }
+                }
             }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            positionJob?.cancel()
+            _state.update { it.copy(isPlaying = false) }
+            onPlaybackError(error.localizedMessage ?: "Offline playback failed for this media file.")
         }
     }
 
@@ -106,7 +138,15 @@ class OfflinePlaybackController(
             controllerFuture = future
             future.addListener(
                 {
-                    val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
+                    val controller = runCatching { future.get() }.getOrNull()
+                    if (controller == null) {
+                        controllerFuture = null
+                        if (pendingPlayback != null) {
+                            pendingPlayback = null
+                            onPlaybackError("Unable to connect to media playback service.")
+                        }
+                        return@addListener
+                    }
                     controller.addListener(playerListener)
                     _activePlayer.value = controller
                     pendingPlayback?.let { pending ->
@@ -116,6 +156,8 @@ class OfflinePlaybackController(
                 },
                 ContextCompat.getMainExecutor(appContext)
             )
+        }.onFailure {
+            controllerFuture = null
         }
     }
 
@@ -134,8 +176,8 @@ class OfflinePlaybackController(
         }
     }
 
-    fun playItem(item: MediaItemEntity, audioOnly: Boolean, openFullPlayer: Boolean = true) {
-        playQueue(
+    fun playItem(item: MediaItemEntity, audioOnly: Boolean, openFullPlayer: Boolean = true): Boolean {
+        return playQueue(
             items = listOf(item),
             audioOnly = audioOnly,
             startIndex = 0,
@@ -160,7 +202,7 @@ class OfflinePlaybackController(
             } ?: return@mapNotNull null
 
             val file = File(path)
-            if (!file.exists()) return@mapNotNull null
+            if (!file.exists() || file.length() <= 0L) return@mapNotNull null
 
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.fromFile(file))
@@ -180,7 +222,10 @@ class OfflinePlaybackController(
             entity to mediaItem
         }
 
-        if (pairs.isEmpty()) return false
+        if (pairs.isEmpty()) {
+            onPlaybackError("Offline media file was not found on device.")
+            return false
+        }
 
         val playable = pairs.map { it.first }
         val mediaItems = pairs.map { it.second }
@@ -189,7 +234,10 @@ class OfflinePlaybackController(
             ?: startIndex.coerceIn(0, playable.lastIndex)
 
         val startEntity = playable[resolvedIndex]
-        val startPos = startEntity.lastPlaybackPositionMs.coerceAtLeast(0L)
+        val startPos = resolveInitialStartPositionMs(
+            savedPositionMs = startEntity.lastPlaybackPositionMs,
+            durationSeconds = startEntity.durationSeconds
+        )
 
         val pending = PendingQueuePlayback(
             playable = playable,
@@ -249,6 +297,11 @@ class OfflinePlaybackController(
         if (player.isPlaying) {
             player.pause()
         } else {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0L)
+            } else if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
             player.play()
         }
     }

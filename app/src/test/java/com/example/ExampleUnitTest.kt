@@ -1,15 +1,26 @@
 package com.example
 
 import com.example.data.media.AppCache
+import com.example.data.media.CacheSpanRecord
 import com.example.data.media.CachedClipStatus
+import com.example.data.media.SpanReadSlice
+import com.example.data.media.calculateCacheCoverage
+import com.example.data.media.computeSpanReadSlices
+import com.example.data.media.findFirstAudioTrackIndex
+import com.example.data.media.isAacAudioMime
+import com.example.data.media.resolveInitialStartPositionMs
 import com.example.data.remote.YouTubeFeedService
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class ExampleUnitTest {
 
@@ -116,5 +127,92 @@ class ExampleUnitTest {
         val full = CachedClipStatus("clip_abc123", 1024L, 1024L, isFullyCached = true, progressPercent = 100)
         assertTrue(full.isInCache)
         assertFalse(full.isPartiallyCached)
+    }
+
+    @Test
+    fun calculateCacheCoverage_handlesContiguousOutOfOrderAndGappedSpans() {
+        // Out-of-order (e.g. moov atom cached at end, then body cached from 0) merges to 100%
+        val moovAndBody = listOf(
+            CacheSpanRecord(900L, 100L, true),
+            CacheSpanRecord(0L, 900L, true)
+        )
+        assertEquals(1000L to true, calculateCacheCoverage(moovAndBody, 1000L, markedFullyBuffered = false))
+
+        // Overlapping spans are merged without overcounting
+        val overlapping = listOf(
+            CacheSpanRecord(0L, 600L, true),
+            CacheSpanRecord(400L, 600L, true)
+        )
+        assertEquals(1000L to true, calculateCacheCoverage(overlapping, 1000L, markedFullyBuffered = false))
+
+        // Gap in the middle is incomplete
+        val gapped = listOf(
+            CacheSpanRecord(0L, 400L, true),
+            CacheSpanRecord(600L, 400L, true)
+        )
+        assertEquals(800L to false, calculateCacheCoverage(gapped, 1000L, markedFullyBuffered = true))
+
+        // Unknown content length requires contiguous from zero + markedFullyBuffered
+        val unknownFull = listOf(
+            CacheSpanRecord(0L, 512L, true),
+            CacheSpanRecord(512L, 512L, true)
+        )
+        assertEquals(1024L to true, calculateCacheCoverage(unknownFull, -1L, markedFullyBuffered = true))
+        assertEquals(1024L to false, calculateCacheCoverage(unknownFull, -1L, markedFullyBuffered = false))
+    }
+
+    @Test
+    fun computeSpanReadSlices_assemblesOverlappingSpansIntoExactBytes() {
+        val original = ByteArray(100) { idx -> idx.toByte() }
+        val span0Bytes = original.copyOfRange(0, 60)
+        val span1Bytes = original.copyOfRange(40, 100)
+
+        val tempDir = createTempDirectory(prefix = "cache_slice_test").toFile()
+        try {
+            val f0 = File(tempDir, "span0.exo").apply { writeBytes(span0Bytes) }
+            val f1 = File(tempDir, "span1.exo").apply { writeBytes(span1Bytes) }
+
+            val records = listOf(
+                CacheSpanRecord(40L, 60L, true),
+                CacheSpanRecord(0L, 60L, true)
+            )
+            val files = listOf(f1, f0)
+            val slices: List<SpanReadSlice> = computeSpanReadSlices(records, 100L)
+            assertEquals(2, slices.size)
+
+            val assembled = ByteArrayOutputStream()
+            for (slice in slices) {
+                val bytes = files[slice.spanIndex].readBytes()
+                assembled.write(bytes, slice.skipBytes.toInt(), slice.readBytes.toInt())
+            }
+            assertArrayEquals(original, assembled.toByteArray())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveInitialStartPositionMs_resetsToZeroWhenNearOrPastEnd() {
+        // Middle of 15s video -> resume where user left off
+        assertEquals(6_000L, resolveInitialStartPositionMs(savedPositionMs = 6_000L, durationSeconds = 15L))
+        // Near or at end of 15s video -> restart from 0:00 for "watch it again"
+        assertEquals(0L, resolveInitialStartPositionMs(savedPositionMs = 13_500L, durationSeconds = 15L))
+        assertEquals(0L, resolveInitialStartPositionMs(savedPositionMs = 15_000L, durationSeconds = 15L))
+        // Negative / unknown duration -> clamped safely
+        assertEquals(0L, resolveInitialStartPositionMs(savedPositionMs = -500L, durationSeconds = 15L))
+        assertEquals(4_200L, resolveInitialStartPositionMs(savedPositionMs = 4_200L, durationSeconds = 0L))
+    }
+
+    @Test
+    fun audioExtractorTrackHelpers_identifyAacAndFirstAudioTrack() {
+        assertTrue(isAacAudioMime("audio/mp4a-latm"))
+        assertTrue(isAacAudioMime("audio/AAC"))
+        assertFalse(isAacAudioMime("audio/opus"))
+        assertFalse(isAacAudioMime("video/avc"))
+        assertFalse(isAacAudioMime(null))
+
+        assertEquals(1, findFirstAudioTrackIndex(listOf("video/avc", "audio/mp4a-latm")))
+        assertEquals(0, findFirstAudioTrackIndex(listOf("audio/mpeg")))
+        assertEquals(-1, findFirstAudioTrackIndex(listOf("video/avc", null)))
     }
 }

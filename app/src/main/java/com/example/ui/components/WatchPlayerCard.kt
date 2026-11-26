@@ -72,6 +72,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -125,7 +128,7 @@ fun WatchPlayerCard(
     val isPartiallyCached = cacheStatus.isPartiallyCached
 
     var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
-    var exoError by remember(clip.id, activeDirectStream) { mutableStateOf(false) }
+    var exoError by remember(clip.id, activeDirectStream, autoPlayNonce) { mutableStateOf(false) }
     var webError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
 
@@ -275,10 +278,14 @@ fun WatchPlayerCard(
                                     }
                                 }
                             val simpleCache = AppCache.getInstance(context)
-                            val cacheDataSourceFactory = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                            val cacheWriteSinkFactory = CacheDataSink.Factory()
+                                .setCache(simpleCache)
+                                .setFragmentSize(512L * 1024L)
+                            val cacheDataSourceFactory = CacheDataSource.Factory()
                                 .setCache(simpleCache)
                                 .setUpstreamDataSourceFactory(httpFactory)
-                                .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                                .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
+                                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
                             AppCache.registerClipStream(
                                 context = context,
@@ -297,8 +304,13 @@ fun WatchPlayerCard(
                                     }
                                 }
                                 .build()
+                            val loadControl = DefaultLoadControl.Builder()
+                                .setBufferDurationsMs(15_000, 300_000, 1_500, 3_000)
+                                .setPrioritizeTimeOverSizeThresholds(true)
+                                .build()
                             ExoPlayer.Builder(context)
                                 .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
+                                .setLoadControl(loadControl)
                                 .build()
                                 .apply {
                                     addListener(object : Player.Listener {
@@ -324,6 +336,17 @@ fun WatchPlayerCard(
                                     prepare()
                                     playWhenReady = true
                                 }
+                        }
+
+                        LaunchedEffect(inlinePlayer, autoPlayNonce) {
+                            if (autoPlayNonce > 0L) {
+                                if (inlinePlayer.playbackState == Player.STATE_ENDED) {
+                                    inlinePlayer.seekTo(0L)
+                                }
+                                if (!inlinePlayer.isPlaying) {
+                                    inlinePlayer.play()
+                                }
+                            }
                         }
 
                         LaunchedEffect(inlinePlayer, clip.id) {

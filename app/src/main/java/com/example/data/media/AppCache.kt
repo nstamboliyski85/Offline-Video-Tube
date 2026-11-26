@@ -22,6 +22,105 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
+internal data class CacheSpanRecord(
+    val position: Long,
+    val length: Long,
+    val isCached: Boolean
+)
+
+internal data class SpanReadSlice(
+    val spanIndex: Int,
+    val skipBytes: Long,
+    val readBytes: Long
+)
+
+internal fun calculateCacheCoverage(
+    spans: List<CacheSpanRecord>,
+    contentLength: Long,
+    markedFullyBuffered: Boolean
+): Pair<Long, Boolean> {
+    val cachedSpans = spans
+        .filter { it.isCached && it.length > 0L }
+        .sortedBy { it.position }
+    if (cachedSpans.isEmpty()) return 0L to false
+
+    // Merge intervals to calculate exact disjoint cached bytes & contiguous coverage from 0
+    var mergedBytes = 0L
+    var curStart = -1L
+    var curEnd = -1L
+    var contiguousFromZeroEnd = 0L
+
+    for (span in cachedSpans) {
+        val start = if (contentLength > 0L) span.position.coerceIn(0L, contentLength) else span.position.coerceAtLeast(0L)
+        val rawEnd = span.position + span.length
+        val end = if (contentLength > 0L) rawEnd.coerceIn(0L, contentLength) else rawEnd.coerceAtLeast(0L)
+        if (end <= start) continue
+
+        if (curStart < 0L) {
+            curStart = start
+            curEnd = end
+        } else if (start <= curEnd) {
+            if (end > curEnd) curEnd = end
+        } else {
+            mergedBytes += (curEnd - curStart)
+            if (curStart == 0L && curEnd > contiguousFromZeroEnd) {
+                contiguousFromZeroEnd = curEnd
+            }
+            curStart = start
+            curEnd = end
+        }
+    }
+    if (curStart >= 0L) {
+        mergedBytes += (curEnd - curStart)
+        if (curStart == 0L && curEnd > contiguousFromZeroEnd) {
+            contiguousFromZeroEnd = curEnd
+        }
+    }
+
+    val isFull = if (contentLength > 0L) {
+        contiguousFromZeroEnd >= contentLength
+    } else {
+        markedFullyBuffered && contiguousFromZeroEnd > 0L && contiguousFromZeroEnd >= mergedBytes
+    }
+    val reportedBytes = if (contentLength > 0L) {
+        mergedBytes.coerceAtMost(contentLength)
+    } else {
+        mergedBytes
+    }
+    return reportedBytes to isFull
+}
+
+internal fun computeSpanReadSlices(
+    spans: List<CacheSpanRecord>,
+    contentLength: Long
+): List<SpanReadSlice> {
+    val indexed = spans
+        .mapIndexedNotNull { idx, span ->
+            if (span.isCached && span.length > 0L) idx to span else null
+        }
+        .sortedBy { it.second.position }
+
+    val slices = mutableListOf<SpanReadSlice>()
+    var writtenUpTo = 0L
+    for ((origIdx, span) in indexed) {
+        val spanStart = span.position
+        val spanEnd = if (contentLength > 0L) {
+            minOf(span.position + span.length, contentLength)
+        } else {
+            span.position + span.length
+        }
+        if (spanStart > writtenUpTo) break
+        if (spanEnd <= writtenUpTo) continue
+
+        val skip = writtenUpTo - spanStart
+        val count = spanEnd - writtenUpTo
+        slices.add(SpanReadSlice(spanIndex = origIdx, skipBytes = skip, readBytes = count))
+        writtenUpTo = spanEnd
+        if (contentLength > 0L && writtenUpTo >= contentLength) break
+    }
+    return slices
+}
+
 data class CachedClipStatus(
     val cacheKey: String?,
     val cachedBytes: Long,
@@ -120,6 +219,11 @@ object AppCache {
         }
     }
 
+    fun getRegisteredStreamUrl(context: Context, clipId: String): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return clipUrlMap[clipId]?.takeIf { it.isNotBlank() }
+    }
+
     fun registerClipStream(
         context: Context,
         clipId: String,
@@ -215,8 +319,13 @@ object AppCache {
         }
 
         val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(matchedKey))
-        val totalSpanBytes = spans.filter { it.isCached }.sumOf { it.length }
-        if (totalSpanBytes <= 0L) {
+        val records = spans.map { CacheSpanRecord(it.position, it.length, it.isCached) }
+        val (cachedBytes, isFullyCached) = calculateCacheCoverage(
+            spans = records,
+            contentLength = contentLength,
+            markedFullyBuffered = clipId in clipFullyBufferedSet
+        )
+        if (cachedBytes <= 0L) {
             return CachedClipStatus(
                 cacheKey = null,
                 cachedBytes = 0L,
@@ -226,46 +335,19 @@ object AppCache {
             )
         }
 
-        val contiguousFromZero = if (contentLength > 0L) {
-            cache.getCachedBytes(matchedKey, 0L, contentLength)
-        } else {
-            totalSpanBytes
-        }
-
-        val isFullyCached = if (contentLength > 0L) {
-            contiguousFromZero >= contentLength
-        } else {
-            clipId in clipFullyBufferedSet && areSpansContiguousFromZero(spans)
-        }
-
         val progressPercent = when {
             isFullyCached -> 100
-            contentLength > 0L -> ((contiguousFromZero * 100L) / contentLength).toInt().coerceIn(1, 99)
+            contentLength > 0L -> ((cachedBytes * 100L) / contentLength).toInt().coerceIn(1, 99)
             else -> 50
         }
 
         return CachedClipStatus(
             cacheKey = matchedKey,
-            cachedBytes = if (contentLength > 0L) contiguousFromZero.coerceAtLeast(totalSpanBytes) else totalSpanBytes,
+            cachedBytes = cachedBytes,
             contentLength = contentLength,
             isFullyCached = isFullyCached,
             progressPercent = progressPercent
         )
-    }
-
-    private fun areSpansContiguousFromZero(spans: Iterable<CacheSpan>): Boolean {
-        var expectedPos = 0L
-        var anyCached = false
-        for (span in spans) {
-            if (!span.isCached) continue
-            if (span.position > expectedPos) return false
-            val spanEnd = span.position + span.length
-            if (spanEnd > expectedPos) {
-                expectedPos = spanEnd
-                anyCached = true
-            }
-        }
-        return anyCached && expectedPos > 0L
     }
 
     fun exportCachedClipToFile(
@@ -284,8 +366,9 @@ object AppCache {
         val cache = getInstance(context)
         outFile.parentFile?.mkdirs()
 
-        return runCatching {
-            if (status.contentLength > 0L) {
+        // Primary path: Media3 read-only CacheDataSource
+        if (status.contentLength > 0L) {
+            val exportedViaDataSource = runCatching {
                 val readOnlyCacheDataSource = CacheDataSource.Factory()
                     .setCache(cache)
                     .setUpstreamDataSourceFactory(null)
@@ -313,20 +396,51 @@ object AppCache {
                 } finally {
                     runCatching { readOnlyCacheDataSource.close() }
                 }
-            } else {
-                val spans = cache.getCachedSpans(cacheKey)
-                FileOutputStream(outFile).use { fos ->
-                    for (span in spans) {
-                        val spanFile = span.file
-                        if (span.isCached && spanFile != null && spanFile.exists()) {
-                            spanFile.inputStream().use { fis ->
-                                fis.copyTo(fos)
+                outFile.exists() && outFile.length() >= status.contentLength
+            }.getOrDefault(false)
+
+            if (exportedViaDataSource) {
+                return true
+            }
+            if (outFile.exists()) outFile.delete()
+        }
+
+        // Fallback path: direct overlap-safe span file assembly
+        return runCatching {
+            val spanList = cache.getCachedSpans(cacheKey).toList()
+            val records = spanList.map { CacheSpanRecord(it.position, it.length, it.isCached) }
+            val slices = computeSpanReadSlices(records, status.contentLength)
+            if (slices.isEmpty()) return@runCatching false
+
+            FileOutputStream(outFile).use { fos ->
+                val buffer = ByteArray(64 * 1024)
+                for (slice in slices) {
+                    val spanFile = spanList[slice.spanIndex].file ?: return@runCatching false
+                    if (!spanFile.exists()) return@runCatching false
+                    spanFile.inputStream().use { fis ->
+                        var skipped = 0L
+                        while (skipped < slice.skipBytes) {
+                            val s = fis.skip(slice.skipBytes - skipped)
+                            if (s <= 0L) {
+                                if (fis.read() < 0) break
+                                skipped++
+                            } else {
+                                skipped += s
                             }
+                        }
+                        var toCopy = slice.readBytes
+                        while (toCopy > 0L) {
+                            val read = fis.read(buffer, 0, minOf(buffer.size.toLong(), toCopy).toInt())
+                            if (read <= 0) break
+                            fos.write(buffer, 0, read)
+                            toCopy -= read
                         }
                     }
                 }
             }
-            val success = outFile.exists() && outFile.length() > 0L
+
+            val success = outFile.exists() && outFile.length() > 0L &&
+                (status.contentLength <= 0L || outFile.length() >= status.contentLength)
             if (!success) {
                 outFile.delete()
             }
