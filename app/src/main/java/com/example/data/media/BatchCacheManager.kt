@@ -15,7 +15,10 @@ import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.WebViewStreamExtractor
 import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.isProgressiveVideoPlaybackUrl
+import com.example.data.remote.isStreamUrlUnexpired
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +81,7 @@ class BatchCacheManager(
     private val repository: MediaRepository,
     private val mediaDao: MediaDao,
     private val feedService: YouTubeFeedService,
+    private val webViewExtractor: WebViewStreamExtractor? = null,
     private val audioExtractor: AudioExtractor,
     private val scope: CoroutineScope,
     private val onNotify: (String) -> Unit,
@@ -195,7 +199,12 @@ class BatchCacheManager(
                     )
                 }
 
-                val resolvedStream = resolvePlayableStream(clip, existing?.directStreamUrl)
+                var resolvedStream = resolvePlayableStream(
+                    appContext = appContext,
+                    clip = clip,
+                    savedDirectUrl = existing?.directStreamUrl,
+                    forceFresh = false
+                )
                 streamHint = resolvedStream.url
 
                 repository.saveOrMarkWatched(
@@ -208,16 +217,47 @@ class BatchCacheManager(
                     context = appContext,
                     clipId = clip.id,
                     streamUrl = resolvedStream.url,
-                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                )
-
-                writeStreamToSimpleCache(
-                    appContext = appContext,
-                    clipId = clip.id,
-                    streamUrl = resolvedStream.url,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
                     userAgent = resolvedStream.userAgent,
                     cookieHeader = resolvedStream.cookieHeader
                 )
+
+                try {
+                    writeStreamToSimpleCache(
+                        appContext = appContext,
+                        clipId = clip.id,
+                        streamUrl = resolvedStream.url,
+                        userAgent = resolvedStream.userAgent,
+                        cookieHeader = resolvedStream.cookieHeader
+                    )
+                } catch (firstErr: Throwable) {
+                    if (firstErr is CancellationException || !resolvedStream.fromRegisteredCache) {
+                        throw firstErr
+                    }
+                    updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING) }
+                    resolvedStream = resolvePlayableStream(
+                        appContext = appContext,
+                        clip = clip,
+                        savedDirectUrl = existing?.directStreamUrl,
+                        forceFresh = true
+                    )
+                    streamHint = resolvedStream.url
+                    AppCache.registerClipStream(
+                        context = appContext,
+                        clipId = clip.id,
+                        streamUrl = resolvedStream.url,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
+                        userAgent = resolvedStream.userAgent,
+                        cookieHeader = resolvedStream.cookieHeader
+                    )
+                    writeStreamToSimpleCache(
+                        appContext = appContext,
+                        clipId = clip.id,
+                        streamUrl = resolvedStream.url,
+                        userAgent = resolvedStream.userAgent,
+                        cookieHeader = resolvedStream.cookieHeader
+                    )
+                }
                 AppCache.markClipFullyBuffered(appContext, clip.id)
             }
 
@@ -278,30 +318,72 @@ class BatchCacheManager(
     private data class ResolvedCacheStream(
         val url: String,
         val userAgent: String? = null,
-        val cookieHeader: String? = null
+        val cookieHeader: String? = null,
+        val fromRegisteredCache: Boolean = false
     )
 
     private suspend fun resolvePlayableStream(
+        appContext: Context,
         clip: YouTubeFeedClip,
-        savedDirectUrl: String?
+        savedDirectUrl: String?,
+        forceFresh: Boolean
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
-            return when (val res = feedService.resolveYouTubePlaybackUrl(videoId)) {
-                is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
-                    if (res.isHls || res.url.contains(".m3u8", ignoreCase = true)) {
-                        throw IllegalStateException(
-                            "Stream uses adaptive HLS (.m3u8); direct MP4 cache unavailable."
-                        )
+            if (!forceFresh) {
+                val registeredUrl = AppCache.getRegisteredStreamUrl(appContext, clip.id)
+                if (!registeredUrl.isNullOrBlank() &&
+                    isProgressiveVideoPlaybackUrl(registeredUrl) &&
+                    isStreamUrlUnexpired(registeredUrl)
+                ) {
+                    return ResolvedCacheStream(
+                        url = registeredUrl,
+                        userAgent = AppCache.getRegisteredUserAgent(appContext, clip.id)
+                            ?: YouTubeFeedService.MOBILE_USER_AGENT,
+                        cookieHeader = AppCache.getRegisteredCookieHeader(appContext, clip.id)
+                            ?: feedService.getYouTubeCookieHeader(),
+                        fromRegisteredCache = true
+                    )
+                }
+            }
+
+            val apiRes = feedService.resolveYouTubePlaybackUrl(videoId)
+            if (apiRes is YouTubeFeedService.PlaybackResolutionResult.Stream &&
+                !apiRes.isHls &&
+                !apiRes.url.contains(".m3u8", ignoreCase = true)
+            ) {
+                return ResolvedCacheStream(
+                    url = apiRes.url,
+                    userAgent = apiRes.userAgent,
+                    cookieHeader = apiRes.cookieHeader ?: feedService.getYouTubeCookieHeader()
+                )
+            }
+
+            if (webViewExtractor != null) {
+                when (val webRes = webViewExtractor.extractStream(videoId)) {
+                    is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
+                        if (!webRes.isHls && !webRes.url.contains(".m3u8", ignoreCase = true)) {
+                            return ResolvedCacheStream(
+                                url = webRes.url,
+                                userAgent = webRes.userAgent,
+                                cookieHeader = webRes.cookieHeader ?: feedService.getYouTubeCookieHeader()
+                            )
+                        }
                     }
-                    ResolvedCacheStream(
-                        url = res.url,
-                        userAgent = res.userAgent,
-                        cookieHeader = res.cookieHeader
+                    is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
+                        throw IllegalStateException(webRes.reason)
+                    }
+                }
+            }
+
+            when (apiRes) {
+                is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
+                    throw IllegalStateException(
+                        "Stream uses adaptive HLS (.m3u8); direct MP4 cache unavailable."
                     )
                 }
                 is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
-                    throw IllegalStateException(res.reason)
+                    throw IllegalStateException(apiRes.reason)
                 }
             }
         }
@@ -330,6 +412,13 @@ class BatchCacheManager(
             streamHost.endsWith(".youtube.com", true) ||
             streamHost.equals("googlevideo.com", true) ||
             streamHost.endsWith(".googlevideo.com", true)
+        val effectiveOrigin = if (userAgent?.contains("Mobile", ignoreCase = true) == true) {
+            "https://m.youtube.com"
+        } else {
+            "https://www.youtube.com"
+        }
+        val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
+            ?: if (isYouTubeRelated) feedService.getYouTubeCookieHeader() else null
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -341,11 +430,11 @@ class BatchCacheManager(
                 }
                 val headers = mutableMapOf<String, String>()
                 if (isYouTubeRelated) {
-                    headers["Referer"] = "https://www.youtube.com/"
-                    headers["Origin"] = "https://www.youtube.com"
+                    headers["Referer"] = "$effectiveOrigin/"
+                    headers["Origin"] = effectiveOrigin
                 }
-                if (!cookieHeader.isNullOrBlank()) {
-                    headers["Cookie"] = cookieHeader
+                if (!effectiveCookie.isNullOrBlank()) {
+                    headers["Cookie"] = effectiveCookie
                 }
                 if (headers.isNotEmpty()) {
                     setDefaultRequestProperties(headers)

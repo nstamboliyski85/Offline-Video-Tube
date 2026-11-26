@@ -109,7 +109,7 @@ fun WatchScreen(
     onPlayOfflineAudio: (MediaItemEntity) -> Unit,
     onExtractOfflineAudio: (MediaItemEntity) -> Unit,
     onExtractAudioFromClip: (YouTubeFeedClip) -> Unit,
-    onStreamCaptured: (String, String) -> Unit,
+    onStreamCaptured: (String, String, String?, String?) -> Unit,
     onRequestResolveStream: (YouTubeFeedClip) -> Unit,
     onOpenYouTubeSignIn: () -> Unit,
     onImportLocalMedia: () -> Unit,
@@ -148,16 +148,24 @@ fun WatchScreen(
     val query = watchState.searchOrUrlInput.trim()
     val hasActiveYouTubeSearch = watchState.activeSearchQuery.isNotBlank() || watchState.isSearchingYouTube
     val filteredOpenAccess = remember(watchState.openAccessClips, query) {
-        if (query.isBlank() || query.startsWith("http")) watchState.openAccessClips
+        val base = if (query.isBlank() || query.startsWith("http")) watchState.openAccessClips
         else watchState.openAccessClips.filter {
             it.title.contains(query, true) || it.channelName.contains(query, true)
         }
+        base.distinctBy { it.id }
     }
     val filteredFeeds = remember(watchState.feedClips, query) {
-        if (query.isBlank() || query.startsWith("http")) watchState.feedClips
+        val base = if (query.isBlank() || query.startsWith("http")) watchState.feedClips
         else watchState.feedClips.filter {
             it.title.contains(query, true) || it.channelName.contains(query, true)
         }
+        base.distinctBy { it.id }
+    }
+    val uniqueSearchResults = remember(watchState.searchResults) {
+        watchState.searchResults.distinctBy { it.id }
+    }
+    val uniqueWatchedClips = remember(watchedClips) {
+        watchedClips.distinctBy { it.id }
     }
     val visibleBatchCandidates = remember(
         selectedTab,
@@ -293,6 +301,7 @@ fun WatchScreen(
                     streamCookieHeader = watchState.activeStreamCookieHeader,
                     streamBlockReason = watchState.activeStreamBlockReason,
                     streamRequiresSignIn = watchState.activeStreamRequiresSignIn,
+                    isYouTubeSignedIn = watchState.isYouTubeSignedIn,
                     autoPlayNonce = watchState.autoPlayRequestNonce,
                     onRequestResolveStream = { onRequestResolveStream(active) },
                     onOpenYouTubeSignIn = onOpenYouTubeSignIn,
@@ -620,7 +629,7 @@ fun WatchScreen(
                     }
                 }
             } else {
-                items(watchState.searchResults, key = { "search_${it.id}" }) { clip ->
+                items(uniqueSearchResults, key = { "search_${it.id}" }) { clip ->
                     val saved = allMediaMap[clip.id]
                     FeedClipRowCard(
                         clip = clip,
@@ -651,7 +660,7 @@ fun WatchScreen(
 
         // Watched Clips Section
         if (selectedTab == WatchFeedTab.WATCHED) {
-            if (watchedClips.isEmpty()) {
+            if (uniqueWatchedClips.isEmpty()) {
                 item {
                     Text(
                         text = "Clips you watch appear here and cache locally so you can save them offline anytime.",
@@ -661,7 +670,7 @@ fun WatchScreen(
                     )
                 }
             } else {
-                items(watchedClips, key = { "watched_${it.id}" }) { entity ->
+                items(uniqueWatchedClips, key = { "watched_${it.id}" }) { entity ->
                     val asClip = YouTubeFeedClip(
                         id = entity.id,
                         title = entity.title,

@@ -16,6 +16,9 @@ import com.example.data.media.resolveInitialStartPositionMs
 import com.example.data.media.resolveMediaShareMimeType
 import com.example.data.media.sanitizeMediaDisplayTitle
 import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.isProgressiveVideoPlaybackUrl
+import com.example.data.remote.isStreamUrlUnexpired
+import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import org.junit.Assert.assertArrayEquals
@@ -85,6 +88,47 @@ class ExampleUnitTest {
         val header = feedService.buildSapisidAuthHeader("PREF=tz=UTC; SAPISID=test_sapisid_value; SID=abc")
         assertTrue(header != null && Regex("^SAPISIDHASH \\d+_[0-9a-f]{40}$").matches(header))
         assertNull(feedService.buildSapisidAuthHeader("PREF=tz=UTC; VISITOR_INFO1_LIVE=xyz"))
+
+        val multiScheme = feedService.buildSapisidAuthHeader(
+            cookieHeader = "SAPISID=s1; __Secure-1PAPISID=p1; __Secure-3PAPISID=p3",
+            origin = "https://m.youtube.com"
+        )
+        assertTrue(multiScheme != null)
+        assertTrue(multiScheme!!.contains("SAPISIDHASH "))
+        assertTrue(multiScheme.contains("SAPISID1PHASH "))
+        assertTrue(multiScheme.contains("SAPISID3PHASH "))
+    }
+
+    @Test
+    fun progressivePlaybackHelpers_validateAndSanitizeCapturedUrls() {
+        val prog18 = "https://rr1---sn.googlevideo.com/videoplayback?expire=2000000000&itag=18&sparams=expire%2Citag&sig=abc&range=0-65535&rn=1&rbuf=0"
+        assertTrue(isProgressiveVideoPlaybackUrl(prog18))
+        val sanitized = sanitizeCapturedStreamUrl(prog18)
+        assertEquals(
+            "https://rr1---sn.googlevideo.com/videoplayback?expire=2000000000&itag=18&sparams=expire%2Citag&sig=abc",
+            sanitized
+        )
+
+        // Parameter inside sparams must be retained
+        val signedRange = "https://rr1---sn.googlevideo.com/videoplayback?expire=2000000000&itag=22&sparams=expire%2Citag%2Crange&range=0-100&rn=2"
+        assertEquals(
+            "https://rr1---sn.googlevideo.com/videoplayback?expire=2000000000&itag=22&sparams=expire%2Citag%2Crange&range=0-100",
+            sanitizeCapturedStreamUrl(signedRange)
+        )
+
+        // DASH video-only itag=137 and HLS/blob URLs must be rejected
+        assertFalse(isProgressiveVideoPlaybackUrl("https://rr1---sn.googlevideo.com/videoplayback?itag=137&mime=video/mp4"))
+        assertNull(sanitizeCapturedStreamUrl("https://rr1---sn.googlevideo.com/videoplayback?itag=137&mime=video/mp4"))
+        assertNull(sanitizeCapturedStreamUrl("blob:https://m.youtube.com/1234-5678"))
+        assertNull(sanitizeCapturedStreamUrl("https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"))
+
+        // Non-YouTube direct MP4 still passes through
+        assertEquals("https://cdn.example.org/video.mp4?token=1", sanitizeCapturedStreamUrl("https://cdn.example.org/video.mp4?token=1"))
+
+        // Expiry checks
+        assertTrue(isStreamUrlUnexpired(prog18, nowEpochSeconds = 1_999_999_000L))
+        assertFalse(isStreamUrlUnexpired(prog18, nowEpochSeconds = 1_999_999_950L))
+        assertTrue(isStreamUrlUnexpired("https://cdn.example.org/video.mp4", nowEpochSeconds = 2_000_000_000L))
     }
 
     @Test

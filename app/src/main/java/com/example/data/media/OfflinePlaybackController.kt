@@ -114,6 +114,7 @@ class OfflinePlaybackController(
                         scope.launch(Dispatchers.IO) { onPersistPosition(finishedId, 0L) }
                     }
                 }
+                else -> Unit
             }
         }
 

@@ -939,15 +939,15 @@ fun YouTubeSignInDialog(
                             cookieManager.flush()
                             val ytCookie = cookieManager.getCookie("https://www.youtube.com").orEmpty()
                             val mCookie = cookieManager.getCookie("https://m.youtube.com").orEmpty()
-                            val combined = "$ytCookie; $mCookie"
+                            val rootCookie = cookieManager.getCookie("https://youtube.com").orEmpty()
+                            val combined = "$ytCookie; $mCookie; $rootCookie"
                             val hasLogin = combined.contains("SAPISID=") ||
                                 combined.contains("__Secure-3PAPISID=") ||
-                                combined.contains("LOGIN_INFO=")
+                                combined.contains("__Secure-1PAPISID=") ||
+                                combined.contains("LOGIN_INFO=") ||
+                                (combined.contains("SID=") && combined.contains("HSID="))
                             if (hasLogin) {
                                 detectedSession = true
-                                if (url?.contains("youtube.com", ignoreCase = true) == true) {
-                                    onAuthUpdated()
-                                }
                             }
                         }
                     }
@@ -960,8 +960,13 @@ fun YouTubeSignInDialog(
     DisposableEffect(Unit) {
         onDispose {
             runCatching { CookieManager.getInstance().flush() }
-            webView?.stopLoading()
-            webView?.destroy()
+            runCatching {
+                webView?.stopLoading()
+                webView?.onPause()
+                (webView?.parent as? ViewGroup)?.removeView(webView)
+                webView?.removeAllViews()
+                webView?.destroy()
+            }
         }
     }
 

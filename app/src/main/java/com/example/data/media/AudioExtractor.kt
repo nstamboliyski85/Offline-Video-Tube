@@ -246,7 +246,15 @@ class AudioExtractor(private val context: Context) {
 
                 bufferInfo.size = sampleSize
                 bufferInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                bufferInfo.flags = extractor.sampleFlags
+                val sampleFlags = extractor.sampleFlags
+                var codecFlags = 0
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                }
+                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                }
+                bufferInfo.flags = codecFlags
                 muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
 
                 if (durationUs > 0L) {

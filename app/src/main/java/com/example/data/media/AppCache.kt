@@ -142,6 +142,8 @@ object AppCache {
     private const val PREFS_NAME = "app_cache_clip_index"
     private const val KEY_URL_PREFIX = "url_"
     private const val KEY_YT_PREFIX = "yt_"
+    private const val KEY_UA_PREFIX = "ua_"
+    private const val KEY_COOKIE_PREFIX = "ck_"
     private const val KEY_FULL_PREFIX = "full_"
 
     private val _cacheUpdates = MutableStateFlow(0L)
@@ -149,6 +151,8 @@ object AppCache {
 
     private val clipUrlMap = ConcurrentHashMap<String, String>()
     private val clipYoutubeIdMap = ConcurrentHashMap<String, String>()
+    private val clipUserAgentMap = ConcurrentHashMap<String, String>()
+    private val clipCookieMap = ConcurrentHashMap<String, String>()
     private val clipFullyBufferedSet = ConcurrentHashMap.newKeySet<String>()
     private var indexLoaded = false
 
@@ -212,6 +216,12 @@ object AppCache {
                 key.startsWith(KEY_YT_PREFIX) && value is String -> {
                     clipYoutubeIdMap[key.removePrefix(KEY_YT_PREFIX)] = value
                 }
+                key.startsWith(KEY_UA_PREFIX) && value is String -> {
+                    clipUserAgentMap[key.removePrefix(KEY_UA_PREFIX)] = value
+                }
+                key.startsWith(KEY_COOKIE_PREFIX) && value is String -> {
+                    clipCookieMap[key.removePrefix(KEY_COOKIE_PREFIX)] = value
+                }
                 key.startsWith(KEY_FULL_PREFIX) && value == true -> {
                     clipFullyBufferedSet.add(key.removePrefix(KEY_FULL_PREFIX))
                 }
@@ -224,11 +234,23 @@ object AppCache {
         return clipUrlMap[clipId]?.takeIf { it.isNotBlank() }
     }
 
+    fun getRegisteredUserAgent(context: Context, clipId: String): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return clipUserAgentMap[clipId]?.takeIf { it.isNotBlank() }
+    }
+
+    fun getRegisteredCookieHeader(context: Context, clipId: String): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return clipCookieMap[clipId]?.takeIf { it.isNotBlank() }
+    }
+
     fun registerClipStream(
         context: Context,
         clipId: String,
         streamUrl: String?,
-        youtubeVideoId: String?
+        youtubeVideoId: String?,
+        userAgent: String? = null,
+        cookieHeader: String? = null
     ) {
         val appContext = context.applicationContext
         ensureIndexLoaded(appContext)
@@ -242,6 +264,16 @@ object AppCache {
         if (!youtubeVideoId.isNullOrBlank()) {
             clipYoutubeIdMap[clipId] = youtubeVideoId
             editor.putString("$KEY_YT_PREFIX$clipId", youtubeVideoId)
+            changed = true
+        }
+        if (!userAgent.isNullOrBlank()) {
+            clipUserAgentMap[clipId] = userAgent
+            editor.putString("$KEY_UA_PREFIX$clipId", userAgent)
+            changed = true
+        }
+        if (!cookieHeader.isNullOrBlank()) {
+            clipCookieMap[clipId] = cookieHeader
+            editor.putString("$KEY_COOKIE_PREFIX$clipId", cookieHeader)
             changed = true
         }
         if (changed) {
@@ -296,10 +328,10 @@ object AppCache {
         clipId: String,
         directStreamUrl: String? = null,
         youtubeVideoId: String? = null
-    ): CachedClipStatus {
+    ): CachedClipStatus = runCatching {
         val cache = getInstance(context)
         val matchedKey = resolveCacheKey(cache, clipId, directStreamUrl, youtubeVideoId)
-            ?: return CachedClipStatus(
+            ?: return@runCatching CachedClipStatus(
                 cacheKey = null,
                 cachedBytes = 0L,
                 contentLength = C.LENGTH_UNSET.toLong(),
@@ -309,7 +341,7 @@ object AppCache {
 
         val spans = cache.getCachedSpans(matchedKey)
         if (spans.isEmpty()) {
-            return CachedClipStatus(
+            return@runCatching CachedClipStatus(
                 cacheKey = null,
                 cachedBytes = 0L,
                 contentLength = C.LENGTH_UNSET.toLong(),
@@ -326,7 +358,7 @@ object AppCache {
             markedFullyBuffered = clipId in clipFullyBufferedSet
         )
         if (cachedBytes <= 0L) {
-            return CachedClipStatus(
+            return@runCatching CachedClipStatus(
                 cacheKey = null,
                 cachedBytes = 0L,
                 contentLength = contentLength,
@@ -341,12 +373,20 @@ object AppCache {
             else -> 50
         }
 
-        return CachedClipStatus(
+        CachedClipStatus(
             cacheKey = matchedKey,
             cachedBytes = cachedBytes,
             contentLength = contentLength,
             isFullyCached = isFullyCached,
             progressPercent = progressPercent
+        )
+    }.getOrElse {
+        CachedClipStatus(
+            cacheKey = null,
+            cachedBytes = 0L,
+            contentLength = C.LENGTH_UNSET.toLong(),
+            isFullyCached = false,
+            progressPercent = 0
         )
     }
 
@@ -465,11 +505,15 @@ object AppCache {
         clipFullyBufferedSet.remove(clipId)
         clipUrlMap.remove(clipId)
         clipYoutubeIdMap.remove(clipId)
+        clipUserAgentMap.remove(clipId)
+        clipCookieMap.remove(clipId)
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove("$KEY_FULL_PREFIX$clipId")
             .remove("$KEY_URL_PREFIX$clipId")
             .remove("$KEY_YT_PREFIX$clipId")
+            .remove("$KEY_UA_PREFIX$clipId")
+            .remove("$KEY_COOKIE_PREFIX$clipId")
             .apply()
         notifyCacheChanged()
     }
@@ -482,6 +526,8 @@ object AppCache {
         clipFullyBufferedSet.clear()
         clipUrlMap.clear()
         clipYoutubeIdMap.clear()
+        clipUserAgentMap.clear()
+        clipCookieMap.clear()
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .clear()

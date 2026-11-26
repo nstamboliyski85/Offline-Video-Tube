@@ -974,7 +974,9 @@ class YouTubeFeedService {
         val cookie = getYouTubeCookieHeader().orEmpty()
         return cookie.contains("SAPISID=") ||
             cookie.contains("__Secure-3PAPISID=") ||
-            cookie.contains("LOGIN_INFO=")
+            cookie.contains("__Secure-1PAPISID=") ||
+            cookie.contains("LOGIN_INFO=") ||
+            (cookie.contains("SID=") && cookie.contains("HSID="))
     }
 
     fun signOutYouTube() {
@@ -989,7 +991,11 @@ class YouTubeFeedService {
         return runCatching {
             val manager = CookieManager.getInstance()
             val merged = linkedMapOf<String, String>()
-            listOf("https://www.youtube.com", "https://m.youtube.com").forEach { url ->
+            listOf(
+                "https://www.youtube.com",
+                "https://m.youtube.com",
+                "https://youtube.com"
+            ).forEach { url ->
                 val raw = manager.getCookie(url).orEmpty()
                 raw.split(';').forEach { part ->
                     val idx = part.indexOf('=')
@@ -1016,100 +1022,45 @@ class YouTubeFeedService {
             }
             .toMap()
         val sapisid = cookies["SAPISID"]
-            ?: cookies["__Secure-3PAPISID"]
-            ?: cookies["__Secure-1PAPISID"]
-            ?: return null
+        val p1 = cookies["__Secure-1PAPISID"]
+        val p3 = cookies["__Secure-3PAPISID"]
+        if (sapisid.isNullOrBlank() && p1.isNullOrBlank() && p3.isNullOrBlank()) {
+            return null
+        }
+
         val timestamp = (System.currentTimeMillis() / 1000L).toString()
-        val raw = "$timestamp $sapisid $origin"
-        val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
-        val hash = digest.joinToString("") { "%02x".format(it) }
-        return "SAPISIDHASH ${timestamp}_${hash}"
+        fun computeHash(scheme: String, secret: String): String {
+            val raw = "$timestamp $secret $origin"
+            val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") { "%02x".format(it) }
+            return "$scheme ${timestamp}_${hex}"
+        }
+
+        val parts = buildList {
+            if (!sapisid.isNullOrBlank()) add(computeHash("SAPISIDHASH", sapisid))
+            if (!p1.isNullOrBlank()) add(computeHash("SAPISID1PHASH", p1))
+            if (!p3.isNullOrBlank()) add(computeHash("SAPISID3PHASH", p3))
+        }
+        return parts.joinToString(" ").ifBlank { null }
     }
 
     suspend fun resolveYouTubePlaybackUrl(videoId: String): PlaybackResolutionResult = withContext(Dispatchers.IO) {
         val cookieHeader = getYouTubeCookieHeader()
-        val sapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) }
-        val signedIn = !sapisidAuth.isNullOrBlank()
+        val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
+        val signedIn = hasSapisidAuth || isYouTubeSignedIn()
         val watchContext = fetchWatchPageContext(videoId, cookieHeader)
 
-        val clients = buildList {
-            if (signedIn) {
-                add(
-                    InnerTubeClientConfig(
-                        clientName = "TVHTML5",
-                        clientVersion = "7.20241120.10.00",
-                        youtubeClientId = "7",
-                        userAgent = TV_USER_AGENT,
-                        sendAuth = true
-                    )
-                )
-                add(
-                    InnerTubeClientConfig(
-                        clientName = "MWEB",
-                        clientVersion = "2.20241120.01.00",
-                        youtubeClientId = "2",
-                        userAgent = MOBILE_USER_AGENT,
-                        sendAuth = true
-                    )
-                )
-                add(
-                    InnerTubeClientConfig(
-                        clientName = "WEB_EMBEDDED_PLAYER",
-                        clientVersion = "1.20241120.01.00",
-                        youtubeClientId = "56",
-                        userAgent = DESKTOP_USER_AGENT,
-                        embedUrl = "https://www.youtube.com/",
-                        sendAuth = true
-                    )
-                )
-            }
-            // Native clients must NOT receive browser SAPISIDHASH cookies
-            add(
-                InnerTubeClientConfig(
-                    clientName = "ANDROID_VR",
-                    clientVersion = "1.60.19",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14)",
-                    androidSdkVersion = 34,
-                    sendAuth = false
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "IOS",
-                    clientVersion = "19.29.1",
-                    userAgent = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
-                    deviceMake = "Apple",
-                    deviceModel = "iPhone16,2",
-                    osName = "iPhone",
-                    osVersion = "17.5.1.21F90",
-                    sendAuth = false
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "ANDROID_TESTSUITE",
-                    clientVersion = "1.9",
-                    userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
-                    androidSdkVersion = 34,
-                    sendAuth = false
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                    clientVersion = "2.0",
-                    youtubeClientId = "85",
-                    userAgent = DESKTOP_USER_AGENT,
-                    embedUrl = "https://www.youtube.com/",
-                    sendAuth = false
-                )
-            )
-        }
+        val clients = buildInnerTubeClientList(signedIn = signedIn)
 
         var lastBlock: PlaybackResolutionResult.Blocked? = null
         var hlsFallback: PlaybackResolutionResult.Stream? = null
 
         for (client in clients) {
+            val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
+                buildSapisidAuthHeader(cookieHeader, client.origin)
+            } else {
+                null
+            }
             when (
                 val result = fetchInnerTubeStream(
                     videoId = videoId,
@@ -1117,7 +1068,7 @@ class YouTubeFeedService {
                     preferAudioOnly = false,
                     allowHls = true,
                     cookieHeader = cookieHeader,
-                    sapisidAuth = sapisidAuth,
+                    sapisidAuth = clientSapisidAuth,
                     watchContext = watchContext
                 )
             ) {
@@ -1129,8 +1080,13 @@ class YouTubeFeedService {
                     }
                 }
                 is PlaybackResolutionResult.Blocked -> {
-                    if (lastBlock == null || result.requiresSignIn) {
-                        lastBlock = result
+                    val sanitizedBlock = if (signedIn && !client.sendAuth && result.requiresSignIn) {
+                        result.copy(requiresSignIn = false)
+                    } else {
+                        result
+                    }
+                    if (lastBlock == null || (sanitizedBlock.requiresSignIn && (client.sendAuth || !signedIn))) {
+                        lastBlock = sanitizedBlock
                     }
                 }
             }
@@ -1142,8 +1098,9 @@ class YouTubeFeedService {
                 json = playerJson,
                 preferAudioOnly = false,
                 allowHls = true,
-                userAgent = DESKTOP_USER_AGENT,
-                playerJsPath = watchContext.playerJsPath
+                userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
+                playerJsPath = watchContext.playerJsPath,
+                cookieHeader = cookieHeader
             ).let { htmlResult ->
                 if (htmlResult is PlaybackResolutionResult.Stream) {
                     if (!htmlResult.isHls) {
@@ -1162,6 +1119,13 @@ class YouTubeFeedService {
         // iOS Safari mobile web fallback — frequently provides un-ciphered hlsManifestUrl
         fetchSafariMobileHlsStream(videoId, cookieHeader)?.let { return@withContext it }
 
+        if (signedIn && lastBlock?.requiresSignIn == true) {
+            return@withContext PlaybackResolutionResult.Blocked(
+                reason = "YouTube requested browser verification for this session.",
+                requiresSignIn = false
+            )
+        }
+
         lastBlock ?: PlaybackResolutionResult.Blocked(
             reason = if (signedIn) {
                 "Direct stream could not be extracted. Try Web Player below."
@@ -1172,11 +1136,100 @@ class YouTubeFeedService {
         )
     }
 
+    private fun buildInnerTubeClientList(signedIn: Boolean): List<InnerTubeClientConfig> = buildList {
+        if (signedIn) {
+            add(
+                InnerTubeClientConfig(
+                    clientName = "WEB",
+                    clientVersion = "2.20241120.01.00",
+                    youtubeClientId = "1",
+                    userAgent = DESKTOP_USER_AGENT,
+                    origin = "https://www.youtube.com",
+                    sendAuth = true
+                )
+            )
+            add(
+                InnerTubeClientConfig(
+                    clientName = "MWEB",
+                    clientVersion = "2.20241120.01.00",
+                    youtubeClientId = "2",
+                    userAgent = MOBILE_USER_AGENT,
+                    origin = "https://m.youtube.com",
+                    sendAuth = true
+                )
+            )
+            add(
+                InnerTubeClientConfig(
+                    clientName = "WEB_EMBEDDED_PLAYER",
+                    clientVersion = "1.20241120.01.00",
+                    youtubeClientId = "56",
+                    userAgent = DESKTOP_USER_AGENT,
+                    origin = "https://www.youtube.com",
+                    embedUrl = "https://www.youtube.com/",
+                    sendAuth = true
+                )
+            )
+            add(
+                InnerTubeClientConfig(
+                    clientName = "TVHTML5",
+                    clientVersion = "7.20241120.10.00",
+                    youtubeClientId = "7",
+                    userAgent = TV_USER_AGENT,
+                    origin = "https://www.youtube.com",
+                    sendAuth = true
+                )
+            )
+        }
+        // Native clients must NOT receive browser SAPISIDHASH cookies
+        add(
+            InnerTubeClientConfig(
+                clientName = "ANDROID_VR",
+                clientVersion = "1.60.19",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14)",
+                androidSdkVersion = 34,
+                sendAuth = false
+            )
+        )
+        add(
+            InnerTubeClientConfig(
+                clientName = "IOS",
+                clientVersion = "19.29.1",
+                userAgent = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2",
+                osName = "iPhone",
+                osVersion = "17.5.1.21F90",
+                sendAuth = false
+            )
+        )
+        add(
+            InnerTubeClientConfig(
+                clientName = "ANDROID_TESTSUITE",
+                clientVersion = "1.9",
+                userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
+                androidSdkVersion = 34,
+                sendAuth = false
+            )
+        )
+        add(
+            InnerTubeClientConfig(
+                clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientVersion = "2.0",
+                youtubeClientId = "85",
+                userAgent = DESKTOP_USER_AGENT,
+                origin = "https://www.youtube.com",
+                embedUrl = "https://www.youtube.com/",
+                sendAuth = false
+            )
+        )
+    }
+
     private data class InnerTubeClientConfig(
         val clientName: String,
         val clientVersion: String,
         val userAgent: String,
         val youtubeClientId: String? = null,
+        val origin: String = "https://www.youtube.com",
         val androidSdkVersion: Int? = null,
         val deviceMake: String? = null,
         val deviceModel: String? = null,
@@ -1191,14 +1244,47 @@ class YouTubeFeedService {
         val sts: Int? = null,
         val apiKey: String? = null,
         val playerJsPath: String? = null,
-        val playerResponse: JSONObject? = null
+        val playerResponse: JSONObject? = null,
+        val userAgent: String? = null
     )
 
     private fun fetchWatchPageContext(videoId: String, cookieHeader: String?): WatchPageContext? {
+        val desktop = fetchWatchPageHtml(
+            url = "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1",
+            userAgent = DESKTOP_USER_AGENT,
+            cookieHeader = cookieHeader
+        )
+        val hasStreamingData = desktop?.playerResponse?.optJSONObject("streamingData") != null
+        if (desktop != null && hasStreamingData) {
+            return desktop
+        }
+        val mobile = fetchWatchPageHtml(
+            url = "https://m.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1",
+            userAgent = MOBILE_USER_AGENT,
+            cookieHeader = cookieHeader
+        )
+        return when {
+            mobile?.playerResponse?.optJSONObject("streamingData") != null -> mobile
+            desktop != null -> desktop.copy(
+                playerResponse = desktop.playerResponse ?: mobile?.playerResponse,
+                playerJsPath = desktop.playerJsPath ?: mobile?.playerJsPath,
+                visitorData = desktop.visitorData ?: mobile?.visitorData,
+                sts = desktop.sts ?: mobile?.sts,
+                apiKey = desktop.apiKey ?: mobile?.apiKey
+            )
+            else -> mobile
+        }
+    }
+
+    private fun fetchWatchPageHtml(
+        url: String,
+        userAgent: String,
+        cookieHeader: String?
+    ): WatchPageContext? {
         return runCatching {
             val request = Request.Builder()
-                .url("https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1")
-                .header("User-Agent", DESKTOP_USER_AGENT)
+                .url(url)
+                .header("User-Agent", userAgent)
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header(
                     "Cookie",
@@ -1222,7 +1308,8 @@ class YouTubeFeedService {
                     sts = sts,
                     apiKey = apiKey,
                     playerJsPath = playerJsPath,
-                    playerResponse = playerJson
+                    playerResponse = playerJson,
+                    userAgent = userAgent
                 )
             }
         }.getOrNull()
@@ -1256,7 +1343,8 @@ class YouTubeFeedService {
                     preferAudioOnly = false,
                     allowHls = true,
                     userAgent = IOS_SAFARI_USER_AGENT,
-                    playerJsPath = playerJsPath
+                    playerJsPath = playerJsPath,
+                    cookieHeader = cookieHeader
                 )
                 result as? PlaybackResolutionResult.Stream
             }
@@ -1273,70 +1361,24 @@ class YouTubeFeedService {
         preferAudioOnly: Boolean
     ): StreamResolutionResult.DirectUrl? {
         val cookieHeader = getYouTubeCookieHeader()
-        val sapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) }
-        val signedIn = !sapisidAuth.isNullOrBlank()
+        val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
+        val signedIn = hasSapisidAuth || isYouTubeSignedIn()
         val watchContext = fetchWatchPageContext(videoId, cookieHeader)
 
-        val clients = buildList {
-            if (signedIn) {
-                add(
-                    InnerTubeClientConfig(
-                        clientName = "TVHTML5",
-                        clientVersion = "7.20241120.10.00",
-                        youtubeClientId = "7",
-                        userAgent = TV_USER_AGENT,
-                        sendAuth = true
-                    )
-                )
-                add(
-                    InnerTubeClientConfig(
-                        clientName = "MWEB",
-                        clientVersion = "2.20241120.01.00",
-                        youtubeClientId = "2",
-                        userAgent = MOBILE_USER_AGENT,
-                        sendAuth = true
-                    )
-                )
-            }
-            add(
-                InnerTubeClientConfig(
-                    clientName = "ANDROID_VR",
-                    clientVersion = "1.60.19",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14)",
-                    androidSdkVersion = 34,
-                    sendAuth = false
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "IOS",
-                    clientVersion = "19.29.1",
-                    userAgent = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
-                    deviceMake = "Apple",
-                    deviceModel = "iPhone16,2",
-                    osName = "iPhone",
-                    osVersion = "17.5.1.21F90",
-                    sendAuth = false
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "ANDROID_TESTSUITE",
-                    clientVersion = "1.9",
-                    userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
-                    androidSdkVersion = 34,
-                    sendAuth = false
-                )
-            )
-        }
+        val clients = buildInnerTubeClientList(signedIn = signedIn)
         for (client in clients) {
+            val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
+                buildSapisidAuthHeader(cookieHeader, client.origin)
+            } else {
+                null
+            }
             val resolved = fetchInnerTubeStream(
                 videoId = videoId,
                 client = client,
                 preferAudioOnly = preferAudioOnly,
                 allowHls = false,
                 cookieHeader = cookieHeader,
-                sapisidAuth = sapisidAuth,
+                sapisidAuth = clientSapisidAuth,
                 watchContext = watchContext
             )
             if (resolved is PlaybackResolutionResult.Stream) {
@@ -1352,8 +1394,9 @@ class YouTubeFeedService {
                 json = playerJson,
                 preferAudioOnly = preferAudioOnly,
                 allowHls = false,
-                userAgent = DESKTOP_USER_AGENT,
-                playerJsPath = watchContext.playerJsPath
+                userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
+                playerJsPath = watchContext.playerJsPath,
+                cookieHeader = cookieHeader
             )
             if (htmlRes is PlaybackResolutionResult.Stream) {
                 return StreamResolutionResult.DirectUrl(
@@ -1422,9 +1465,9 @@ class YouTubeFeedService {
             }.toString()
 
             val apiUrl = if (isWebOrTvClient && !watchContext?.apiKey.isNullOrBlank()) {
-                "https://www.youtube.com/youtubei/v1/player?key=${watchContext?.apiKey}&prettyPrint=false"
+                "${client.origin}/youtubei/v1/player?key=${watchContext?.apiKey}&prettyPrint=false"
             } else {
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+                "${client.origin}/youtubei/v1/player?prettyPrint=false"
             }
 
             val requestBuilder = Request.Builder()
@@ -1443,13 +1486,16 @@ class YouTubeFeedService {
                 }
             }
 
-            if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
-                requestBuilder.header("Cookie", cookieHeader)
+            val effectiveCookie = if (client.sendAuth && !cookieHeader.isNullOrBlank()) cookieHeader else null
+            if (effectiveCookie != null) {
+                requestBuilder.header("Cookie", effectiveCookie)
+                requestBuilder.header("Origin", client.origin)
+                requestBuilder.header("X-Origin", client.origin)
+                requestBuilder.header("Referer", "${client.origin}/")
+                requestBuilder.header("X-Goog-AuthUser", "0")
+                requestBuilder.header("X-Youtube-Bootstrap-Logged-In", "true")
                 if (!sapisidAuth.isNullOrBlank()) {
                     requestBuilder.header("Authorization", sapisidAuth)
-                    requestBuilder.header("Origin", "https://www.youtube.com")
-                    requestBuilder.header("X-Origin", "https://www.youtube.com")
-                    requestBuilder.header("X-Goog-AuthUser", "0")
                 }
             }
 
@@ -1468,7 +1514,8 @@ class YouTubeFeedService {
                     preferAudioOnly = preferAudioOnly,
                     allowHls = allowHls,
                     userAgent = client.userAgent,
-                    playerJsPath = watchContext?.playerJsPath
+                    playerJsPath = watchContext?.playerJsPath,
+                    cookieHeader = effectiveCookie
                 )
             }
         }.getOrElse { err ->
@@ -1484,7 +1531,8 @@ class YouTubeFeedService {
         preferAudioOnly: Boolean,
         allowHls: Boolean,
         userAgent: String,
-        playerJsPath: String?
+        playerJsPath: String?,
+        cookieHeader: String? = null
     ): PlaybackResolutionResult {
         val playability = json.optJSONObject("playabilityStatus")
         val status = playability?.optString("status").orEmpty()
@@ -1520,7 +1568,8 @@ class YouTubeFeedService {
                 return PlaybackResolutionResult.Stream(
                     url = bestAudioUrl,
                     isHls = false,
-                    userAgent = userAgent
+                    userAgent = userAgent,
+                    cookieHeader = cookieHeader
                 )
             }
         }
@@ -1543,7 +1592,8 @@ class YouTubeFeedService {
             return PlaybackResolutionResult.Stream(
                 url = bestVideoUrl,
                 isHls = false,
-                userAgent = userAgent
+                userAgent = userAgent,
+                cookieHeader = cookieHeader
             )
         }
 
@@ -1553,7 +1603,8 @@ class YouTubeFeedService {
                 return PlaybackResolutionResult.Stream(
                     url = hlsUrl,
                     isHls = true,
-                    userAgent = userAgent
+                    userAgent = userAgent,
+                    cookieHeader = cookieHeader
                 )
             }
         }
@@ -1709,7 +1760,7 @@ class YouTubeFeedService {
     }
 
     companion object {
-        private const val MOBILE_USER_AGENT =
+        internal const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

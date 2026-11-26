@@ -89,6 +89,8 @@ import com.example.data.model.YouTubeFeedClip
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
+import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.theme.LocalExtendedColors
 
 @OptIn(UnstableApi::class)
@@ -100,12 +102,13 @@ fun WatchPlayerCard(
     onDownloadAudio: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onPlayOffline: (MediaItemEntity) -> Unit,
-    onStreamCaptured: (String, String) -> Unit = { _, _ -> },
+    onStreamCaptured: (String, String, String?, String?) -> Unit = { _, _, _, _ -> },
     isResolvingStream: Boolean = false,
     streamUserAgent: String? = null,
     streamCookieHeader: String? = null,
     streamBlockReason: String? = null,
     streamRequiresSignIn: Boolean = false,
+    isYouTubeSignedIn: Boolean = false,
     autoPlayNonce: Long = 0L,
     onRequestResolveStream: () -> Unit = {},
     onOpenYouTubeSignIn: () -> Unit = {},
@@ -260,13 +263,18 @@ fun WatchPlayerCard(
                         }
                     }
 
-                    !activeDirectStream.isNullOrBlank() && !exoError -> {
+                    !forceWebPlayer && !activeDirectStream.isNullOrBlank() && !exoError -> {
                         val inlinePlayer = remember(clip.id, activeDirectStream, streamUserAgent, streamCookieHeader) {
                             val streamHost = runCatching { Uri.parse(activeDirectStream).host.orEmpty() }.getOrDefault("")
                             val isYouTubeRelated = streamHost.equals("youtube.com", true) ||
                                 streamHost.endsWith(".youtube.com", true) ||
                                 streamHost.equals("googlevideo.com", true) ||
                                 streamHost.endsWith(".googlevideo.com", true)
+                            val effectiveOrigin = if (streamUserAgent?.contains("Mobile", ignoreCase = true) == true) {
+                                "https://m.youtube.com"
+                            } else {
+                                "https://www.youtube.com"
+                            }
                             val isHlsStream = activeDirectStream.contains(".m3u8", ignoreCase = true) ||
                                 activeDirectStream.contains("hls_playlist", ignoreCase = true)
                             val httpFactory = DefaultHttpDataSource.Factory()
@@ -277,11 +285,11 @@ fun WatchPlayerCard(
                                     }
                                     val headers = mutableMapOf<String, String>()
                                     if (isYouTubeRelated) {
-                                        headers["Referer"] = "https://www.youtube.com/"
-                                        headers["Origin"] = "https://www.youtube.com"
+                                        headers["Referer"] = "$effectiveOrigin/"
+                                        headers["Origin"] = effectiveOrigin
                                     }
                                     if (!streamCookieHeader.isNullOrBlank()) {
-                                        headers["Cookie"] = streamCookieHeader!!
+                                        headers["Cookie"] = streamCookieHeader
                                     }
                                     if (headers.isNotEmpty()) {
                                         setDefaultRequestProperties(headers)
@@ -301,7 +309,9 @@ fun WatchPlayerCard(
                                 context = context,
                                 clipId = clip.id,
                                 streamUrl = activeDirectStream,
-                                youtubeVideoId = clip.youtubeVideoId
+                                youtubeVideoId = clip.youtubeVideoId,
+                                userAgent = streamUserAgent,
+                                cookieHeader = streamCookieHeader
                             )
 
                             val mediaItem = MediaItem.Builder()
@@ -481,8 +491,9 @@ fun WatchPlayerCard(
                         val youtubeWatchUrl = clip.youtubeVideoId?.let {
                             "https://m.youtube.com/watch?v=$it"
                         }
-                        val webViewKey = "${clip.id}_${youtubeWatchUrl ?: targetEmbed ?: clip.sourceUrl}"
-                        var capturedOnce by remember(webViewKey) { mutableStateOf(false) }
+                        val webViewKey =
+                            "${clip.id}_${youtubeWatchUrl ?: targetEmbed ?: clip.sourceUrl}_auth_${isYouTubeSignedIn}_nonce_$autoPlayNonce"
+                        val capturedOnce = remember(webViewKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
                         val webView = remember(webViewKey) {
                             runCatching {
@@ -494,28 +505,87 @@ fun WatchPlayerCard(
                                     val cookieManager = CookieManager.getInstance()
                                     cookieManager.setAcceptCookie(true)
                                     cookieManager.setAcceptThirdPartyCookies(this, true)
+                                    cookieManager.flush()
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
                                     settings.mediaPlaybackRequiresUserGesture = false
                                     settings.cacheMode = WebSettings.LOAD_DEFAULT
-                                    settings.userAgentString =
-                                        "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                                    settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
                                     webChromeClient = WebChromeClient()
+
+                                    val disableMseJs = """
+                                        (function() {
+                                          try {
+                                            Object.defineProperty(window, 'MediaSource', {
+                                              get: function() { return undefined; },
+                                              configurable: true
+                                            });
+                                          } catch (e) {
+                                            try { window.MediaSource = undefined; } catch (e2) {}
+                                          }
+                                          try { window.ManagedMediaSource = undefined; } catch (e) {}
+                                        })();
+                                    """.trimIndent()
+
+                                    fun tryCaptureStream(rawUrl: String?) {
+                                        if (rawUrl.isNullOrBlank()) return
+                                        val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
+                                        if (!capturedOnce.compareAndSet(false, true)) return
+                                        post {
+                                            runCatching { cookieManager.flush() }
+                                            val cookies = runCatching {
+                                                listOfNotNull(
+                                                    cookieManager.getCookie("https://www.youtube.com"),
+                                                    cookieManager.getCookie("https://m.youtube.com"),
+                                                    cookieManager.getCookie("https://youtube.com")
+                                                ).filter { it.isNotBlank() }.joinToString("; ").ifBlank { null }
+                                            }.getOrNull()
+                                            onStreamCaptured(
+                                                clip.id,
+                                                cleanUrl,
+                                                YouTubeFeedService.MOBILE_USER_AGENT,
+                                                cookies
+                                            )
+                                        }
+                                    }
+
                                     webViewClient = object : WebViewClient() {
-                                        override fun onLoadResource(view: WebView?, url: String?) {
-                                            super.onLoadResource(view, url)
-                                            if (!capturedOnce && !url.isNullOrBlank()) {
-                                                val clean = url.lowercase().substringBefore('?').substringBefore('#')
-                                                val isCaptureTarget = (clean.endsWith(".mp4") ||
-                                                    clean.endsWith(".m4a") ||
-                                                    clean.endsWith(".mp3") ||
-                                                    clean.endsWith(".webm")) &&
-                                                    !url.contains("googlevideo.com", ignoreCase = true)
-                                                if (isCaptureTarget) {
-                                                    capturedOnce = true
-                                                    onStreamCaptured(clip.id, url)
+                                        override fun onPageStarted(
+                                            view: WebView?,
+                                            url: String?,
+                                            favicon: android.graphics.Bitmap?
+                                        ) {
+                                            super.onPageStarted(view, url, favicon)
+                                            if (youtubeWatchUrl != null) {
+                                                view?.evaluateJavascript(disableMseJs, null)
+                                            }
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            super.onPageFinished(view, url)
+                                            if (youtubeWatchUrl != null) {
+                                                view?.evaluateJavascript(disableMseJs, null)
+                                                view?.evaluateJavascript(
+                                                    "(function(){var v=document.querySelector('video');return v?(v.currentSrc||v.src||''):'';})();"
+                                                ) { rawSrc ->
+                                                    val decoded = rawSrc?.trim()?.removeSurrounding("\"")
+                                                        ?.replace("\\u0026", "&")?.replace("\\/", "/")
+                                                    tryCaptureStream(decoded)
                                                 }
                                             }
+                                        }
+
+                                        override fun onLoadResource(view: WebView?, url: String?) {
+                                            super.onLoadResource(view, url)
+                                            tryCaptureStream(url)
+                                        }
+
+                                        override fun shouldInterceptRequest(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): android.webkit.WebResourceResponse? {
+                                            tryCaptureStream(request?.url?.toString())
+                                            return super.shouldInterceptRequest(view, request)
                                         }
 
                                         override fun onReceivedError(
@@ -579,8 +649,13 @@ fun WatchPlayerCard(
                         } else {
                             DisposableEffect(webViewKey) {
                                 onDispose {
-                                    webView.stopLoading()
-                                    webView.destroy()
+                                    runCatching {
+                                        webView.stopLoading()
+                                        webView.onPause()
+                                        (webView.parent as? ViewGroup)?.removeView(webView)
+                                        webView.removeAllViews()
+                                        webView.destroy()
+                                    }
                                 }
                             }
 

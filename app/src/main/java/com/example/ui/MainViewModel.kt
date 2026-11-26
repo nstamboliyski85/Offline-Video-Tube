@@ -25,7 +25,11 @@ import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.WebViewStreamExtractor
 import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.isProgressiveVideoPlaybackUrl
+import com.example.data.remote.isStreamUrlUnexpired
+import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.theme.ThemePreference
 import kotlinx.coroutines.Dispatchers
 import java.io.File
@@ -41,6 +45,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -102,6 +107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = MediaRepository(application, database.mediaDao())
     private val prefsRepository = UserPreferencesRepository(application)
     private val feedService = YouTubeFeedService()
+    private val webViewExtractor = WebViewStreamExtractor(application, feedService)
     private val audioExtractor = AudioExtractor(application)
 
     private val batchCacheManager = BatchCacheManager(
@@ -109,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository = repository,
         mediaDao = database.mediaDao(),
         feedService = feedService,
+        webViewExtractor = webViewExtractor,
         audioExtractor = audioExtractor,
         scope = viewModelScope,
         onNotify = { message -> _snackbarEvents.tryEmit(message) },
@@ -202,7 +209,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .thenByDescending { it.savedEntity?.isOfflineVideoAvailable == true }
                 .thenByDescending { it.cacheStatus.cachedBytes }
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _watchBatchMode = MutableStateFlow(false)
     val watchBatchMode: StateFlow<Boolean> = _watchBatchMode.asStateFlow()
@@ -256,6 +263,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { AppCache.getInstance(getApplication()) }
+        }
         refreshFeeds()
     }
 
@@ -370,23 +380,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onStreamCaptured(clipId: String, streamUrl: String) {
-        if (streamUrl.contains("googlevideo.com", ignoreCase = true)) return
+    fun onStreamCaptured(
+        clipId: String,
+        streamUrl: String,
+        userAgent: String? = null,
+        cookieHeader: String? = null
+    ) {
+        val sanitized = sanitizeCapturedStreamUrl(streamUrl) ?: return
+        val appContext = getApplication<Application>()
+        val isGoogleVideo = sanitized.contains("googlevideo.com", ignoreCase = true)
+        val effectiveUa = userAgent ?: if (isGoogleVideo) YouTubeFeedService.MOBILE_USER_AGENT else null
+        val effectiveCookie = cookieHeader ?: if (isGoogleVideo) feedService.getYouTubeCookieHeader() else null
+        val activeBefore = _watchState.value.activeClip
+        val youtubeId = if (activeBefore?.id == clipId) activeBefore.youtubeVideoId else null
+
+        AppCache.registerClipStream(
+            context = appContext,
+            clipId = clipId,
+            streamUrl = sanitized,
+            youtubeVideoId = youtubeId,
+            userAgent = effectiveUa,
+            cookieHeader = effectiveCookie
+        )
+
         _watchState.update { state ->
             val active = state.activeClip
             if (active != null && active.id == clipId && active.directStreamUrl.isNullOrBlank()) {
                 state.copy(
                     activeClip = active.copy(
-                        directStreamUrl = streamUrl,
+                        directStreamUrl = sanitized,
                         isDirectDownloadable = true
-                    )
+                    ),
+                    activeStreamUserAgent = effectiveUa ?: state.activeStreamUserAgent,
+                    activeStreamCookieHeader = effectiveCookie ?: state.activeStreamCookieHeader,
+                    activeStreamBlockReason = null,
+                    activeStreamRequiresSignIn = false,
+                    isResolvingActiveStream = false
                 )
             } else {
                 state
             }
         }
-        viewModelScope.launch {
-            repository.updateCapturedStreamUrl(clipId, streamUrl)
+        if (!isGoogleVideo) {
+            viewModelScope.launch {
+                repository.updateCapturedStreamUrl(clipId, sanitized)
+            }
         }
     }
 
@@ -471,45 +509,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun resolveActiveYouTubeStream(clip: YouTubeFeedClip) {
         val videoId = clip.youtubeVideoId ?: return
         streamResolveJob = viewModelScope.launch {
-            val result = feedService.resolveYouTubePlaybackUrl(videoId)
             val appContext = getApplication<Application>()
-            val resolvedResult = if (result is YouTubeFeedService.PlaybackResolutionResult.Blocked) {
-                val cacheStatus = AppCache.getClipCacheStatus(
-                    context = appContext,
-                    clipId = clip.id,
-                    directStreamUrl = clip.directStreamUrl,
-                    youtubeVideoId = videoId
-                )
-                val cachedUrl = AppCache.getRegisteredStreamUrl(appContext, clip.id)
-                if (cacheStatus.isFullyCached && !cachedUrl.isNullOrBlank()) {
+            val cacheStatus = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = clip.directStreamUrl,
+                youtubeVideoId = videoId
+            )
+            val cachedUrl = AppCache.getRegisteredStreamUrl(appContext, clip.id)
+
+            var resolvedResult: YouTubeFeedService.PlaybackResolutionResult =
+                if (!cachedUrl.isNullOrBlank() &&
+                    isProgressiveVideoPlaybackUrl(cachedUrl) &&
+                    isStreamUrlUnexpired(cachedUrl)
+                ) {
                     YouTubeFeedService.PlaybackResolutionResult.Stream(
                         url = cachedUrl,
-                        isHls = false
+                        isHls = false,
+                        userAgent = AppCache.getRegisteredUserAgent(appContext, clip.id)
+                            ?: YouTubeFeedService.MOBILE_USER_AGENT,
+                        cookieHeader = AppCache.getRegisteredCookieHeader(appContext, clip.id)
+                            ?: feedService.getYouTubeCookieHeader()
                     )
                 } else {
-                    result
+                    feedService.resolveYouTubePlaybackUrl(videoId)
                 }
-            } else {
-                result
+
+            if (resolvedResult is YouTubeFeedService.PlaybackResolutionResult.Blocked) {
+                val webResult = webViewExtractor.extractStream(videoId)
+                if (webResult is YouTubeFeedService.PlaybackResolutionResult.Stream) {
+                    resolvedResult = webResult
+                } else if (cacheStatus.isFullyCached && !cachedUrl.isNullOrBlank()) {
+                    resolvedResult = YouTubeFeedService.PlaybackResolutionResult.Stream(
+                        url = cachedUrl,
+                        isHls = false,
+                        userAgent = AppCache.getRegisteredUserAgent(appContext, clip.id),
+                        cookieHeader = AppCache.getRegisteredCookieHeader(appContext, clip.id)
+                    )
+                } else if (webResult is YouTubeFeedService.PlaybackResolutionResult.Blocked) {
+                    resolvedResult = webResult
+                }
             }
+
+            if (resolvedResult is YouTubeFeedService.PlaybackResolutionResult.Stream &&
+                !resolvedResult.isHls
+            ) {
+                AppCache.registerClipStream(
+                    context = appContext,
+                    clipId = clip.id,
+                    streamUrl = resolvedResult.url,
+                    youtubeVideoId = videoId,
+                    userAgent = resolvedResult.userAgent,
+                    cookieHeader = resolvedResult.cookieHeader ?: feedService.getYouTubeCookieHeader()
+                )
+            }
+
             _watchState.update { state ->
                 val current = state.activeClip
                 if (current != null && current.id == clip.id) {
-                    when (resolvedResult) {
+                    when (val finalRes = resolvedResult) {
                         is YouTubeFeedService.PlaybackResolutionResult.Stream -> state.copy(
                             activeClip = current.copy(
-                                directStreamUrl = resolvedResult.url,
-                                isDirectDownloadable = !resolvedResult.isHls
+                                directStreamUrl = finalRes.url,
+                                isDirectDownloadable = !finalRes.isHls
                             ),
-                            activeStreamUserAgent = resolvedResult.userAgent,
-                            activeStreamCookieHeader = resolvedResult.cookieHeader,
+                            activeStreamUserAgent = finalRes.userAgent,
+                            activeStreamCookieHeader = finalRes.cookieHeader,
                             activeStreamBlockReason = null,
                             activeStreamRequiresSignIn = false,
                             isResolvingActiveStream = false
                         )
                         is YouTubeFeedService.PlaybackResolutionResult.Blocked -> state.copy(
-                            activeStreamBlockReason = resolvedResult.reason,
-                            activeStreamRequiresSignIn = resolvedResult.requiresSignIn,
+                            activeStreamBlockReason = finalRes.reason,
+                            activeStreamRequiresSignIn = finalRes.requiresSignIn,
                             isResolvingActiveStream = false
                         )
                     }
