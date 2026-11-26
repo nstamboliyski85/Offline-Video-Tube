@@ -26,10 +26,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.media.CacheJobState
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.CachedClipUiItem
@@ -76,6 +80,11 @@ fun CachedScreen(
     onExtractAudioFromClip: (YouTubeFeedClip) -> Unit,
     onRemoveFromCache: (YouTubeFeedClip) -> Unit,
     onClearAllCache: () -> Unit,
+    onCacheClip: (YouTubeFeedClip) -> Unit,
+    onCancelCacheJob: (String) -> Unit,
+    onCancelAllCacheJobs: () -> Unit,
+    onShareOffline: (MediaItemEntity, Boolean) -> Unit,
+    onExportVideoToMovies: (MediaItemEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -99,6 +108,9 @@ fun CachedScreen(
     }
     val readyCount = remember(cachedClips) {
         cachedClips.count { it.cacheStatus.isFullyCached && it.savedEntity?.isOfflineVideoAvailable != true }
+    }
+    val activeJobsCount = remember(cachedClips) {
+        cachedClips.count { it.cacheJob?.isActive == true }
     }
 
     Column(
@@ -130,25 +142,44 @@ fun CachedScreen(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "${cachedClips.size} in cache • $readyCount ready • $downloadedCount downloaded • ${formatBytes(totalCachedBytes)}",
+                        text = buildString {
+                            if (activeJobsCount > 0) {
+                                append("$activeJobsCount caching • ")
+                            }
+                            append("${cachedClips.size} items • $readyCount ready • $downloadedCount saved • ${formatBytes(totalCachedBytes)}")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = extendedColors.mutedText
                     )
                 }
-                if (cachedClips.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = { showClearConfirm = true },
-                        modifier = Modifier
-                            .height(44.dp)
-                            .testTag("clear_cache_button")
-                    ) {
-                        Icon(
-                            Icons.Rounded.DeleteSweep,
-                            contentDescription = "Clear cache",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Clear")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (activeJobsCount > 0) {
+                        OutlinedButton(
+                            onClick = onCancelAllCacheJobs,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cancel_active_cache_button")
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Stop")
+                        }
+                    }
+                    if (cachedClips.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { showClearConfirm = true },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("clear_cache_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteSweep,
+                                contentDescription = "Clear cache",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Clear")
+                        }
                     }
                 }
             }
@@ -228,7 +259,15 @@ fun CachedScreen(
                         },
                         onDownloadFromCache = { onDownloadFromCache(item.clip) },
                         onExtractAudio = { onExtractAudioFromClip(item.clip) },
-                        onRemoveFromCache = { onRemoveFromCache(item.clip) }
+                        onRemoveFromCache = { onRemoveFromCache(item.clip) },
+                        onRetryCache = { onCacheClip(item.clip) },
+                        onCancelJob = { onCancelCacheJob(item.clip.id) },
+                        onShareOffline = { audioOnly ->
+                            item.savedEntity?.let { onShareOffline(it, audioOnly) }
+                        },
+                        onExportVideoToMovies = {
+                            item.savedEntity?.let(onExportVideoToMovies)
+                        }
                     )
                 }
                 item { Spacer(Modifier.height(72.dp)) }
@@ -272,17 +311,32 @@ private fun CachedClipCard(
     onPlayOffline: (Boolean) -> Unit,
     onDownloadFromCache: () -> Unit,
     onExtractAudio: () -> Unit,
-    onRemoveFromCache: () -> Unit
+    onRemoveFromCache: () -> Unit,
+    onRetryCache: () -> Unit,
+    onCancelJob: () -> Unit,
+    onShareOffline: (Boolean) -> Unit,
+    onExportVideoToMovies: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
     val clip = item.clip
     val saved = item.savedEntity
     val status = item.cacheStatus
+    val job = item.cacheJob
+    val isJobActive = job?.isActive == true
+    val isJobFailed = job?.state == CacheJobState.FAILED
     val isDownloadedFromCache = saved?.isOfflineVideoAvailable == true
     val isAudioAvailable = saved?.isOfflineAudioAvailable == true
+    val effectivePercent = when {
+        isJobActive -> job?.progressPercent ?: status.progressPercent
+        status.isFullyCached -> 100
+        else -> status.progressPercent
+    }
+    val effectiveBytes = maxOf(status.cachedBytes, job?.cachedBytes ?: 0L)
 
     val cardBorderColor = when {
         isDownloadedFromCache -> extendedColors.offlineReady
+        isJobFailed -> MaterialTheme.colorScheme.error
+        isJobActive -> extendedColors.scheduledAmber
         status.isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.45f)
         else -> extendedColors.subtleBorder
     }
@@ -296,7 +350,7 @@ private fun CachedClipCard(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isDownloadedFromCache) 1.5.dp else 1.dp,
+                width = if (isDownloadedFromCache || isJobActive) 1.5.dp else 1.dp,
                 color = cardBorderColor,
                 shape = MaterialTheme.shapes.medium
             )
@@ -330,7 +384,8 @@ private fun CachedClipCard(
                     Surface(
                         color = when {
                             isDownloadedFromCache -> extendedColors.offlineReady
-                            status.isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.92f)
+                            isJobFailed -> MaterialTheme.colorScheme.error
+                            status.isFullyCached && !isJobActive -> extendedColors.offlineReady.copy(alpha = 0.92f)
                             else -> extendedColors.scheduledAmber.copy(alpha = 0.92f)
                         },
                         shape = RoundedCornerShape(6.dp),
@@ -352,6 +407,8 @@ private fun CachedClipCard(
                             Text(
                                 text = when {
                                     isDownloadedFromCache -> "SAVED"
+                                    isJobFailed -> "FAILED"
+                                    isJobActive -> "$effectivePercent%"
                                     status.isFullyCached -> "100% CACHED"
                                     else -> "${status.progressPercent}%"
                                 },
@@ -391,7 +448,7 @@ private fun CachedClipCard(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "${clip.channelName} • ${formatBytes(status.cachedBytes)}",
+                        text = "${clip.channelName} • ${formatBytes(effectiveBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = extendedColors.mutedText,
                         maxLines = 1,
@@ -400,7 +457,8 @@ private fun CachedClipCard(
                     Spacer(Modifier.height(6.dp))
 
                     val badgeColor = when {
-                        isDownloadedFromCache || status.isFullyCached -> extendedColors.offlineReady
+                        isJobFailed -> MaterialTheme.colorScheme.error
+                        (isDownloadedFromCache || status.isFullyCached) && !isJobActive -> extendedColors.offlineReady
                         else -> extendedColors.scheduledAmber
                     }
                     Surface(
@@ -421,13 +479,21 @@ private fun CachedClipCard(
                             )
                             Text(
                                 text = when {
+                                    job?.state == CacheJobState.QUEUED -> "QUEUED FOR BATCH CACHE"
+                                    job?.state == CacheJobState.RESOLVING -> "RESOLVING STREAM..."
+                                    job?.state == CacheJobState.CACHING -> "CACHING ${job.progressPercent}%"
+                                    job?.state == CacheJobState.EXPORTING -> "SAVING TO LOCAL STORAGE..."
+                                    job?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING AUDIO ${job.progressPercent}%"
+                                    isJobFailed -> job?.errorMessage ?: "CACHE FAILED"
                                     isDownloadedFromCache -> "DOWNLOADED FROM CACHE"
-                                    status.isFullyCached -> "FULLY CACHED • READY TO DOWNLOAD"
-                                    else -> "CACHING ${status.progressPercent}% • WATCH TO FINISH"
+                                    status.isFullyCached -> "FULLY CACHED • READY TO SAVE"
+                                    else -> "CACHING ${status.progressPercent}%"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = badgeColor
+                                color = badgeColor,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -445,10 +511,10 @@ private fun CachedClipCard(
                 }
             }
 
-            if (status.isPartiallyCached && !isDownloadedFromCache) {
+            if (isJobActive || (status.isPartiallyCached && !isDownloadedFromCache)) {
                 Spacer(Modifier.height(10.dp))
                 LinearProgressIndicator(
-                    progress = { (status.progressPercent / 100f).coerceIn(0f, 1f) },
+                    progress = { (effectivePercent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
@@ -462,82 +528,118 @@ private fun CachedClipCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (isDownloadedFromCache) {
-                    Button(
-                        onClick = { onPlayOffline(false) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = extendedColors.offlineReady,
-                            contentColor = MaterialTheme.colorScheme.surface
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("cached_watch_offline_${clip.id}")
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Watch Offline")
+                when {
+                    isJobActive -> {
+                        OutlinedButton(
+                            onClick = onCancelJob,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cached_cancel_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cancel (${effectivePercent}%)")
+                        }
                     }
-                    FilledTonalButton(
-                        onClick = {
-                            if (isAudioAvailable) onPlayOffline(true) else onExtractAudio()
-                        },
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("cached_audio_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = if (isAudioAvailable) Icons.Rounded.Headphones else Icons.Rounded.GraphicEq,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (isAudioAvailable) "Audio" else "MP3")
+                    isDownloadedFromCache -> {
+                        Button(
+                            onClick = { onPlayOffline(false) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = extendedColors.offlineReady,
+                                contentColor = MaterialTheme.colorScheme.surface
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cached_watch_offline_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Watch Offline")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                if (isAudioAvailable) onPlayOffline(true) else onExtractAudio()
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cached_audio_${clip.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (isAudioAvailable) Icons.Rounded.Headphones else Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isAudioAvailable) "Audio" else "MP3")
+                        }
+                        IconButton(
+                            onClick = { onShareOffline(false) },
+                            modifier = Modifier.testTag("cached_share_${clip.id}")
+                        ) {
+                            Icon(
+                                Icons.Rounded.Share,
+                                contentDescription = "Share offline video",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onExportVideoToMovies,
+                            modifier = Modifier.testTag("cached_export_movies_${clip.id}")
+                        ) {
+                            Icon(
+                                Icons.Rounded.FileDownload,
+                                contentDescription = "Save to Movies folder",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                } else if (status.isFullyCached) {
-                    Button(
-                        onClick = onDownloadFromCache,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("cached_download_${clip.id}")
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Download from Cache")
+                    status.isFullyCached -> {
+                        Button(
+                            onClick = onDownloadFromCache,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cached_download_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save from Cache")
+                        }
+                        FilledTonalButton(
+                            onClick = onExtractAudio,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cached_audio_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("MP3")
+                        }
                     }
-                    FilledTonalButton(
-                        onClick = onExtractAudio,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("cached_audio_${clip.id}")
-                    ) {
-                        Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("MP3")
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onWatchClip,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("cached_resume_watch_${clip.id}")
-                    ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Watch to Finish Caching")
-                    }
-                    FilledTonalButton(
-                        onClick = onDownloadFromCache,
-                        enabled = false,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("cached_download_${clip.id}")
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("${status.progressPercent}%")
+                    else -> {
+                        Button(
+                            onClick = onRetryCache,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cached_retry_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isJobFailed) "Retry Cache" else "Cache Now")
+                        }
+                        OutlinedButton(
+                            onClick = onWatchClip,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cached_resume_watch_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Watch")
+                        }
                     }
                 }
             }

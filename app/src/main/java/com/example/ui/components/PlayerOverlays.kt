@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Videocam
@@ -197,7 +198,9 @@ fun FullOfflinePlayerScreen(
     onToggleMode: (Boolean) -> Unit,
     onCycleSpeed: () -> Unit,
     onToggleRepeat: () -> Unit,
-    onExportAudio: (MediaItemEntity) -> Unit
+    onExportAudio: (MediaItemEntity) -> Unit,
+    onExportVideo: (MediaItemEntity) -> Unit = {},
+    onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> }
 ) {
     val item = playerState.currentItem ?: return
     val extendedColors = LocalExtendedColors.current
@@ -420,7 +423,7 @@ fun FullOfflinePlayerScreen(
 
             Spacer(Modifier.height(20.dp))
 
-            // Utility Row: Speed, Repeat, Export Audio
+            // Utility Row: Speed, Repeat, Share, Export
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -447,17 +450,38 @@ fun FullOfflinePlayerScreen(
                     )
                 }
 
-                if (item.isOfflineAudioAvailable) {
-                    FilledTonalButton(
-                        onClick = { onExportAudio(item) },
-                        modifier = Modifier.testTag("full_player_export_audio")
-                    ) {
-                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Save to Music")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val canShareAudio = playerState.isAudioOnlyMode && item.isOfflineAudioAvailable
+                    val canShareVideo = !playerState.isAudioOnlyMode && item.isOfflineVideoAvailable
+                    if (canShareAudio || canShareVideo) {
+                        FilledTonalButton(
+                            onClick = { onShareItem(item, canShareAudio) },
+                            modifier = Modifier.testTag("full_player_share")
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share")
+                        }
                     }
-                } else {
-                    Spacer(Modifier.width(96.dp))
+                    if (playerState.isAudioOnlyMode && item.isOfflineAudioAvailable) {
+                        FilledTonalButton(
+                            onClick = { onExportAudio(item) },
+                            modifier = Modifier.testTag("full_player_export_audio")
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Music")
+                        }
+                    } else if (!playerState.isAudioOnlyMode && item.isOfflineVideoAvailable) {
+                        FilledTonalButton(
+                            onClick = { onExportVideo(item) },
+                            modifier = Modifier.testTag("full_player_export_video")
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Movies")
+                        }
+                    }
                 }
             }
 

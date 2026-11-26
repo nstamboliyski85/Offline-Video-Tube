@@ -1,0 +1,514 @@
+package com.example.data.media
+
+import android.content.Context
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import com.example.data.local.MediaDao
+import com.example.data.local.MediaRepository
+import com.example.data.model.DownloadMediaType
+import com.example.data.model.DownloadStatus
+import com.example.data.model.ExtractionStatus
+import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.YouTubeFeedService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+enum class CacheJobState {
+    QUEUED,
+    RESOLVING,
+    CACHING,
+    EXPORTING,
+    EXTRACTING_AUDIO,
+    COMPLETED,
+    FAILED
+}
+
+data class ClipCacheJob(
+    val clipId: String,
+    val title: String,
+    val state: CacheJobState,
+    val progressPercent: Int = 0,
+    val cachedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val autoSaveToStorage: Boolean = true,
+    val autoExtractAudio: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val isActive: Boolean
+        get() = state == CacheJobState.QUEUED ||
+            state == CacheJobState.RESOLVING ||
+            state == CacheJobState.CACHING ||
+            state == CacheJobState.EXPORTING ||
+            state == CacheJobState.EXTRACTING_AUDIO
+}
+
+internal fun computeWriterProgressPercent(bytesCached: Long, requestLength: Long): Int {
+    return when {
+        requestLength > 0L && bytesCached >= requestLength -> 100
+        requestLength > 0L -> ((bytesCached * 100L) / requestLength).toInt().coerceIn(0, 99)
+        bytesCached > 0L -> 50
+        else -> 0
+    }
+}
+
+internal fun countActiveCacheJobs(jobs: Map<String, ClipCacheJob>): Int {
+    return jobs.values.count { it.isActive }
+}
+
+@OptIn(UnstableApi::class)
+class BatchCacheManager(
+    private val context: Context,
+    private val repository: MediaRepository,
+    private val mediaDao: MediaDao,
+    private val feedService: YouTubeFeedService,
+    private val audioExtractor: AudioExtractor,
+    private val scope: CoroutineScope,
+    private val onNotify: (String) -> Unit,
+    private val getAudioQualityKbps: () -> Int,
+    private val maxConcurrent: Int = 3
+) {
+    private val semaphore = Semaphore(permits = maxConcurrent)
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeWriters = ConcurrentHashMap<String, CacheWriter>()
+    private val activeClips = ConcurrentHashMap<String, YouTubeFeedClip>()
+
+    private val _jobs = MutableStateFlow<Map<String, ClipCacheJob>>(emptyMap())
+    val jobs: StateFlow<Map<String, ClipCacheJob>> = _jobs.asStateFlow()
+
+    fun getClipForJob(clipId: String): YouTubeFeedClip? = activeClips[clipId]
+
+    fun enqueueClips(
+        clips: List<YouTubeFeedClip>,
+        autoSaveToStorage: Boolean,
+        autoExtractAudio: Boolean
+    ): Int {
+        val uniqueClips = clips.distinctBy { it.id }
+        var scheduledCount = 0
+        for (clip in uniqueClips) {
+            val current = _jobs.value[clip.id]
+            if (current != null && current.isActive) {
+                continue
+            }
+            scheduledCount++
+            activeClips[clip.id] = clip
+            upsertJob(
+                ClipCacheJob(
+                    clipId = clip.id,
+                    title = clip.title,
+                    state = CacheJobState.QUEUED,
+                    progressPercent = 0,
+                    autoSaveToStorage = autoSaveToStorage || autoExtractAudio,
+                    autoExtractAudio = autoExtractAudio
+                )
+            )
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    semaphore.withPermit {
+                        runSingleClipPipeline(
+                            clip = clip,
+                            autoSaveToStorage = autoSaveToStorage || autoExtractAudio,
+                            autoExtractAudio = autoExtractAudio
+                        )
+                    }
+                } finally {
+                    activeJobs.remove(clip.id)
+                    activeWriters.remove(clip.id)
+                }
+            }
+            activeJobs[clip.id] = job
+        }
+        if (scheduledCount > 0) {
+            AppCache.notifyCacheChanged()
+        }
+        return scheduledCount
+    }
+
+    fun cancelClip(clipId: String) {
+        activeWriters.remove(clipId)?.cancel()
+        activeJobs.remove(clipId)?.cancel()
+        _jobs.update { it - clipId }
+        AppCache.notifyCacheChanged()
+    }
+
+    fun cancelAllActive() {
+        val ids = activeJobs.keys.toList()
+        ids.forEach { id ->
+            activeWriters.remove(id)?.cancel()
+            activeJobs.remove(id)?.cancel()
+        }
+        _jobs.update { current ->
+            current.filterValues { !it.isActive }
+        }
+        AppCache.notifyCacheChanged()
+    }
+
+    fun clearFinishedJobs() {
+        _jobs.update { current ->
+            current.filterValues { it.isActive }
+        }
+    }
+
+    private suspend fun runSingleClipPipeline(
+        clip: YouTubeFeedClip,
+        autoSaveToStorage: Boolean,
+        autoExtractAudio: Boolean
+    ) {
+        val appContext = context.applicationContext
+        try {
+            val existing = repository.getMediaById(clip.id)
+            var streamHint = if (!clip.youtubeVideoId.isNullOrBlank()) {
+                AppCache.getRegisteredStreamUrl(appContext, clip.id)
+            } else {
+                clip.directStreamUrl ?: existing?.directStreamUrl
+            }
+            val initialCacheStatus = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+
+            if (!initialCacheStatus.isFullyCached) {
+                updateJob(clip.id) {
+                    it.copy(
+                        state = CacheJobState.RESOLVING,
+                        progressPercent = initialCacheStatus.progressPercent,
+                        cachedBytes = initialCacheStatus.cachedBytes,
+                        totalBytes = initialCacheStatus.contentLength
+                    )
+                }
+
+                val resolvedStream = resolvePlayableStream(clip, existing?.directStreamUrl)
+                streamHint = resolvedStream.url
+
+                repository.saveOrMarkWatched(
+                    clip.copy(
+                        directStreamUrl = resolvedStream.url,
+                        isDirectDownloadable = true
+                    )
+                )
+                AppCache.registerClipStream(
+                    context = appContext,
+                    clipId = clip.id,
+                    streamUrl = resolvedStream.url,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+
+                writeStreamToSimpleCache(
+                    appContext = appContext,
+                    clipId = clip.id,
+                    streamUrl = resolvedStream.url,
+                    userAgent = resolvedStream.userAgent,
+                    cookieHeader = resolvedStream.cookieHeader
+                )
+                AppCache.markClipFullyBuffered(appContext, clip.id)
+            }
+
+            if (autoSaveToStorage) {
+                updateJob(clip.id) {
+                    it.copy(state = CacheJobState.EXPORTING, progressPercent = 100)
+                }
+                val exportedPath = ensureExportedToOfflineStorage(
+                    appContext = appContext,
+                    clip = clip,
+                    streamHint = streamHint
+                )
+                if (exportedPath.isNullOrBlank()) {
+                    throw IllegalStateException("Cached stream could not be exported to local MP4.")
+                }
+
+                if (autoExtractAudio) {
+                    val item = repository.getMediaById(clip.id)
+                    if (item != null && !item.isOfflineAudioAvailable) {
+                        extractAudioForItem(clip.id, item, exportedPath)
+                    }
+                }
+            }
+
+            val finalStatus = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId
+            )
+            updateJob(clip.id) {
+                it.copy(
+                    state = CacheJobState.COMPLETED,
+                    progressPercent = 100,
+                    cachedBytes = finalStatus.cachedBytes,
+                    totalBytes = finalStatus.contentLength,
+                    errorMessage = null
+                )
+            }
+            AppCache.notifyCacheChanged()
+        } catch (ce: CancellationException) {
+            _jobs.update { it - clip.id }
+            AppCache.notifyCacheChanged()
+            throw ce
+        } catch (t: Throwable) {
+            val message = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Caching failed"
+            updateJob(clip.id) {
+                it.copy(
+                    state = CacheJobState.FAILED,
+                    errorMessage = message
+                )
+            }
+            AppCache.notifyCacheChanged()
+            onNotify("\"${clip.title}\": $message")
+        }
+    }
+
+    private data class ResolvedCacheStream(
+        val url: String,
+        val userAgent: String? = null,
+        val cookieHeader: String? = null
+    )
+
+    private suspend fun resolvePlayableStream(
+        clip: YouTubeFeedClip,
+        savedDirectUrl: String?
+    ): ResolvedCacheStream {
+        val videoId = clip.youtubeVideoId
+        if (!videoId.isNullOrBlank()) {
+            return when (val res = feedService.resolveYouTubePlaybackUrl(videoId)) {
+                is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
+                    if (res.isHls || res.url.contains(".m3u8", ignoreCase = true)) {
+                        throw IllegalStateException(
+                            "Stream uses adaptive HLS (.m3u8); direct MP4 cache unavailable."
+                        )
+                    }
+                    ResolvedCacheStream(
+                        url = res.url,
+                        userAgent = res.userAgent,
+                        cookieHeader = res.cookieHeader
+                    )
+                }
+                is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
+                    throw IllegalStateException(res.reason)
+                }
+            }
+        }
+
+        val direct = clip.directStreamUrl?.takeIf { it.isNotBlank() }
+            ?: savedDirectUrl?.takeIf { it.isNotBlank() }
+            ?: feedService.resolveInputUrl(clip.sourceUrl)?.directStreamUrl
+        if (direct.isNullOrBlank()) {
+            throw IllegalStateException("No direct stream URL found for \"${clip.title}\".")
+        }
+        if (direct.contains(".m3u8", ignoreCase = true)) {
+            throw IllegalStateException("HLS (.m3u8) streams cannot be batch-cached as MP4.")
+        }
+        return ResolvedCacheStream(url = direct)
+    }
+
+    private fun writeStreamToSimpleCache(
+        appContext: Context,
+        clipId: String,
+        streamUrl: String,
+        userAgent: String?,
+        cookieHeader: String?
+    ) {
+        val streamHost = runCatching { Uri.parse(streamUrl).host.orEmpty() }.getOrDefault("")
+        val isYouTubeRelated = streamHost.equals("youtube.com", true) ||
+            streamHost.endsWith(".youtube.com", true) ||
+            streamHost.equals("googlevideo.com", true) ||
+            streamHost.endsWith(".googlevideo.com", true)
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+            .apply {
+                if (!userAgent.isNullOrBlank()) {
+                    setUserAgent(userAgent)
+                }
+                val headers = mutableMapOf<String, String>()
+                if (isYouTubeRelated) {
+                    headers["Referer"] = "https://www.youtube.com/"
+                    headers["Origin"] = "https://www.youtube.com"
+                }
+                if (!cookieHeader.isNullOrBlank()) {
+                    headers["Cookie"] = cookieHeader
+                }
+                if (headers.isNotEmpty()) {
+                    setDefaultRequestProperties(headers)
+                }
+            }
+
+        val simpleCache = AppCache.getInstance(appContext)
+        val cacheWriteSinkFactory = CacheDataSink.Factory()
+            .setCache(simpleCache)
+            .setFragmentSize(512L * 1024L)
+        val cacheDataSource = CacheDataSource.Factory()
+            .setCache(simpleCache)
+            .setUpstreamDataSourceFactory(httpFactory)
+            .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
+            .createDataSourceForDownloading()
+
+        val cacheKey = AppCache.cacheKeyForClip(clipId)
+        val dataSpec = DataSpec.Builder()
+            .setUri(streamUrl)
+            .setKey(cacheKey)
+            .build()
+
+        var lastEmitAt = 0L
+        var lastPct = -1
+        updateJob(clipId) { it.copy(state = CacheJobState.CACHING) }
+
+        val writer = CacheWriter(
+            cacheDataSource,
+            dataSpec,
+            ByteArray(128 * 1024)
+        ) { requestLength, bytesCached, _ ->
+            val pct = computeWriterProgressPercent(bytesCached, requestLength)
+            val now = System.currentTimeMillis()
+            if (pct != lastPct || (now - lastEmitAt) >= 250L || (requestLength > 0L && bytesCached >= requestLength)) {
+                lastPct = pct
+                lastEmitAt = now
+                updateJob(clipId) {
+                    it.copy(
+                        state = CacheJobState.CACHING,
+                        progressPercent = pct,
+                        cachedBytes = bytesCached,
+                        totalBytes = requestLength
+                    )
+                }
+                AppCache.notifyCacheChanged()
+            }
+        }
+        activeWriters[clipId] = writer
+        writer.cache()
+    }
+
+    private suspend fun ensureExportedToOfflineStorage(
+        appContext: Context,
+        clip: YouTubeFeedClip,
+        streamHint: String?
+    ): String? {
+        val existing = repository.getMediaById(clip.id)
+        val existingFile = existing?.localVideoPath?.let(::File)
+        if (existingFile != null && existingFile.exists() && existingFile.length() > 0L) {
+            return existingFile.absolutePath
+        }
+
+        val videosDir = File(appContext.filesDir, "offline_videos").apply { mkdirs() }
+        val outFile = File(videosDir, "offline_video_${clip.id}.mp4")
+        val exported = AppCache.exportCachedClipToFile(
+            context = appContext,
+            clipId = clip.id,
+            outFile = outFile,
+            directStreamUrl = streamHint,
+            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+        )
+        if (!exported || !outFile.exists() || outFile.length() <= 0L) {
+            return null
+        }
+
+        val entity = repository.prepareForDownload(
+            clip = clip.copy(directStreamUrl = streamHint ?: clip.directStreamUrl),
+            downloadType = DownloadMediaType.VIDEO,
+            scheduledTimeMillis = null
+        )
+        mediaDao.updateDownloadProgress(
+            id = entity.id,
+            status = DownloadStatus.COMPLETED,
+            progress = 100,
+            downloadedBytes = outFile.length(),
+            totalBytes = outFile.length(),
+            localVideoPath = outFile.absolutePath,
+            localAudioPath = entity.localAudioPath,
+            errorMessage = null
+        )
+        return outFile.absolutePath
+    }
+
+    private suspend fun extractAudioForItem(
+        clipId: String,
+        item: com.example.data.model.MediaItemEntity,
+        videoPath: String
+    ) {
+        val bitrate = getAudioQualityKbps()
+        updateJob(clipId) {
+            it.copy(state = CacheJobState.EXTRACTING_AUDIO, progressPercent = 5)
+        }
+        repository.updateAudioExtraction(
+            id = item.id,
+            status = ExtractionStatus.EXTRACTING,
+            progress = 5,
+            localAudioPath = null,
+            bitrateKbps = bitrate
+        )
+        var lastPct = 5
+        when (
+            val res = audioExtractor.extractHighQualityAudio(
+                inputVideoPath = videoPath,
+                outputFileName = item.id,
+                onProgress = { pct ->
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        updateJob(clipId) {
+                            it.copy(state = CacheJobState.EXTRACTING_AUDIO, progressPercent = pct)
+                        }
+                        scope.launch(Dispatchers.IO) {
+                            repository.updateAudioExtraction(
+                                id = item.id,
+                                status = ExtractionStatus.EXTRACTING,
+                                progress = pct,
+                                localAudioPath = null,
+                                bitrateKbps = bitrate
+                            )
+                        }
+                    }
+                }
+            )
+        ) {
+            is AudioExtractionResult.Success -> {
+                repository.updateAudioExtraction(
+                    id = item.id,
+                    status = ExtractionStatus.COMPLETED,
+                    progress = 100,
+                    localAudioPath = res.outputPath,
+                    bitrateKbps = bitrate
+                )
+            }
+            is AudioExtractionResult.Failure -> {
+                repository.updateAudioExtraction(
+                    id = item.id,
+                    status = ExtractionStatus.FAILED,
+                    progress = 0,
+                    localAudioPath = null,
+                    bitrateKbps = bitrate,
+                    errorMessage = res.reason
+                )
+            }
+        }
+    }
+
+    private fun upsertJob(job: ClipCacheJob) {
+        _jobs.update { it + (job.clipId to job) }
+    }
+
+    private fun updateJob(clipId: String, transform: (ClipCacheJob) -> ClipCacheJob) {
+        _jobs.update { current ->
+            val existing = current[clipId] ?: return@update current
+            current + (clipId to transform(existing))
+        }
+    }
+}

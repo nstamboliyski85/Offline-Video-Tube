@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -117,6 +118,8 @@ fun LibraryScreen(
     onPlayOffline: (MediaItemEntity, Boolean) -> Unit,
     onExtractAudio: (MediaItemEntity) -> Unit,
     onExportAudio: (MediaItemEntity) -> Unit,
+    onExportVideo: (MediaItemEntity) -> Unit,
+    onShareItem: (MediaItemEntity, Boolean) -> Unit,
     onDeleteItem: (String) -> Unit,
     onOpenFolder: (Long?) -> Unit,
     onPlayItemsQueue: (items: List<MediaItemEntity>, audioOnly: Boolean, startIndex: Int, title: String) -> Unit,
@@ -545,6 +548,8 @@ fun LibraryScreen(
                                 onPlayAudio = { onPlayOffline(item, true) },
                                 onExtractAudio = { onExtractAudio(item) },
                                 onExportAudio = { onExportAudio(item) },
+                                onExportVideo = { onExportVideo(item) },
+                                onShareItem = { audioOnly -> onShareItem(item, audioOnly) },
                                 onAddToPlaylist = { onShowPlaylistPickerForSingle(item.id) },
                                 onDelete = { onDeleteItem(item.id) }
                             )
@@ -674,6 +679,8 @@ private fun LibraryMediaCard(
     onPlayAudio: () -> Unit,
     onExtractAudio: () -> Unit,
     onExportAudio: () -> Unit,
+    onExportVideo: () -> Unit,
+    onShareItem: (Boolean) -> Unit,
     onAddToPlaylist: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -827,7 +834,33 @@ private fun LibraryMediaCard(
                                 }
                             )
                         }
+                        if (item.isOfflineVideoAvailable) {
+                            DropdownMenuItem(
+                                text = { Text("Share Offline Video") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onShareItem(false)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Save Video to Movies Folder") },
+                                leadingIcon = { Icon(Icons.Rounded.FileDownload, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onExportVideo()
+                                }
+                            )
+                        }
                         if (item.isOfflineAudioAvailable) {
+                            DropdownMenuItem(
+                                text = { Text("Share Audio") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onShareItem(true)
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Save Audio to Music Folder") },
                                 leadingIcon = { Icon(Icons.Rounded.FileDownload, null) },
@@ -879,18 +912,35 @@ private fun LibraryMediaCard(
                     progress = { (item.audioExtractionProgress / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth()
                 )
-            } else if (item.isOfflineVideoAvailable && !item.isOfflineAudioAvailable) {
+            } else if (item.isOfflineVideoAvailable || item.isOfflineAudioAvailable) {
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (item.isOfflineVideoAvailable && !item.isOfflineAudioAvailable) {
+                        FilledTonalButton(
+                            onClick = onExtractAudio,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("extract_audio_${item.id}")
+                        ) {
+                            Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Convert to Audio (HQ)")
+                        }
+                    }
                     FilledTonalButton(
-                        onClick = onExtractAudio,
+                        onClick = {
+                            if (item.isOfflineVideoAvailable) onShareItem(false) else onShareItem(true)
+                        },
                         modifier = Modifier
-                            .height(40.dp)
-                            .testTag("extract_audio_${item.id}")
+                            .height(48.dp)
+                            .testTag("lib_share_${item.id}")
                     ) {
-                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Convert to Audio (HQ)")
+                        Text(if (item.isOfflineVideoAvailable) "Share" else "Share Audio")
                     }
                 }
             }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -40,6 +41,10 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -70,6 +75,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.media.AppCache
+import com.example.data.media.CacheJobState
+import com.example.data.media.ClipCacheJob
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.WatchUiState
@@ -88,6 +95,9 @@ fun WatchScreen(
     watchState: WatchUiState,
     allMediaMap: Map<String, MediaItemEntity>,
     watchedClips: List<MediaItemEntity>,
+    cacheJobs: Map<String, ClipCacheJob>,
+    isBatchMode: Boolean,
+    selectedBatchIds: Set<String>,
     onSearchOrUrlChange: (String) -> Unit,
     onSubmitSearchOrUrl: () -> Unit,
     onClearSearch: () -> Unit,
@@ -104,12 +114,23 @@ fun WatchScreen(
     onOpenYouTubeSignIn: () -> Unit,
     onImportLocalMedia: () -> Unit,
     onSaveFromCache: (YouTubeFeedClip) -> Unit,
+    onToggleBatchMode: () -> Unit,
+    onToggleBatchClip: (String) -> Unit,
+    onSelectAllBatch: (List<String>) -> Unit,
+    onClearBatchSelection: () -> Unit,
+    onCacheClip: (YouTubeFeedClip) -> Unit,
+    onCacheBatch: (clips: List<YouTubeFeedClip>, autoSaveToStorage: Boolean, autoExtractAudio: Boolean) -> Unit,
+    onCancelCacheJob: (String) -> Unit,
+    onCancelAllCacheJobs: () -> Unit,
+    onShareOffline: (MediaItemEntity, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
     val listState = rememberLazyListState()
     var selectedTab by remember { mutableStateOf(WatchFeedTab.ALL) }
+    var batchAutoSave by remember { mutableStateOf(true) }
+    var batchExtractAudio by remember { mutableStateOf(false) }
     val cacheTick by AppCache.cacheUpdates.collectAsStateWithLifecycle()
 
     LaunchedEffect(watchState.activeSearchQuery, watchState.isSearchingYouTube) {
@@ -138,6 +159,39 @@ fun WatchScreen(
             it.title.contains(query, true) || it.channelName.contains(query, true)
         }
     }
+    val visibleBatchCandidates = remember(
+        selectedTab,
+        hasActiveYouTubeSearch,
+        watchState.searchResults,
+        filteredOpenAccess,
+        filteredFeeds,
+        watchedClips
+    ) {
+        when (selectedTab) {
+            WatchFeedTab.OPEN_ACCESS -> filteredOpenAccess
+            WatchFeedTab.WATCHED -> watchedClips.map { entity ->
+                YouTubeFeedClip(
+                    id = entity.id,
+                    title = entity.title,
+                    channelName = entity.channelName,
+                    sourceUrl = entity.sourceUrl,
+                    directStreamUrl = entity.directStreamUrl,
+                    embedUrl = entity.embedUrl,
+                    platformName = entity.platformName,
+                    youtubeVideoId = entity.youtubeVideoId,
+                    thumbnailUrl = entity.thumbnailUrl,
+                    durationSeconds = entity.durationSeconds,
+                    isDirectDownloadable = !entity.directStreamUrl.isNullOrBlank()
+                )
+            }
+            WatchFeedTab.ALL -> buildList {
+                if (hasActiveYouTubeSearch) addAll(watchState.searchResults)
+                addAll(filteredOpenAccess)
+                addAll(filteredFeeds)
+            }.distinctBy { it.id }
+        }
+    }
+    val activeCacheJobsCount = remember(cacheJobs) { cacheJobs.values.count { it.isActive } }
 
     LazyColumn(
         state = listState,
@@ -242,7 +296,11 @@ fun WatchScreen(
                     autoPlayNonce = watchState.autoPlayRequestNonce,
                     onRequestResolveStream = { onRequestResolveStream(active) },
                     onOpenYouTubeSignIn = onOpenYouTubeSignIn,
-                    onSaveFromCache = { onSaveFromCache(active) }
+                    onSaveFromCache = { onSaveFromCache(active) },
+                    activeCacheJob = cacheJobs[active.id],
+                    onCacheNow = { onCacheClip(active) },
+                    onCancelCache = { onCancelCacheJob(active.id) },
+                    onShareOffline = onShareOffline
                 )
             }
         }
@@ -278,6 +336,27 @@ fun WatchScreen(
                     modifier = Modifier.testTag("watch_filter_watched")
                 )
                 FilterChip(
+                    selected = isBatchMode,
+                    onClick = onToggleBatchMode,
+                    leadingIcon = {
+                        Icon(
+                            if (isBatchMode) Icons.Rounded.Close else Icons.Rounded.SelectAll,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(
+                            if (activeCacheJobsCount > 0) {
+                                "Batch Cache ($activeCacheJobsCount)"
+                            } else {
+                                "Batch Cache"
+                            }
+                        )
+                    },
+                    modifier = Modifier.testTag("watch_batch_cache_chip")
+                )
+                FilterChip(
                     selected = watchState.isYouTubeSignedIn,
                     onClick = onOpenYouTubeSignIn,
                     leadingIcon = {
@@ -306,6 +385,139 @@ fun WatchScreen(
                     modifier = Modifier.testTag("watch_refresh_feeds")
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh feeds")
+                }
+            }
+        }
+
+        // Simultaneous Batch Caching Controls
+        if (isBatchMode) {
+            item(key = "watch_batch_controls") {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), MaterialTheme.shapes.medium)
+                        .testTag("watch_batch_panel")
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${selectedBatchIds.size} selected for simultaneous cache",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Caches up to 3 clips in parallel, then auto-saves locally",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText
+                                )
+                            }
+                            Row {
+                                TextButton(
+                                    onClick = { onSelectAllBatch(visibleBatchCandidates.map { it.id }) },
+                                    modifier = Modifier.testTag("watch_batch_select_all")
+                                ) {
+                                    Text("All")
+                                }
+                                TextButton(
+                                    onClick = onClearBatchSelection,
+                                    modifier = Modifier.testTag("watch_batch_clear")
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = batchAutoSave,
+                                onClick = { batchAutoSave = !batchAutoSave },
+                                label = { Text("Auto-save MP4") }
+                            )
+                            FilterChip(
+                                selected = batchExtractAudio,
+                                onClick = {
+                                    batchExtractAudio = !batchExtractAudio
+                                    if (batchExtractAudio) batchAutoSave = true
+                                },
+                                label = { Text("Auto-extract Audio") }
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                val selectedClips = visibleBatchCandidates.filter { it.id in selectedBatchIds }
+                                onCacheBatch(selectedClips, batchAutoSave, batchExtractAudio)
+                            },
+                            enabled = selectedBatchIds.isNotEmpty(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("watch_batch_start_button")
+                        ) {
+                            Icon(Icons.Rounded.Cached, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (batchExtractAudio) {
+                                    "Cache, Save & Extract Audio (${selectedBatchIds.size})"
+                                } else if (batchAutoSave) {
+                                    "Cache & Save Offline (${selectedBatchIds.size})"
+                                } else {
+                                    "Cache Selected (${selectedBatchIds.size})"
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeCacheJobsCount > 0) {
+            item(key = "watch_active_cache_banner") {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = extendedColors.scheduledAmber.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.scheduledAmber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = extendedColors.scheduledAmber
+                            )
+                            Text(
+                                text = "Simultaneously caching $activeCacheJobsCount clip(s) — check Cached tab for progress",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        TextButton(onClick = onCancelAllCacheJobs) {
+                            Text("Stop")
+                        }
+                    }
                 }
             }
         }
@@ -414,6 +626,10 @@ fun WatchScreen(
                         clip = clip,
                         savedEntity = saved,
                         cacheTick = cacheTick,
+                        cacheJob = cacheJobs[clip.id],
+                        isBatchMode = isBatchMode,
+                        isSelected = clip.id in selectedBatchIds,
+                        onToggleBatchSelect = { onToggleBatchClip(clip.id) },
                         onWatch = { onWatchClip(clip) },
                         onPlayOffline = { saved?.let(onPlayOffline) },
                         onExtractAudio = {
@@ -424,7 +640,10 @@ fun WatchScreen(
                             }
                         },
                         onAddToPlaylist = { onAddToPlaylist(clip) },
-                        onSaveFromCache = { onSaveFromCache(clip) }
+                        onSaveFromCache = { onSaveFromCache(clip) },
+                        onCacheClip = { onCacheClip(clip) },
+                        onCancelCache = { onCancelCacheJob(clip.id) },
+                        onShareOffline = { saved?.let { onShareOffline(it, false) } }
                     )
                 }
             }
@@ -460,6 +679,10 @@ fun WatchScreen(
                         clip = asClip,
                         savedEntity = entity,
                         cacheTick = cacheTick,
+                        cacheJob = cacheJobs[asClip.id],
+                        isBatchMode = isBatchMode,
+                        isSelected = asClip.id in selectedBatchIds,
+                        onToggleBatchSelect = { onToggleBatchClip(asClip.id) },
                         onWatch = { onWatchSavedEntity(entity) },
                         onPlayOffline = { onPlayOffline(entity) },
                         onExtractAudio = {
@@ -470,7 +693,10 @@ fun WatchScreen(
                             }
                         },
                         onAddToPlaylist = { onAddToPlaylist(asClip) },
-                        onSaveFromCache = { onSaveFromCache(asClip) }
+                        onSaveFromCache = { onSaveFromCache(asClip) },
+                        onCacheClip = { onCacheClip(asClip) },
+                        onCancelCache = { onCancelCacheJob(asClip.id) },
+                        onShareOffline = { onShareOffline(entity, false) }
                     )
                 }
             }
@@ -481,7 +707,7 @@ fun WatchScreen(
             item {
                 SectionHeaderRow(
                     title = "Open-Access HD Streams",
-                    subtitle = "Watch to cache locally, then download from cache & convert to MP3/M4A"
+                    subtitle = "Cache multiple clips at once, auto-save locally & share anytime"
                 )
             }
             items(filteredOpenAccess, key = { "open_${it.id}" }) { clip ->
@@ -490,6 +716,10 @@ fun WatchScreen(
                     clip = clip,
                     savedEntity = saved,
                     cacheTick = cacheTick,
+                    cacheJob = cacheJobs[clip.id],
+                    isBatchMode = isBatchMode,
+                    isSelected = clip.id in selectedBatchIds,
+                    onToggleBatchSelect = { onToggleBatchClip(clip.id) },
                     onWatch = { onWatchClip(clip) },
                     onPlayOffline = { saved?.let(onPlayOffline) },
                     onExtractAudio = {
@@ -500,7 +730,10 @@ fun WatchScreen(
                         }
                     },
                     onAddToPlaylist = { onAddToPlaylist(clip) },
-                    onSaveFromCache = { onSaveFromCache(clip) }
+                    onSaveFromCache = { onSaveFromCache(clip) },
+                    onCacheClip = { onCacheClip(clip) },
+                    onCancelCache = { onCancelCacheJob(clip.id) },
+                    onShareOffline = { saved?.let { onShareOffline(it, false) } }
                 )
             }
         }
@@ -510,7 +743,7 @@ fun WatchScreen(
             item {
                 SectionHeaderRow(
                     title = "YouTube Channels",
-                    subtitle = "Stream clips to cache them locally and download directly from cache"
+                    subtitle = "Tap Cache or Batch Cache to save clips locally for offline viewing & sharing"
                 )
             }
             if (watchState.isLoadingFeed && filteredFeeds.isEmpty()) {
@@ -531,6 +764,10 @@ fun WatchScreen(
                         clip = clip,
                         savedEntity = saved,
                         cacheTick = cacheTick,
+                        cacheJob = cacheJobs[clip.id],
+                        isBatchMode = isBatchMode,
+                        isSelected = clip.id in selectedBatchIds,
+                        onToggleBatchSelect = { onToggleBatchClip(clip.id) },
                         onWatch = { onWatchClip(clip) },
                         onPlayOffline = { saved?.let(onPlayOffline) },
                         onExtractAudio = {
@@ -541,7 +778,10 @@ fun WatchScreen(
                             }
                         },
                         onAddToPlaylist = { onAddToPlaylist(clip) },
-                        onSaveFromCache = { onSaveFromCache(clip) }
+                        onSaveFromCache = { onSaveFromCache(clip) },
+                        onCacheClip = { onCacheClip(clip) },
+                        onCancelCache = { onCancelCacheJob(clip.id) },
+                        onShareOffline = { saved?.let { onShareOffline(it, false) } }
                     )
                 }
             }
@@ -576,16 +816,24 @@ private fun FeedClipRowCard(
     clip: YouTubeFeedClip,
     savedEntity: MediaItemEntity?,
     cacheTick: Long,
+    cacheJob: ClipCacheJob?,
+    isBatchMode: Boolean,
+    isSelected: Boolean,
+    onToggleBatchSelect: () -> Unit,
     onWatch: () -> Unit,
     onPlayOffline: () -> Unit,
     onExtractAudio: () -> Unit,
     onAddToPlaylist: () -> Unit,
-    onSaveFromCache: () -> Unit
+    onSaveFromCache: () -> Unit,
+    onCacheClip: () -> Unit,
+    onCancelCache: () -> Unit,
+    onShareOffline: () -> Unit
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
     val isOffline = savedEntity?.isOfflineVideoAvailable == true
     val isAudioOffline = savedEntity?.isOfflineAudioAvailable == true
+    val isJobActive = cacheJob?.isActive == true
     val cacheStatus = remember(
         clip.id,
         clip.directStreamUrl,
@@ -603,31 +851,47 @@ private fun FeedClipRowCard(
     val isPartiallyCached = cacheStatus.isPartiallyCached
 
     val cardBorderColor = when {
+        isSelected -> MaterialTheme.colorScheme.primary
         isOffline -> extendedColors.offlineReady
+        isJobActive -> extendedColors.scheduledAmber
         isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.45f)
         else -> extendedColors.subtleBorder
     }
-    val cardContainerColor = if (isOffline) {
-        extendedColors.offlineReady.copy(alpha = 0.08f)
-    } else {
-        MaterialTheme.colorScheme.surface
+    val cardContainerColor = when {
+        isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        isOffline -> extendedColors.offlineReady.copy(alpha = 0.08f)
+        else -> MaterialTheme.colorScheme.surface
     }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isOffline) 1.5.dp else 1.dp,
+                width = if (isOffline || isSelected) 1.5.dp else 1.dp,
                 color = cardBorderColor,
                 shape = MaterialTheme.shapes.medium
             )
-            .clickable(onClick = { if (isOffline) onPlayOffline() else onWatch() })
+            .clickable(onClick = {
+                when {
+                    isBatchMode -> onToggleBatchSelect()
+                    isOffline -> onPlayOffline()
+                    else -> onWatch()
+                }
+            })
             .testTag("feed_clip_${clip.id}"),
         shape = MaterialTheme.shapes.medium,
         color = cardContainerColor
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isBatchMode) {
+                    Checkbox(
+                        checked = isSelected,
+                        onCheckedChange = { onToggleBatchSelect() },
+                        modifier = Modifier.testTag("batch_checkbox_${clip.id}")
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .width(124.dp)
@@ -642,8 +906,8 @@ private fun FeedClipRowCard(
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
-                    if (isOffline || isFullyCached || isPartiallyCached) {
-                        val badgeBg = if (isPartiallyCached && !isOffline && !isFullyCached) {
+                    if (isOffline || isFullyCached || isPartiallyCached || isJobActive) {
+                        val badgeBg = if ((isPartiallyCached || isJobActive) && !isOffline && !isFullyCached) {
                             extendedColors.scheduledAmber.copy(alpha = 0.92f)
                         } else {
                             extendedColors.offlineReady.copy(alpha = 0.92f)
@@ -669,6 +933,7 @@ private fun FeedClipRowCard(
                                 Text(
                                     text = when {
                                         isOffline -> "SAVED"
+                                        isJobActive -> "${cacheJob?.progressPercent ?: 0}%"
                                         isFullyCached -> "CACHED"
                                         else -> "${cacheStatus.progressPercent}%"
                                     },
@@ -721,12 +986,12 @@ private fun FeedClipRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (isOffline || isFullyCached || isPartiallyCached) {
+                    if (isOffline || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED) {
                         Spacer(Modifier.height(4.dp))
-                        val statusColor = if (isPartiallyCached && !isOffline && !isFullyCached) {
-                            extendedColors.scheduledAmber
-                        } else {
-                            extendedColors.offlineReady
+                        val statusColor = when {
+                            cacheJob?.state == CacheJobState.FAILED -> MaterialTheme.colorScheme.error
+                            (isPartiallyCached || isJobActive) && !isOffline && !isFullyCached -> extendedColors.scheduledAmber
+                            else -> extendedColors.offlineReady
                         }
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -735,6 +1000,12 @@ private fun FeedClipRowCard(
                             Text(
                                 text = when {
                                     isOffline -> "✓ DOWNLOADED FROM CACHE"
+                                    cacheJob?.state == CacheJobState.QUEUED -> "QUEUED FOR CACHE"
+                                    cacheJob?.state == CacheJobState.RESOLVING -> "RESOLVING STREAM..."
+                                    cacheJob?.state == CacheJobState.CACHING -> "CACHING ${cacheJob.progressPercent}%"
+                                    cacheJob?.state == CacheJobState.EXPORTING -> "SAVING TO STORAGE..."
+                                    cacheJob?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING AUDIO ${cacheJob.progressPercent}%"
+                                    cacheJob?.state == CacheJobState.FAILED -> "CACHE FAILED — TAP TO RETRY"
                                     isFullyCached -> "✓ CACHED 100% — READY"
                                     else -> "CACHING ${cacheStatus.progressPercent}%"
                                 },
@@ -746,6 +1017,16 @@ private fun FeedClipRowCard(
                         }
                     }
                 }
+            }
+
+            if (isJobActive && cacheJob != null) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { (cacheJob.progressPercent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                )
             }
 
             Spacer(Modifier.height(8.dp))
@@ -763,19 +1044,34 @@ private fun FeedClipRowCard(
                     Icon(Icons.Rounded.PlayArrow, contentDescription = "Watch clip")
                 }
                 IconButton(
-                    onClick = { if (isOffline) onPlayOffline() else onSaveFromCache() },
-                    enabled = isOffline || isFullyCached,
-                    modifier = Modifier
-                        .alpha(if (isOffline || isFullyCached) 1f else 0.4f)
-                        .testTag("clip_download_${clip.id}")
+                    onClick = {
+                        when {
+                            isOffline -> onPlayOffline()
+                            isJobActive -> onCancelCache()
+                            isFullyCached -> onSaveFromCache()
+                            else -> onCacheClip()
+                        }
+                    },
+                    modifier = Modifier.testTag("clip_download_${clip.id}")
                 ) {
                     Icon(
-                        imageVector = if (isOffline) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
-                        contentDescription = if (isOffline) "Downloaded from cache" else "Download from cache",
+                        imageVector = when {
+                            isOffline -> Icons.Rounded.CheckCircle
+                            isJobActive -> Icons.Rounded.Close
+                            isFullyCached -> Icons.Rounded.Download
+                            else -> Icons.Rounded.Cached
+                        },
+                        contentDescription = when {
+                            isOffline -> "Downloaded from cache"
+                            isJobActive -> "Cancel caching"
+                            isFullyCached -> "Download from cache"
+                            else -> "Cache clip in background"
+                        },
                         tint = when {
                             isOffline -> extendedColors.offlineReady
+                            isJobActive -> extendedColors.scheduledAmber
                             isFullyCached -> MaterialTheme.colorScheme.primary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.primary
                         }
                     )
                 }
@@ -791,6 +1087,18 @@ private fun FeedClipRowCard(
                         contentDescription = "Extract or play audio",
                         tint = if (isAudioOffline) extendedColors.audioIndigo else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+                if (isOffline) {
+                    IconButton(
+                        onClick = onShareOffline,
+                        modifier = Modifier.testTag("clip_share_${clip.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Share,
+                            contentDescription = "Share offline video",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onAddToPlaylist,

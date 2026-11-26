@@ -1376,12 +1376,15 @@ class YouTubeFeedService {
         watchContext: WatchPageContext?
     ): PlaybackResolutionResult {
         return runCatching {
+            val isWebOrTvClient = client.youtubeClientId != null
             val clientObj = JSONObject().apply {
                 put("clientName", client.clientName)
                 put("clientVersion", client.clientVersion)
                 put("hl", "en")
                 put("gl", "US")
-                watchContext?.visitorData?.let { put("visitorData", it) }
+                if (isWebOrTvClient) {
+                    watchContext?.visitorData?.let { put("visitorData", it) }
+                }
                 client.androidSdkVersion?.let { put("androidSdkVersion", it) }
                 client.deviceMake?.let { put("deviceMake", it) }
                 client.deviceModel?.let { put("deviceModel", it) }
@@ -1401,22 +1404,24 @@ class YouTubeFeedService {
                 put("context", contextObj)
                 put("contentCheckOk", true)
                 put("racyCheckOk", true)
-                watchContext?.sts?.let { sts ->
-                    put(
-                        "playbackContext",
-                        JSONObject().apply {
-                            put(
-                                "contentPlaybackContext",
-                                JSONObject().apply {
-                                    put("signatureTimestamp", sts)
-                                }
-                            )
-                        }
-                    )
+                if (isWebOrTvClient) {
+                    watchContext?.sts?.let { sts ->
+                        put(
+                            "playbackContext",
+                            JSONObject().apply {
+                                put(
+                                    "contentPlaybackContext",
+                                    JSONObject().apply {
+                                        put("signatureTimestamp", sts)
+                                    }
+                                )
+                            }
+                        )
+                    }
                 }
             }.toString()
 
-            val apiUrl = if (!watchContext?.apiKey.isNullOrBlank()) {
+            val apiUrl = if (isWebOrTvClient && !watchContext?.apiKey.isNullOrBlank()) {
                 "https://www.youtube.com/youtubei/v1/player?key=${watchContext?.apiKey}&prettyPrint=false"
             } else {
                 "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
@@ -1432,8 +1437,10 @@ class YouTubeFeedService {
                 requestBuilder.header("X-Youtube-Client-Name", it)
                 requestBuilder.header("X-Youtube-Client-Version", client.clientVersion)
             }
-            watchContext?.visitorData?.let {
-                requestBuilder.header("X-Goog-Visitor-Id", it)
+            if (isWebOrTvClient) {
+                watchContext?.visitorData?.let {
+                    requestBuilder.header("X-Goog-Visitor-Id", it)
+                }
             }
 
             if (client.sendAuth && !cookieHeader.isNullOrBlank()) {

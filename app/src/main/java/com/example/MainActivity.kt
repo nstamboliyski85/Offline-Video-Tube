@@ -141,6 +141,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val offlineAudio by viewModel.offlineAudio.collectAsStateWithLifecycle()
     val cachedClips by viewModel.cachedClips.collectAsStateWithLifecycle()
     val cachedSearchQuery by viewModel.cachedSearchQuery.collectAsStateWithLifecycle()
+    val cacheJobs by viewModel.cacheJobs.collectAsStateWithLifecycle()
+    val watchBatchMode by viewModel.watchBatchMode.collectAsStateWithLifecycle()
+    val selectedWatchBatchIds by viewModel.selectedWatchBatchIds.collectAsStateWithLifecycle()
     val folders by viewModel.foldersWithContent.collectAsStateWithLifecycle()
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderOrderedItems by viewModel.openedFolderOrderedItems.collectAsStateWithLifecycle()
@@ -370,6 +373,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     watchState = watchState,
                                     allMediaMap = allMediaMap,
                                     watchedClips = watchedClips,
+                                    cacheJobs = cacheJobs,
+                                    isBatchMode = watchBatchMode,
+                                    selectedBatchIds = selectedWatchBatchIds,
                                     onSearchOrUrlChange = viewModel::updateSearchOrUrlInput,
                                     onSubmitSearchOrUrl = viewModel::submitSearchOrUrl,
                                     onClearSearch = viewModel::clearYouTubeSearch,
@@ -390,7 +396,16 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onOpenYouTubeSignIn = { showYouTubeSignInDialog = true },
                                     onImportLocalMedia = {
                                         importMediaLauncher.launch(arrayOf("video/*", "audio/*"))
-                                    }
+                                    },
+                                    onToggleBatchMode = viewModel::toggleWatchBatchMode,
+                                    onToggleBatchClip = viewModel::toggleWatchBatchSelection,
+                                    onSelectAllBatch = viewModel::selectAllWatchBatchClips,
+                                    onClearBatchSelection = viewModel::clearWatchBatchSelection,
+                                    onCacheClip = { clip -> viewModel.cacheClip(clip) },
+                                    onCacheBatch = viewModel::cacheClipsBatch,
+                                    onCancelCacheJob = viewModel::cancelCacheJob,
+                                    onCancelAllCacheJobs = viewModel::cancelAllCacheJobs,
+                                    onShareOffline = viewModel::shareMediaItem
                                 )
                             }
 
@@ -423,6 +438,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     },
                                     onExtractAudio = viewModel::extractAudioFromItem,
                                     onExportAudio = viewModel::exportAudioToDeviceMusic,
+                                    onExportVideo = viewModel::exportVideoToDeviceMovies,
+                                    onShareItem = viewModel::shareMediaItem,
                                     onDeleteItem = viewModel::deleteMediaItem,
                                     onOpenFolder = viewModel::openFolderDetail,
                                     onPlayItemsQueue = { items, audioOnly, idx, title ->
@@ -485,7 +502,12 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     },
                                     onExtractAudioFromClip = viewModel::extractAudioFromClip,
                                     onRemoveFromCache = viewModel::removeClipFromCache,
-                                    onClearAllCache = viewModel::clearAllCache
+                                    onClearAllCache = viewModel::clearAllCache,
+                                    onCacheClip = { clip -> viewModel.cacheClip(clip) },
+                                    onCancelCacheJob = viewModel::cancelCacheJob,
+                                    onCancelAllCacheJobs = viewModel::cancelAllCacheJobs,
+                                    onShareOffline = viewModel::shareMediaItem,
+                                    onExportVideoToMovies = viewModel::exportVideoToDeviceMovies
                                 )
                             }
                         }
@@ -538,7 +560,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                     viewModel.playbackController.setPlaybackSpeed(next)
                 },
                 onToggleRepeat = { viewModel.playbackController.toggleRepeat() },
-                onExportAudio = viewModel::exportAudioToDeviceMusic
+                onExportAudio = viewModel::exportAudioToDeviceMusic,
+                onExportVideo = viewModel::exportVideoToDeviceMovies,
+                onShareItem = viewModel::shareMediaItem
             )
         }
     }

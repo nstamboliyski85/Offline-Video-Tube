@@ -1,14 +1,20 @@
 package com.example
 
 import com.example.data.media.AppCache
+import com.example.data.media.CacheJobState
 import com.example.data.media.CacheSpanRecord
 import com.example.data.media.CachedClipStatus
+import com.example.data.media.ClipCacheJob
 import com.example.data.media.SpanReadSlice
 import com.example.data.media.calculateCacheCoverage
 import com.example.data.media.computeSpanReadSlices
+import com.example.data.media.computeWriterProgressPercent
+import com.example.data.media.countActiveCacheJobs
 import com.example.data.media.findFirstAudioTrackIndex
 import com.example.data.media.isAacAudioMime
 import com.example.data.media.resolveInitialStartPositionMs
+import com.example.data.media.resolveMediaShareMimeType
+import com.example.data.media.sanitizeMediaDisplayTitle
 import com.example.data.remote.YouTubeFeedService
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
@@ -214,5 +220,38 @@ class ExampleUnitTest {
         assertEquals(1, findFirstAudioTrackIndex(listOf("video/avc", "audio/mp4a-latm")))
         assertEquals(0, findFirstAudioTrackIndex(listOf("audio/mpeg")))
         assertEquals(-1, findFirstAudioTrackIndex(listOf("video/avc", null)))
+    }
+
+    @Test
+    fun batchCacheJobProgressAndActiveCounters_behaveCorrectly() {
+        assertEquals(0, computeWriterProgressPercent(0L, 1000L))
+        assertEquals(50, computeWriterProgressPercent(500L, 1000L))
+        assertEquals(99, computeWriterProgressPercent(999L, 1000L))
+        assertEquals(100, computeWriterProgressPercent(1000L, 1000L))
+        assertEquals(50, computeWriterProgressPercent(2048L, -1L))
+
+        val jobs = mapOf(
+            "a" to ClipCacheJob("a", "Clip A", CacheJobState.QUEUED),
+            "b" to ClipCacheJob("b", "Clip B", CacheJobState.CACHING, progressPercent = 45),
+            "c" to ClipCacheJob("c", "Clip C", CacheJobState.EXTRACTING_AUDIO, progressPercent = 80),
+            "d" to ClipCacheJob("d", "Clip D", CacheJobState.COMPLETED, progressPercent = 100),
+            "e" to ClipCacheJob("e", "Clip E", CacheJobState.FAILED, errorMessage = "Blocked")
+        )
+        assertEquals(3, countActiveCacheJobs(jobs))
+        assertTrue(jobs.getValue("b").isActive)
+        assertFalse(jobs.getValue("d").isActive)
+        assertFalse(jobs.getValue("e").isActive)
+    }
+
+    @Test
+    fun mediaExportHelpers_resolveMimeTypesAndSanitizeTitles() {
+        assertEquals("video/mp4", resolveMediaShareMimeType("/tmp/offline_video_1.mp4", isAudio = false))
+        assertEquals("video/webm", resolveMediaShareMimeType("/tmp/clip.webm", isAudio = false))
+        assertEquals("audio/mp4", resolveMediaShareMimeType("/tmp/track.m4a", isAudio = true))
+        assertEquals("audio/mpeg", resolveMediaShareMimeType("/tmp/track.mp3", isAudio = true))
+        assertEquals("audio/ogg", resolveMediaShareMimeType("/tmp/track.opus", isAudio = true))
+
+        assertEquals("Lo-Fi StudyMix 2026", sanitizeMediaDisplayTitle("  Lo-Fi: Study/Mix? <2026>!  ", "Fallback"))
+        assertEquals("Fallback", sanitizeMediaDisplayTitle("///:::***", "Fallback"))
     }
 }

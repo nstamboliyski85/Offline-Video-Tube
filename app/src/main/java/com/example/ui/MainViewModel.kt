@@ -11,7 +11,11 @@ import com.example.data.local.UserSettings
 import com.example.data.media.AppCache
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
+import com.example.data.media.BatchCacheManager
+import com.example.data.media.CacheJobState
 import com.example.data.media.CachedClipStatus
+import com.example.data.media.ClipCacheJob
+import com.example.data.media.MediaExportHelper
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.DownloadMediaType
@@ -51,7 +55,8 @@ enum class LibraryFilter {
 data class CachedClipUiItem(
     val clip: YouTubeFeedClip,
     val savedEntity: MediaItemEntity?,
-    val cacheStatus: CachedClipStatus
+    val cacheStatus: CachedClipStatus,
+    val cacheJob: ClipCacheJob? = null
 )
 
 private fun MediaItemEntity.toFeedClip(): YouTubeFeedClip = YouTubeFeedClip(
@@ -99,6 +104,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val feedService = YouTubeFeedService()
     private val audioExtractor = AudioExtractor(application)
 
+    private val batchCacheManager = BatchCacheManager(
+        context = application,
+        repository = repository,
+        mediaDao = database.mediaDao(),
+        feedService = feedService,
+        audioExtractor = audioExtractor,
+        scope = viewModelScope,
+        onNotify = { message -> _snackbarEvents.tryEmit(message) },
+        getAudioQualityKbps = { userSettings.value.audioQualityKbps },
+        maxConcurrent = 3
+    )
+
+    val cacheJobs: StateFlow<Map<String, ClipCacheJob>> = batchCacheManager.jobs
+
     val playbackController = OfflinePlaybackController(
         context = application,
         scope = viewModelScope,
@@ -140,8 +159,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val cachedClips: StateFlow<List<CachedClipUiItem>> = combine(
         AppCache.cacheUpdates,
         allMedia,
-        _watchState
-    ) { _, mediaList, watch ->
+        _watchState,
+        batchCacheManager.jobs
+    ) { _, mediaList, watch, activeJobMap ->
         val appContext = getApplication<Application>()
         val savedById = mediaList.associateBy { it.id }
         val candidates = linkedMapOf<String, YouTubeFeedClip>()
@@ -149,12 +169,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         watch.searchResults.forEach { candidates.putIfAbsent(it.id, it) }
         watch.openAccessClips.forEach { candidates.putIfAbsent(it.id, it) }
         watch.feedClips.forEach { candidates.putIfAbsent(it.id, it) }
+        activeJobMap.keys.forEach { jobId ->
+            batchCacheManager.getClipForJob(jobId)?.let { candidates.putIfAbsent(jobId, it) }
+        }
         mediaList.forEach { entity ->
             candidates.putIfAbsent(entity.id, entity.toFeedClip())
         }
 
         candidates.values.mapNotNull { clip ->
             val saved = savedById[clip.id]
+            val job = activeJobMap[clip.id]
             val streamHint = clip.directStreamUrl ?: saved?.directStreamUrl
             val status = AppCache.getClipCacheStatus(
                 context = appContext,
@@ -162,21 +186,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 directStreamUrl = streamHint,
                 youtubeVideoId = clip.youtubeVideoId ?: saved?.youtubeVideoId
             )
-            if (status.isInCache) {
+            if (status.isInCache || job != null) {
                 CachedClipUiItem(
                     clip = clip,
                     savedEntity = saved,
-                    cacheStatus = status
+                    cacheStatus = status,
+                    cacheJob = job
                 )
             } else {
                 null
             }
         }.sortedWith(
-            compareByDescending<CachedClipUiItem> { it.cacheStatus.isFullyCached }
+            compareByDescending<CachedClipUiItem> { it.cacheJob?.isActive == true }
+                .thenByDescending { it.cacheStatus.isFullyCached }
                 .thenByDescending { it.savedEntity?.isOfflineVideoAvailable == true }
                 .thenByDescending { it.cacheStatus.cachedBytes }
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _watchBatchMode = MutableStateFlow(false)
+    val watchBatchMode: StateFlow<Boolean> = _watchBatchMode.asStateFlow()
+
+    private val _selectedWatchBatchIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedWatchBatchIds: StateFlow<Set<String>> = _selectedWatchBatchIds.asStateFlow()
 
     private val _libraryFilter = MutableStateFlow(LibraryFilter.ALL)
     val libraryFilter: StateFlow<LibraryFilter> = _libraryFilter.asStateFlow()
@@ -524,6 +556,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _cachedSearchQuery.value = query
     }
 
+    fun toggleWatchBatchMode() {
+        val next = !_watchBatchMode.value
+        _watchBatchMode.value = next
+        if (!next) {
+            _selectedWatchBatchIds.value = emptySet()
+        }
+    }
+
+    fun toggleWatchBatchSelection(clipId: String) {
+        _selectedWatchBatchIds.update { current ->
+            if (clipId in current) current - clipId else current + clipId
+        }
+    }
+
+    fun selectAllWatchBatchClips(clipIds: List<String>) {
+        _selectedWatchBatchIds.value = clipIds.toSet()
+    }
+
+    fun clearWatchBatchSelection() {
+        _selectedWatchBatchIds.value = emptySet()
+    }
+
+    fun cacheClip(
+        clip: YouTubeFeedClip,
+        autoSaveToStorage: Boolean = true,
+        autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload
+    ) {
+        val started = batchCacheManager.enqueueClips(
+            clips = listOf(clip),
+            autoSaveToStorage = autoSaveToStorage,
+            autoExtractAudio = autoExtractAudio
+        )
+        if (started > 0) {
+            _snackbarEvents.tryEmit("Caching \"${clip.title}\" in background...")
+        }
+    }
+
+    fun cacheClipsBatch(
+        clips: List<YouTubeFeedClip>,
+        autoSaveToStorage: Boolean = true,
+        autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload
+    ) {
+        if (clips.isEmpty()) return
+        val started = batchCacheManager.enqueueClips(
+            clips = clips,
+            autoSaveToStorage = autoSaveToStorage,
+            autoExtractAudio = autoExtractAudio
+        )
+        _selectedWatchBatchIds.value = emptySet()
+        _watchBatchMode.value = false
+        if (started > 0) {
+            val suffix = when {
+                autoSaveToStorage && autoExtractAudio -> " (auto-save + audio)"
+                autoSaveToStorage -> " (auto-save to storage)"
+                else -> ""
+            }
+            _snackbarEvents.tryEmit("Simultaneous caching started for $started clips$suffix")
+        } else {
+            _snackbarEvents.tryEmit("Selected clips are already caching")
+        }
+    }
+
+    fun cancelCacheJob(clipId: String) {
+        batchCacheManager.cancelClip(clipId)
+        _snackbarEvents.tryEmit("Cancelled caching")
+    }
+
+    fun cancelAllCacheJobs() {
+        batchCacheManager.cancelAllActive()
+        _snackbarEvents.tryEmit("Cancelled active cache jobs")
+    }
+
     fun saveClipFromCache(clip: YouTubeFeedClip, extractAudioAfter: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
@@ -547,11 +651,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             if (!status.isInCache) {
-                _snackbarEvents.tryEmit("Clip is not cached yet. Watch the video first to cache it.")
+                _snackbarEvents.tryEmit("Clip is not cached yet. Tap Cache or Watch to cache it.")
                 return@launch
             }
             if (!status.isFullyCached) {
-                _snackbarEvents.tryEmit("Clip is only ${status.progressPercent}% cached. Finish watching so it caches 100% before downloading.")
+                _snackbarEvents.tryEmit("Clip is ${status.progressPercent}% cached. Finish caching before exporting.")
                 return@launch
             }
 
@@ -589,7 +693,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } else {
-                _snackbarEvents.tryEmit("Could not export cached video. Watch the clip again to refresh its cache.")
+                _snackbarEvents.tryEmit("Could not export cached video. Re-cache the clip and try again.")
             }
         }
     }
@@ -615,6 +719,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeClipFromCache(clip: YouTubeFeedClip) {
         viewModelScope.launch(Dispatchers.IO) {
+            batchCacheManager.cancelClip(clip.id)
             val context = getApplication<Application>()
             val existing = repository.getMediaById(clip.id)
             AppCache.removeClipFromCache(
@@ -629,6 +734,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllCache() {
         viewModelScope.launch(Dispatchers.IO) {
+            batchCacheManager.cancelAllActive()
+            batchCacheManager.clearFinishedJobs()
             AppCache.clearAllCache(getApplication<Application>())
             _snackbarEvents.tryEmit("Cleared stream cache")
         }
@@ -744,6 +851,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onFailure { err ->
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
                 }
+        }
+    }
+
+    fun exportVideoToDeviceMovies(item: MediaItemEntity) {
+        val videoPath = item.localVideoPath ?: return
+        viewModelScope.launch {
+            MediaExportHelper.exportVideoToDeviceMovies(getApplication(), videoPath, item.title)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Saved video to Movies/OfflineYouTube")
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
+                }
+        }
+    }
+
+    fun shareMediaItem(item: MediaItemEntity, audioOnly: Boolean) {
+        val path = if (audioOnly) item.localAudioPath else item.localVideoPath
+        if (path.isNullOrBlank()) {
+            _snackbarEvents.tryEmit(
+                if (audioOnly) "Extract audio first before sharing." else "Download video first before sharing."
+            )
+            return
+        }
+        MediaExportHelper.shareOfflineMedia(
+            context = getApplication(),
+            filePath = path,
+            title = item.title,
+            isAudio = audioOnly
+        ).onFailure { err ->
+            _snackbarEvents.tryEmit("Share failed: ${err.localizedMessage}")
         }
     }
 

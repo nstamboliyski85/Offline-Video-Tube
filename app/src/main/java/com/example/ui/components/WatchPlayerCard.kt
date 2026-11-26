@@ -34,14 +34,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -83,6 +87,8 @@ import com.example.R
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.data.media.AppCache
+import com.example.data.media.CacheJobState
+import com.example.data.media.ClipCacheJob
 import com.example.ui.theme.LocalExtendedColors
 
 @OptIn(UnstableApi::class)
@@ -104,6 +110,10 @@ fun WatchPlayerCard(
     onRequestResolveStream: () -> Unit = {},
     onOpenYouTubeSignIn: () -> Unit = {},
     onSaveFromCache: () -> Unit = {},
+    activeCacheJob: ClipCacheJob? = null,
+    onCacheNow: () -> Unit = {},
+    onCancelCache: () -> Unit = {},
+    onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -699,9 +709,10 @@ fun WatchPlayerCard(
                             )
                         }
                     }
-                    if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached) {
+                    val isBatchJobActive = activeCacheJob?.isActive == true
+                    if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached || isBatchJobActive) {
                         Spacer(Modifier.width(8.dp))
-                        val badgeColor = if (isPartiallyCached && !isDownloaded && !isFullyCached) {
+                        val badgeColor = if ((isPartiallyCached || isBatchJobActive) && !isDownloaded && !isFullyCached) {
                             extendedColors.scheduledAmber
                         } else {
                             extendedColors.offlineReady
@@ -725,6 +736,9 @@ fun WatchPlayerCard(
                                     text = when {
                                         isDownloaded -> "SAVED FROM CACHE"
                                         isAudioDownloaded -> "MP3/AUDIO"
+                                        isBatchJobActive && activeCacheJob?.state == CacheJobState.EXPORTING -> "SAVING MP4"
+                                        isBatchJobActive && activeCacheJob?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING MP3"
+                                        isBatchJobActive -> "CACHING ${activeCacheJob?.progressPercent ?: 0}%"
                                         isFullyCached -> "CACHED 100%"
                                         else -> "CACHING ${cacheStatus.progressPercent}%"
                                     },
@@ -736,6 +750,16 @@ fun WatchPlayerCard(
                     }
                 }
 
+                if (activeCacheJob?.isActive == true) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { (activeCacheJob.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                }
+
                 Spacer(Modifier.height(14.dp))
 
                 // Quick Access Buttons Row
@@ -745,21 +769,28 @@ fun WatchPlayerCard(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val isBatchJobActive = activeCacheJob?.isActive == true
                     QuickActionPill(
-                        icon = if (isDownloaded) Icons.Rounded.PlayArrow else Icons.Rounded.Download,
+                        icon = when {
+                            isDownloaded -> Icons.Rounded.PlayArrow
+                            isBatchJobActive -> Icons.Rounded.Close
+                            isFullyCached -> Icons.Rounded.Download
+                            else -> Icons.Rounded.Cached
+                        },
                         label = when {
                             isDownloaded -> "Watch Offline"
+                            isBatchJobActive -> "Caching ${activeCacheJob?.progressPercent ?: 0}% (Cancel)"
                             isFullyCached -> "Save from Cache"
-                            isPartiallyCached -> "Caching ${cacheStatus.progressPercent}%"
-                            else -> "Play to Cache"
+                            else -> "Cache & Save"
                         },
-                        highlighted = isFullyCached || isDownloaded,
-                        enabled = isFullyCached || isDownloaded,
+                        highlighted = isFullyCached || isDownloaded || isBatchJobActive,
+                        enabled = true,
                         onClick = {
-                            if (isDownloaded && savedEntity != null) {
-                                onPlayOffline(savedEntity)
-                            } else if (isFullyCached) {
-                                onSaveFromCache()
+                            when {
+                                isDownloaded && savedEntity != null -> onPlayOffline(savedEntity)
+                                isBatchJobActive -> onCancelCache()
+                                isFullyCached -> onSaveFromCache()
+                                else -> onCacheNow()
                             }
                         },
                         testTag = "quick_save_video_button"
@@ -773,6 +804,24 @@ fun WatchPlayerCard(
                         onClick = onDownloadAudio,
                         testTag = "quick_save_audio_button"
                     )
+
+                    if (isDownloaded && savedEntity != null) {
+                        QuickActionPill(
+                            icon = Icons.Rounded.Share,
+                            label = "Share Video",
+                            highlighted = false,
+                            onClick = { onShareOffline(savedEntity, false) },
+                            testTag = "quick_share_video_button"
+                        )
+                    } else if (isAudioDownloaded && savedEntity != null) {
+                        QuickActionPill(
+                            icon = Icons.Rounded.Share,
+                            label = "Share Audio",
+                            highlighted = false,
+                            onClick = { onShareOffline(savedEntity, true) },
+                            testTag = "quick_share_audio_button"
+                        )
+                    }
 
                     QuickActionPill(
                         icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
