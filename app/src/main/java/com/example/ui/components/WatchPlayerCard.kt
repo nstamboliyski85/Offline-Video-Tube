@@ -261,6 +261,12 @@ fun WatchPlayerCard(
                                         setDefaultRequestProperties(headers)
                                     }
                                 }
+                            val simpleCache = com.example.data.media.AppCache.getInstance(context)
+                            val cacheDataSourceFactory = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                                .setCache(simpleCache)
+                                .setUpstreamDataSourceFactory(httpFactory)
+                                .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
                             val mediaItem = MediaItem.Builder()
                                 .setUri(activeDirectStream)
                                 .apply {
@@ -270,7 +276,7 @@ fun WatchPlayerCard(
                                 }
                                 .build()
                             ExoPlayer.Builder(context)
-                                .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+                                .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
                                 .build()
                                 .apply {
                                     addListener(object : Player.Listener {
@@ -623,7 +629,16 @@ fun WatchPlayerCard(
                             )
                         }
                     }
-                    if (isDownloaded || isAudioDownloaded || !activeDirectStream.isNullOrBlank()) {
+    val isCached = remember(clip.id, activeDirectStream) {
+        runCatching {
+            val cache = com.example.data.media.AppCache.getInstance(context)
+            cache.keys.any { key ->
+                key.contains(clip.id) || (!activeDirectStream.isNullOrBlank() && key.contains(activeDirectStream))
+            }
+        }.getOrDefault(false)
+    }
+
+                    if (isDownloaded || isAudioDownloaded || isCached || !activeDirectStream.isNullOrBlank()) {
                         Spacer(Modifier.width(8.dp))
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -644,6 +659,7 @@ fun WatchPlayerCard(
                                     text = when {
                                         isDownloaded -> "OFFLINE"
                                         isAudioDownloaded -> "MP3/AUDIO"
+                                        isCached -> "CACHED READY"
                                         else -> "STREAM READY"
                                     },
                                     style = MaterialTheme.typography.labelSmall,

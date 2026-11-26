@@ -186,110 +186,71 @@ class MediaDownloadWorker(
 
             val isYouTubeCdn = url.contains("googlevideo.com", ignoreCase = true) ||
                 url.contains("youtube.com", ignoreCase = true)
-            val requestBuilder = Request.Builder()
-                .url(url)
-                .header(
-                    "User-Agent",
-                    userAgent?.takeIf { it.isNotBlank() }
-                        ?: "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                )
-            if (isYouTubeCdn) {
-                requestBuilder.header("Referer", "https://www.youtube.com/")
-                requestBuilder.header("Origin", "https://www.youtube.com")
-                feedService.getYouTubeCookieHeader()?.let { cookie ->
-                    requestBuilder.header("Cookie", cookie)
-                }
+
+            val cleanUrl = url.lowercase().substringBefore('?').substringBefore('#')
+            val extension = when {
+                cleanUrl.endsWith(".mp3") -> "mp3"
+                cleanUrl.endsWith(".m4a") -> "m4a"
+                cleanUrl.endsWith(".webm") -> "webm"
+                else -> "mp4"
             }
-            val request = requestBuilder.build()
+            val isDirectAudioFile = extension in setOf("mp3", "m4a", "aac")
+            val targetFile = if (isDirectAudioFile) {
+                File(audioDir, "${mediaId}.$extension")
+            } else {
+                File(videoDir, "${mediaId}.$extension")
+            }
 
-            feedService.httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    error("HTTP ${response.code} downloading media")
-                }
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                val cleanUrl = url.lowercase().substringBefore('?').substringBefore('#')
-                val extension = when {
-                    cleanUrl.endsWith(".mp3") || contentType.contains("audio/mpeg") -> "mp3"
-                    cleanUrl.endsWith(".m4a") || contentType.contains("audio/mp4") || contentType.contains("audio/aac") -> "m4a"
-                    cleanUrl.endsWith(".ogg") || contentType.contains("audio/ogg") -> "ogg"
-                    cleanUrl.endsWith(".wav") || contentType.contains("audio/wav") -> "wav"
-                    cleanUrl.endsWith(".flac") || contentType.contains("audio/flac") -> "flac"
-                    cleanUrl.endsWith(".webm") || contentType.contains("video/webm") -> "webm"
-                    cleanUrl.endsWith(".mkv") -> "mkv"
-                    cleanUrl.endsWith(".mov") -> "mov"
-                    else -> "mp4"
-                }
-
-                val isDirectAudioFile = extension in setOf("mp3", "m4a", "ogg", "wav", "flac", "aac")
-                val targetFile = if (isDirectAudioFile) {
-                    File(audioDir, "${mediaId}.$extension")
-                } else {
-                    File(videoDir, "${mediaId}.$extension")
-                }
-
-                val body = response.body ?: error("Empty response body")
-                val totalBytes = body.contentLength().coerceAtLeast(0L)
-                val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
-                var lastUpdateMs = 0L
-
-                body.byteStream().use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        while (true) {
-                            if (isStopped) error("Download paused")
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastUpdateMs >= 350L) {
-                                lastUpdateMs = now
-                                val progress = if (totalBytes > 0L) {
-                                    ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                } else {
-                                    0
-                                }
-                                dao.updateDownloadProgress(
-                                    id = mediaId,
-                                    status = DownloadStatus.DOWNLOADING,
-                                    progress = progress,
-                                    downloadedBytes = downloaded,
-                                    totalBytes = totalBytes,
-                                    localVideoPath = existingVideoPath,
-                                    localAudioPath = existingAudioPath,
-                                    errorMessage = null
-                                )
-                                setForeground(
-                                    createForegroundInfo(
-                                        title = "Downloading ($itemIndex/$totalCount)",
-                                        subtitle = title,
-                                        progress = progress,
-                                        indeterminate = totalBytes <= 0L
-                                    )
-                                )
-                            }
-                        }
+            val cache = AppCache.getInstance(applicationContext)
+            val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent(userAgent ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .apply {
+                    if (isYouTubeCdn) {
+                        setDefaultRequestProperties(mapOf(
+                            "Referer" to "https://www.youtube.com/",
+                            "Origin" to "https://www.youtube.com",
+                            "Cookie" to feedService.getYouTubeCookieHeader().orEmpty()
+                        ))
                     }
                 }
+            val cacheDataSource = androidx.media3.datasource.cache.CacheDataSource.Factory()
+                .setCache(cache)
+                .setUpstreamDataSourceFactory(httpFactory)
+                .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                .createDataSource()
 
-                val finalVideoPath = if (!isDirectAudioFile) targetFile.absolutePath else existingVideoPath
-                val finalAudioPath = if (isDirectAudioFile) targetFile.absolutePath else existingAudioPath
-
-                dao.updateDownloadProgress(
-                    id = mediaId,
-                    status = DownloadStatus.COMPLETED,
-                    progress = 100,
-                    downloadedBytes = targetFile.length(),
-                    totalBytes = if (totalBytes > 0L) totalBytes else targetFile.length(),
-                    localVideoPath = finalVideoPath,
-                    localAudioPath = finalAudioPath,
-                    errorMessage = null
-                )
-                dao.setBookmarked(mediaId, false)
-
-                finalVideoPath to finalAudioPath
+            val dataSpec = androidx.media3.datasource.DataSpec.Builder().setUri(android.net.Uri.parse(url)).build()
+            cacheDataSource.open(dataSpec)
+            FileOutputStream(targetFile).use { output ->
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    if (isStopped) {
+                        cacheDataSource.close()
+                        error("Download paused")
+                    }
+                    val read = cacheDataSource.read(buffer, 0, buffer.size)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                }
             }
+            cacheDataSource.close()
+
+            val finalVideoPath = if (!isDirectAudioFile) targetFile.absolutePath else existingVideoPath
+            val finalAudioPath = if (isDirectAudioFile) targetFile.absolutePath else existingAudioPath
+
+            dao.updateDownloadProgress(
+                id = mediaId,
+                status = DownloadStatus.COMPLETED,
+                progress = 100,
+                downloadedBytes = targetFile.length(),
+                totalBytes = targetFile.length(),
+                localVideoPath = finalVideoPath,
+                localAudioPath = finalAudioPath,
+                errorMessage = null
+            )
+            dao.setBookmarked(mediaId, false)
+            finalVideoPath to finalAudioPath
         }.getOrElse { ex ->
             dao.updateDownloadProgress(
                 id = mediaId,
