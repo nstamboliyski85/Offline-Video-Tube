@@ -6,14 +6,19 @@ import com.example.data.media.CacheSpanRecord
 import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
 import com.example.data.media.SpanReadSlice
+import com.example.data.media.Mp3LameEncoder
 import com.example.data.media.calculateCacheCoverage
 import com.example.data.media.computeSpanReadSlices
 import com.example.data.media.computeWriterProgressPercent
 import com.example.data.media.countActiveCacheJobs
 import com.example.data.media.findFirstAudioTrackIndex
 import com.example.data.media.isAacAudioMime
+import com.example.data.media.pcm16LeSampleToLameInt
+import com.example.data.media.pcmFloatToLameInt
 import com.example.data.media.resolveInitialStartPositionMs
 import com.example.data.media.resolveMediaShareMimeType
+import com.example.data.media.resolveTargetMp3Bitrate
+import com.example.data.media.resolveTargetMp3SampleRate
 import com.example.data.media.sanitizeMediaDisplayTitle
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
@@ -297,5 +302,98 @@ class ExampleUnitTest {
 
         assertEquals("Lo-Fi StudyMix 2026", sanitizeMediaDisplayTitle("  Lo-Fi: Study/Mix? <2026>!  ", "Fallback"))
         assertEquals("Fallback", sanitizeMediaDisplayTitle("///:::***", "Fallback"))
+    }
+
+    @Test
+    fun mp3LameEncoder_encodesValid320KbpsMp3FromStereoPcm16AndFloat() {
+        assertEquals(44100, resolveTargetMp3SampleRate(44100))
+        assertEquals(48000, resolveTargetMp3SampleRate(48000))
+        assertEquals(44100, resolveTargetMp3SampleRate(22050))
+        assertEquals(320, resolveTargetMp3Bitrate(320))
+        assertEquals(192, resolveTargetMp3Bitrate(192))
+
+        // Verify 16-bit LE and float conversion boundaries
+        assertEquals(0, pcm16LeSampleToLameInt(0, 0))
+        assertEquals(Int.MAX_VALUE, pcmFloatToLameInt(2.0f))
+        assertEquals(Int.MIN_VALUE, pcmFloatToLameInt(-2.0f))
+
+        // Generate 0.5s of 440Hz stereo 16-bit LE PCM at 44.1 kHz
+        val sampleRate = 44100
+        val frames = sampleRate / 2
+        val pcm16 = ByteArray(frames * 4)
+        for (i in 0 until frames) {
+            val s = (kotlin.math.sin(2.0 * Math.PI * 440.0 * i / sampleRate) * 16000.0).toInt().toShort()
+            val lo = (s.toInt() and 0xFF).toByte()
+            val hi = ((s.toInt() shr 8) and 0xFF).toByte()
+            val idx = i * 4
+            pcm16[idx] = lo
+            pcm16[idx + 1] = hi
+            pcm16[idx + 2] = lo
+            pcm16[idx + 3] = hi
+        }
+
+        val out = ByteArrayOutputStream()
+        Mp3LameEncoder(
+            inputSampleRate = sampleRate,
+            inputChannels = 2,
+            requestedBitrateKbps = 320,
+            qualityLevel = Mp3LameEncoder.QUALITY_HIGHEST,
+            title = "Test Track ♪",
+            artist = "Test Channel"
+        ).use { enc ->
+            assertEquals(320, enc.bitrateKbps)
+            assertEquals(44100, enc.sampleRateOut)
+            assertEquals(2, enc.encodedChannels)
+            enc.encodePcm16Le(pcm16, pcm16.size, out)
+            enc.finish(out)
+        }
+
+        val mp3Bytes = out.toByteArray()
+        assertTrue("MP3 output should have substantial size", mp3Bytes.size > 15_000)
+        // Starts with ID3v2 tag header ("ID3")
+        assertEquals('I'.code.toByte(), mp3Bytes[0])
+        assertEquals('D'.code.toByte(), mp3Bytes[1])
+        assertEquals('3'.code.toByte(), mp3Bytes[2])
+
+        // Find first MPEG-1 Layer III sync frame (0xFF 0xFB) and verify 320 kbps bitrate index (0xE_)
+        var found320Frame = false
+        for (i in 0 until mp3Bytes.size - 3) {
+            val b0 = mp3Bytes[i].toInt() and 0xFF
+            val b1 = mp3Bytes[i + 1].toInt() and 0xFF
+            val b2 = mp3Bytes[i + 2].toInt() and 0xFF
+            if (b0 == 0xFF && (b1 and 0xFE) == 0xFA && ((b2 ushr 4) and 0x0F) == 0x0E) {
+                found320Frame = true
+                break
+            }
+        }
+        assertTrue("Expected MPEG-1 Layer III 320 kbps frame header", found320Frame)
+
+        // Also test mono 24 kHz float PCM upsampled to 44.1 kHz 320 kbps MP3 without ID3
+        val floatFrames = 2400
+        val pcmFloat = ByteArray(floatFrames * 4)
+        for (i in 0 until floatFrames) {
+            val bits = java.lang.Float.floatToIntBits(0.25f * kotlin.math.sin(2.0 * Math.PI * 330.0 * i / 24000.0).toFloat())
+            val off = i * 4
+            pcmFloat[off] = (bits and 0xFF).toByte()
+            pcmFloat[off + 1] = ((bits ushr 8) and 0xFF).toByte()
+            pcmFloat[off + 2] = ((bits ushr 16) and 0xFF).toByte()
+            pcmFloat[off + 3] = ((bits ushr 24) and 0xFF).toByte()
+        }
+        val floatOut = ByteArrayOutputStream()
+        Mp3LameEncoder(
+            inputSampleRate = 24000,
+            inputChannels = 1,
+            requestedBitrateKbps = 320,
+            qualityLevel = Mp3LameEncoder.QUALITY_HIGH
+        ).use { enc ->
+            assertEquals(44100, enc.sampleRateOut)
+            assertEquals(1, enc.encodedChannels)
+            enc.encodePcmFloatLe(pcmFloat, pcmFloat.size, floatOut)
+            enc.finish(floatOut)
+        }
+        val floatMp3 = floatOut.toByteArray()
+        assertTrue(floatMp3.size > 2000)
+        assertEquals(0xFF, floatMp3[0].toInt() and 0xFF)
+        assertEquals(0xFA, floatMp3[1].toInt() and 0xFE)
     }
 }

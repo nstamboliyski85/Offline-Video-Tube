@@ -549,6 +549,9 @@ class BatchCacheManager(
             val res = audioExtractor.extractHighQualityAudio(
                 inputVideoPath = videoPath,
                 outputFileName = item.id,
+                bitrateKbps = bitrate,
+                title = item.title,
+                artist = item.channelName,
                 onProgress = { pct ->
                     if (pct != lastPct) {
                         lastPct = pct

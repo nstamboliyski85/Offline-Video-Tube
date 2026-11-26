@@ -824,9 +824,11 @@ private fun LibraryMediaCard(
                                 }
                             )
                         }
-                        if (item.isOfflineVideoAvailable && !item.isOfflineAudioAvailable) {
+                        val needsMp3 = !item.isOfflineAudioAvailable ||
+                            !item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)
+                        if (item.isOfflineVideoAvailable && needsMp3) {
                             DropdownMenuItem(
-                                text = { Text("Extract High-Quality Audio") },
+                                text = { Text("Extract High-Quality MP3") },
                                 leadingIcon = { Icon(Icons.Rounded.GraphicEq, null) },
                                 onClick = {
                                     menuExpanded = false
@@ -897,7 +899,7 @@ private fun LibraryMediaCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Extracting ${item.audioBitrateKbps} kbps audio...",
+                        text = "Encoding ${item.audioBitrateKbps} kbps MP3...",
                         style = MaterialTheme.typography.labelSmall,
                         color = extendedColors.audioIndigo
                     )
@@ -914,11 +916,13 @@ private fun LibraryMediaCard(
                 )
             } else if (item.isOfflineVideoAvailable || item.isOfflineAudioAvailable) {
                 Spacer(Modifier.height(8.dp))
+                val needsMp3 = !item.isOfflineAudioAvailable ||
+                    !item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (item.isOfflineVideoAvailable && !item.isOfflineAudioAvailable) {
+                    if (item.isOfflineVideoAvailable && needsMp3) {
                         FilledTonalButton(
                             onClick = onExtractAudio,
                             modifier = Modifier
@@ -927,7 +931,7 @@ private fun LibraryMediaCard(
                         ) {
                             Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Convert to Audio (HQ)")
+                            Text(if (item.isOfflineAudioAvailable) "Upgrade to MP3" else "Convert to MP3 (HQ)")
                         }
                     }
                     FilledTonalButton(

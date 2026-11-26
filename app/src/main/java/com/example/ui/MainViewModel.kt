@@ -872,6 +872,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = audioExtractor.extractHighQualityAudio(
                     inputVideoPath = videoPath,
                     outputFileName = item.id,
+                    bitrateKbps = bitrate,
+                    title = item.title,
+                    artist = item.channelName,
                     onProgress = { pct ->
                         if (pct != lastReportedPct) {
                             lastReportedPct = pct
@@ -896,7 +899,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         localAudioPath = res.outputPath,
                         bitrateKbps = bitrate
                     )
-                    _snackbarEvents.tryEmit("Extracted high-quality audio for \"${item.title}\"")
+                    _snackbarEvents.tryEmit("Extracted $bitrate kbps MP3 for \"${item.title}\"")
                 }
                 is AudioExtractionResult.Failure -> {
                     repository.updateAudioExtraction(

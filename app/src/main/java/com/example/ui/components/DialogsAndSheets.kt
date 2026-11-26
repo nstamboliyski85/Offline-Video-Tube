@@ -581,9 +581,9 @@ fun SettingsSheet(
             }
 
             Spacer(Modifier.height(16.dp))
-            Text("Audio Extraction Quality", style = MaterialTheme.typography.titleSmall)
+            Text("MP3 Audio Quality", style = MaterialTheme.typography.titleSmall)
             Text(
-                text = "High-quality AAC audio for listening on the go",
+                text = "High-quality MP3 audio (up to 320 kbps) for listening on the go",
                 style = MaterialTheme.typography.bodySmall,
                 color = extendedColors.mutedText
             )
@@ -604,8 +604,8 @@ fun SettingsSheet(
             Spacer(Modifier.height(12.dp))
 
             SettingSwitchRow(
-                title = "Auto-Extract Audio on Save",
-                subtitle = "Automatically build an offline audio track after downloading from cache",
+                title = "Auto-Extract MP3 on Save",
+                subtitle = "Automatically encode an offline MP3 track after downloading from cache",
                 checked = settings.autoExtractAudioOnDownload,
                 onCheckedChange = onAutoExtractAudioChange,
                 testTag = "settings_auto_extract"

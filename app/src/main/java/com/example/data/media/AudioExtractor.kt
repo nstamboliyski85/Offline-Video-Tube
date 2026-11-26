@@ -2,30 +2,22 @@ package com.example.data.media
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import androidx.annotation.OptIn
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.EditedMediaItem
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.ProgressHolder
-import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
-import kotlin.coroutines.resume
+import kotlin.coroutines.coroutineContext
 
 sealed class AudioExtractionResult {
     data class Success(val outputPath: String, val sizeBytes: Long) : AudioExtractionResult()
@@ -47,235 +39,304 @@ internal fun findFirstAudioTrackIndex(trackMimes: List<String?>): Int {
 
 class AudioExtractor(private val context: Context) {
 
-    @OptIn(UnstableApi::class)
+    companion object {
+        private const val ENCODING_PCM_32BIT_COMPAT = 22
+        private const val CODEC_TIMEOUT_US = 10_000L
+    }
+
     suspend fun extractHighQualityAudio(
         inputVideoPath: String,
         outputFileName: String,
+        bitrateKbps: Int = 320,
+        title: String? = null,
+        artist: String? = null,
         onProgress: (Int) -> Unit
-    ): AudioExtractionResult {
+    ): AudioExtractionResult = withContext(Dispatchers.IO) {
         val inputFile = File(inputVideoPath)
         if (!inputFile.exists() || inputFile.length() == 0L) {
-            return AudioExtractionResult.Failure("Source video file is missing.")
+            return@withContext AudioExtractionResult.Failure("Source media file is missing.")
         }
 
         val audioDir = File(context.filesDir, "offline_audio").apply { mkdirs() }
         val sanitized = outputFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val outputFile = File(audioDir, "${sanitized}.m4a")
+        val outputFile = File(audioDir, "${sanitized}.mp3")
+        val legacyM4a = File(audioDir, "${sanitized}.m4a")
         if (outputFile.exists()) outputFile.delete()
+        if (legacyM4a.exists()) legacyM4a.delete()
 
-        val audioExt = listOf("mp3", "m4a", "aac", "ogg", "wav", "flac")
-            .firstOrNull { inputVideoPath.endsWith(".$it", ignoreCase = true) }
-        if (audioExt != null) {
-            return withContext(Dispatchers.IO) {
-                val directOut = File(audioDir, "${sanitized}.$audioExt")
-                inputFile.copyTo(directOut, overwrite = true)
-                onProgress(100)
-                AudioExtractionResult.Success(directOut.absolutePath, directOut.length())
-            }
+        if (inputVideoPath.endsWith(".mp3", ignoreCase = true)) {
+            inputFile.copyTo(outputFile, overwrite = true)
+            onProgress(100)
+            return@withContext AudioExtractionResult.Success(outputFile.absolutePath, outputFile.length())
         }
 
-        // Inspect tracks first and perform fast lossless MediaExtractor -> MediaMuxer remux for AAC tracks
-        // (avoids MediaCodec failures on emulators/devices when the source video already contains AAC audio).
-        val probeAndRemux = withContext(Dispatchers.IO) {
-            val extractor = MediaExtractor()
-            try {
-                extractor.setDataSource(inputFile.absolutePath)
-                val trackMimes = (0 until extractor.trackCount).map { idx ->
-                    runCatching { extractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME) }.getOrNull()
-                }
-                val audioTrackIndex = findFirstAudioTrackIndex(trackMimes)
-                if (audioTrackIndex < 0) {
-                    return@withContext AudioExtractionResult.Failure("This video has no audio track.")
-                }
+        val tempFile = File(audioDir, "${sanitized}.mp3.tmp")
+        if (tempFile.exists()) tempFile.delete()
 
-                val audioMime = trackMimes[audioTrackIndex]
-                if (isAacAudioMime(audioMime)) {
-                    val format = extractor.getTrackFormat(audioTrackIndex)
-                    val remuxed = remuxAudioTrack(
-                        extractor = extractor,
-                        audioTrackIndex = audioTrackIndex,
-                        format = format,
-                        outputFile = outputFile,
-                        onProgress = onProgress
-                    )
-                    if (remuxed && outputFile.exists() && outputFile.length() > 0L) {
-                        return@withContext AudioExtractionResult.Success(
-                            outputPath = outputFile.absolutePath,
-                            sizeBytes = outputFile.length()
-                        )
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        var decoderStarted = false
+        var encoder: Mp3LameEncoder? = null
+
+        try {
+            extractor.setDataSource(inputFile.absolutePath)
+            val trackMimes = (0 until extractor.trackCount).map { idx ->
+                runCatching { extractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME) }.getOrNull()
+            }
+            val audioTrackIndex = findFirstAudioTrackIndex(trackMimes)
+            if (audioTrackIndex < 0) {
+                return@withContext AudioExtractionResult.Failure("This video has no audio track.")
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+
+            val trackFormat = extractor.getTrackFormat(audioTrackIndex)
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME)
+                ?: return@withContext AudioExtractionResult.Failure("Unsupported audio track format.")
+
+            val initialSampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                44100
+            }
+            val initialChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
+            val initialPcmEncoding = if (trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                -1L
+            }
+
+            val resolvedQuality = if (bitrateKbps >= 320) {
+                Mp3LameEncoder.QUALITY_HIGHEST
+            } else {
+                Mp3LameEncoder.QUALITY_HIGH
+            }
+
+            var lastPct = 5
+            onProgress(lastPct)
+
+            BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024).use { mp3Out ->
+                if (mime.equals(MediaFormat.MIMETYPE_AUDIO_RAW, ignoreCase = true)) {
+                    val rawEncoder = Mp3LameEncoder(
+                        inputSampleRate = initialSampleRate,
+                        inputChannels = initialChannels,
+                        requestedBitrateKbps = bitrateKbps,
+                        qualityLevel = resolvedQuality,
+                        title = title,
+                        artist = artist
+                    ).also { encoder = it }
+
+                    val maxInput = if (trackFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                        trackFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(32 * 1024)
+                    } else {
+                        64 * 1024
                     }
-                    if (outputFile.exists()) outputFile.delete()
-                }
-                null // Fall back to Media3 Transformer for non-AAC tracks or remux failure
-            } catch (_: Exception) {
-                if (outputFile.exists()) outputFile.delete()
-                null
-            } finally {
-                runCatching { extractor.release() }
-            }
-        }
+                    val buffer = ByteBuffer.allocate(maxInput)
+                    val byteScratch = ByteArray(maxInput)
 
-        if (probeAndRemux != null) {
-            return probeAndRemux
-        }
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val sampleSize = extractor.readSampleData(buffer, 0)
+                        if (sampleSize < 0) break
 
-        return withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine { continuation ->
-                var completed = false
-                val progressHolder = ProgressHolder()
+                        buffer.position(0)
+                        buffer.limit(sampleSize)
+                        val chunk = if (sampleSize <= byteScratch.size) byteScratch else ByteArray(sampleSize)
+                        buffer.get(chunk, 0, sampleSize)
+                        encodeChunkByFormat(rawEncoder, initialPcmEncoding, chunk, sampleSize, mp3Out)
 
-                val transformer = Transformer.Builder(context)
-                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            if (!completed && continuation.isActive) {
-                                completed = true
-                                if (outputFile.exists() && outputFile.length() > 0L) {
-                                    onProgress(100)
-                                    continuation.resume(
-                                        AudioExtractionResult.Success(
-                                            outputPath = outputFile.absolutePath,
-                                            sizeBytes = outputFile.length()
-                                        )
+                        if (durationUs > 0L) {
+                            val pct = ((extractor.sampleTime.coerceAtLeast(0L) * 94L) / durationUs)
+                                .toInt()
+                                .coerceIn(5, 99)
+                            if (pct > lastPct + 3) {
+                                lastPct = pct
+                                onProgress(pct)
+                            }
+                        }
+                        if (!extractor.advance()) break
+                    }
+                    rawEncoder.finish(mp3Out)
+                } else {
+                    val codec = MediaCodec.createDecoderByType(mime).also { decoder = it }
+                    codec.configure(trackFormat, null, null, 0)
+                    codec.start()
+                    decoderStarted = true
+
+                    var activeSampleRate = initialSampleRate
+                    var activeChannels = initialChannels
+                    var activePcmEncoding = initialPcmEncoding
+                    var extractorExhausted = false
+                    var inputDone = false
+                    var outputDone = false
+                    val bufferInfo = MediaCodec.BufferInfo()
+                    var pcmScratch = ByteArray(64 * 1024)
+
+                    while (!outputDone) {
+                        coroutineContext.ensureActive()
+
+                        if (!inputDone) {
+                            val inIndex = codec.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                            if (inIndex >= 0) {
+                                if (extractorExhausted) {
+                                    codec.queueInputBuffer(
+                                        inIndex,
+                                        0,
+                                        0,
+                                        0L,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                     )
+                                    inputDone = true
                                 } else {
-                                    if (outputFile.exists()) outputFile.delete()
-                                    continuation.resume(
-                                        AudioExtractionResult.Failure("Extracted audio file was empty.")
-                                    )
+                                    val inBuffer = codec.getInputBuffer(inIndex)
+                                    if (inBuffer != null) {
+                                        inBuffer.clear()
+                                        val sampleSize = extractor.readSampleData(inBuffer, 0)
+                                        if (sampleSize < 0) {
+                                            codec.queueInputBuffer(
+                                                inIndex,
+                                                0,
+                                                0,
+                                                0L,
+                                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                            )
+                                            inputDone = true
+                                        } else {
+                                            val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                            codec.queueInputBuffer(inIndex, 0, sampleSize, pts, 0)
+                                            if (!extractor.advance()) {
+                                                extractorExhausted = true
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            if (!completed && continuation.isActive) {
-                                completed = true
-                                if (outputFile.exists()) outputFile.delete()
-                                continuation.resume(
-                                    AudioExtractionResult.Failure(
-                                        exportException.localizedMessage ?: "Audio extraction failed"
-                                    )
-                                )
+                        val outIndex = codec.dequeueOutputBuffer(bufferInfo, CODEC_TIMEOUT_US)
+                        when {
+                            outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val outFormat = codec.outputFormat
+                                if (outFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    activeSampleRate = outFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                }
+                                if (outFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    activeChannels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                }
+                                if (outFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                    activePcmEncoding = outFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                                }
+                            }
+
+                            outIndex >= 0 -> {
+                                val size = bufferInfo.size
+                                if (size > 0) {
+                                    val outBuffer = codec.getOutputBuffer(outIndex)
+                                    if (outBuffer != null) {
+                                        val activeEncoder = encoder ?: Mp3LameEncoder(
+                                            inputSampleRate = activeSampleRate,
+                                            inputChannels = activeChannels,
+                                            requestedBitrateKbps = bitrateKbps,
+                                            qualityLevel = resolvedQuality,
+                                            title = title,
+                                            artist = artist
+                                        ).also { encoder = it }
+
+                                        if (pcmScratch.size < size) {
+                                            pcmScratch = ByteArray(size)
+                                        }
+                                        outBuffer.position(bufferInfo.offset)
+                                        outBuffer.limit(bufferInfo.offset + size)
+                                        outBuffer.get(pcmScratch, 0, size)
+
+                                        encodeChunkByFormat(
+                                            encoder = activeEncoder,
+                                            pcmEncoding = activePcmEncoding,
+                                            pcmBytes = pcmScratch,
+                                            sizeBytes = size,
+                                            mp3Out = mp3Out
+                                        )
+                                    }
+                                }
+
+                                if (durationUs > 0L && bufferInfo.presentationTimeUs > 0L) {
+                                    val pct = ((bufferInfo.presentationTimeUs * 94L) / durationUs)
+                                        .toInt()
+                                        .coerceIn(5, 99)
+                                    if (pct > lastPct + 3) {
+                                        lastPct = pct
+                                        onProgress(pct)
+                                    }
+                                }
+
+                                codec.releaseOutputBuffer(outIndex, false)
+                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    outputDone = true
+                                }
                             }
                         }
-                    })
-                    .build()
-
-                val mediaItem = MediaItem.fromUri(Uri.fromFile(inputFile))
-                val editedMediaItem = EditedMediaItem.Builder(mediaItem)
-                    .setRemoveVideo(true)
-                    .build()
-
-                try {
-                    transformer.start(editedMediaItem, outputFile.absolutePath)
-
-                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                    val poller = object : Runnable {
-                        override fun run() {
-                            if (completed) return
-                            val state = transformer.getProgress(progressHolder)
-                            if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                                onProgress(progressHolder.progress.coerceIn(0, 99))
-                            }
-                            if (!completed) {
-                                mainHandler.postDelayed(this, 250L)
-                            }
-                        }
                     }
-                    mainHandler.postDelayed(poller, 250L)
-
-                    continuation.invokeOnCancellation {
-                        completed = true
-                        mainHandler.removeCallbacks(poller)
-                        transformer.cancel()
-                    }
-                } catch (e: Exception) {
-                    if (!completed && continuation.isActive) {
-                        completed = true
-                        continuation.resume(
-                            AudioExtractionResult.Failure(e.localizedMessage ?: "Unable to start audio extraction")
-                        )
-                    }
+                    encoder?.finish(mp3Out)
                 }
-            }
-        }
-    }
-
-    private fun remuxAudioTrack(
-        extractor: MediaExtractor,
-        audioTrackIndex: Int,
-        format: MediaFormat,
-        outputFile: File,
-        onProgress: (Int) -> Unit
-    ): Boolean {
-        var muxer: MediaMuxer? = null
-        var muxerStarted = false
-        return try {
-            extractor.selectTrack(audioTrackIndex)
-            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-
-            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
-                format.getLong(MediaFormat.KEY_DURATION)
-            } else {
-                -1L
-            }
-            val maxInput = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(256 * 1024)
-            } else {
-                512 * 1024
+                mp3Out.flush()
             }
 
-            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val muxTrackIndex = muxer.addTrack(format)
-            muxer.start()
-            muxerStarted = true
+            if (!tempFile.exists() || tempFile.length() == 0L) {
+                tempFile.delete()
+                return@withContext AudioExtractionResult.Failure("Encoded MP3 file was empty.")
+            }
 
-            val buffer = ByteBuffer.allocate(maxInput)
-            val bufferInfo = MediaCodec.BufferInfo()
-            var lastPct = 5
-            onProgress(lastPct)
+            if (!tempFile.renameTo(outputFile)) {
+                tempFile.copyTo(outputFile, overwrite = true)
+                tempFile.delete()
+            }
 
-            while (true) {
-                bufferInfo.offset = 0
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-
-                bufferInfo.size = sampleSize
-                bufferInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                val sampleFlags = extractor.sampleFlags
-                var codecFlags = 0
-                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-                }
-                if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
-                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
-                }
-                bufferInfo.flags = codecFlags
-                muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
-
-                if (durationUs > 0L) {
-                    val pct = ((bufferInfo.presentationTimeUs * 95L) / durationUs).toInt().coerceIn(5, 99)
-                    if (pct > lastPct + 4) {
-                        lastPct = pct
-                        onProgress(pct)
-                    }
-                }
-                if (!extractor.advance()) break
+            if (!outputFile.exists() || outputFile.length() == 0L) {
+                return@withContext AudioExtractionResult.Failure("Failed to finalize MP3 output.")
             }
 
             onProgress(100)
-            true
-        } catch (_: Exception) {
-            false
+            AudioExtractionResult.Success(
+                outputPath = outputFile.absolutePath,
+                sizeBytes = outputFile.length()
+            )
+        } catch (e: Exception) {
+            if (tempFile.exists()) tempFile.delete()
+            if (outputFile.exists()) outputFile.delete()
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            AudioExtractionResult.Failure(e.localizedMessage ?: "MP3 extraction failed")
         } finally {
-            if (muxerStarted) {
-                runCatching { muxer?.stop() }
+            runCatching { encoder?.close() }
+            if (decoderStarted) {
+                runCatching { decoder?.stop() }
             }
-            runCatching { muxer?.release() }
+            runCatching { decoder?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun encodeChunkByFormat(
+        encoder: Mp3LameEncoder,
+        pcmEncoding: Int,
+        pcmBytes: ByteArray,
+        sizeBytes: Int,
+        mp3Out: BufferedOutputStream
+    ) {
+        when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> encoder.encodePcmFloatLe(pcmBytes, sizeBytes, mp3Out)
+            AudioFormat.ENCODING_PCM_8BIT -> encoder.encodePcm8Bit(pcmBytes, sizeBytes, mp3Out)
+            ENCODING_PCM_32BIT_COMPAT -> encoder.encodePcm32Le(pcmBytes, sizeBytes, mp3Out)
+            else -> encoder.encodePcm16Le(pcmBytes, sizeBytes, mp3Out)
         }
     }
 
