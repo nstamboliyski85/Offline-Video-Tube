@@ -649,15 +649,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 onNext = { viewModel.playbackController.skipNext() },
                 onPrevious = { viewModel.playbackController.skipPrevious() },
                 onToggleMode = { audioOnly ->
-                    playerState.currentItem?.let { current ->
-                        viewModel.playbackController.playQueue(
-                            items = playerState.queue.ifEmpty { listOf(current) },
-                            audioOnly = audioOnly,
-                            startIndex = playerState.currentIndex,
-                            playlistTitle = playerState.playlistTitle,
-                            openFullPlayer = true
-                        )
-                    }
+                    viewModel.playbackController.setAudioOnlyMode(audioOnly)
                 },
                 onCycleSpeed = {
                     val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -671,7 +663,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 onShareItem = viewModel::shareMediaItem,
                 onStop = { viewModel.playbackController.stopAndClear() },
                 audioAnimationMode = settings.audioAnimationMode,
-                onAudioAnimationModeChange = viewModel::setAudioAnimationMode
+                onAudioAnimationModeChange = viewModel::setAudioAnimationMode,
+                audioVisualizerStyle = settings.audioVisualizerStyle,
+                onAudioVisualizerStyleChange = viewModel::setAudioVisualizerStyle
             )
         }
     }
@@ -707,7 +701,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onAudioBitrateSelect = viewModel::setAudioQualityKbps,
             onAutoExtractAudioChange = viewModel::setAutoExtractAudio,
             onAudioAnimationModeSelect = viewModel::setAudioAnimationMode,
-            onBackgroundPlaybackChange = viewModel::setBackgroundPlaybackEnabled
+            onBackgroundPlaybackChange = viewModel::setBackgroundPlaybackEnabled,
+            onAudioVisualizerStyleSelect = viewModel::setAudioVisualizerStyle
         )
     }
 

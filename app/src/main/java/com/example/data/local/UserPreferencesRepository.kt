@@ -62,6 +62,7 @@ data class UserSettings(
     val autoExtractAudioOnDownload: Boolean = false,
     val audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     val backgroundPlaybackEnabled: Boolean = false,
+    val audioVisualizerStyle: String = "Vinyl Video",
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -78,6 +79,7 @@ class UserPreferencesRepository(private val context: Context) {
         val AUDIO_QUALITY_KBPS = intPreferencesKey("audio_quality_kbps")
         val AUTO_EXTRACT_AUDIO = booleanPreferencesKey("auto_extract_audio")
         val AUDIO_ANIMATION_MODE = stringPreferencesKey("audio_animation_mode")
+        val AUDIO_VISUALIZER_STYLE = stringPreferencesKey("audio_visualizer_style")
         val BACKGROUND_PLAYBACK = booleanPreferencesKey("background_playback_enabled")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
@@ -90,6 +92,7 @@ class UserPreferencesRepository(private val context: Context) {
         val audioAnimation = runCatching {
             AudioAnimationMode.valueOf(prefs[Keys.AUDIO_ANIMATION_MODE] ?: AudioAnimationMode.ANIMATED.name)
         }.getOrDefault(AudioAnimationMode.ANIMATED)
+        val visualizerStyle = prefs[Keys.AUDIO_VISUALIZER_STYLE] ?: "Vinyl Video"
         val recentSearches = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
             runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
@@ -108,6 +111,7 @@ class UserPreferencesRepository(private val context: Context) {
             autoExtractAudioOnDownload = prefs[Keys.AUTO_EXTRACT_AUDIO] ?: false,
             audioAnimationMode = audioAnimation,
             backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_PLAYBACK] ?: false,
+            audioVisualizerStyle = visualizerStyle,
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -143,6 +147,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAudioAnimationMode(mode: AudioAnimationMode) {
         context.dataStore.edit { it[Keys.AUDIO_ANIMATION_MODE] = mode.name }
+    }
+
+    suspend fun setAudioVisualizerStyle(style: String) {
+        context.dataStore.edit { it[Keys.AUDIO_VISUALIZER_STYLE] = style }
     }
 
     suspend fun setBackgroundPlaybackEnabled(enabled: Boolean) {

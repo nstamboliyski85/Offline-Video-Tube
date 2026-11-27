@@ -47,10 +47,12 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,11 +62,13 @@ import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.media.AppCache
 import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.MediaItemEntity
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatMillis
+import java.io.File
 
 @Composable
 fun MiniPlayerBar(
@@ -216,10 +220,24 @@ fun FullOfflinePlayerScreen(
     onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
     onStop: () -> Unit = {},
     audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
-    onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {}
+    onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {},
+    audioVisualizerStyle: String = "Vinyl Video",
+    onAudioVisualizerStyleChange: (String) -> Unit = {}
 ) {
     val item = playerState.currentItem ?: return
     val extendedColors = LocalExtendedColors.current
+    val context = LocalContext.current
+
+    val isVideoAvailable = remember(item.id, item.localVideoPath, item.directStreamUrl) {
+        val fileExists = item.localVideoPath?.let { File(it).exists() && File(it).length() > 0L } == true
+        if (fileExists) true
+        else {
+            val stream = item.directStreamUrl ?: AppCache.getRegisteredStreamUrl(context, item.id)
+            if (!stream.isNullOrBlank()) {
+                AppCache.getClipCacheStatus(context, item.id, stream, item.youtubeVideoId).isInCache
+            } else false
+        }
+    }
 
     BackHandler(onBack = onCollapse)
 
@@ -320,7 +338,11 @@ fun FullOfflinePlayerScreen(
                     playbackSpeed = playerState.playbackSpeed,
                     onTogglePlayPause = onTogglePlayPause,
                     animationMode = audioAnimationMode,
-                    onAnimationModeChange = onAudioAnimationModeChange
+                    onAnimationModeChange = onAudioAnimationModeChange,
+                    exoPlayer = exoPlayer,
+                    isVideoAvailable = isVideoAvailable,
+                    initialStyle = audioVisualizerStyle,
+                    onStyleChange = onAudioVisualizerStyleChange
                 )
             }
 

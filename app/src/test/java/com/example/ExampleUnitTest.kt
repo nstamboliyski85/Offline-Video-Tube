@@ -32,6 +32,7 @@ import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
 import com.example.data.remote.sanitizeCapturedStreamUrl
+import com.example.ui.components.AudioVisualizerStyle
 import com.example.ui.components.computeSpectrumBarAmplitude
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
@@ -601,5 +602,22 @@ class ExampleUnitTest {
             filterSearchSuggestions(mixed, "mix")
         )
         assertTrue(filterSearchSuggestions(recent, "https://youtube.com/watch?v=123").isEmpty())
+    }
+
+    @Test
+    fun audioVisualizerStyle_supportVinylVideoAndLabelResolutions() {
+        assertEquals("Vinyl Video", AudioVisualizerStyle.VINYL_VIDEO.label)
+        assertEquals("Vinyl Pulse", AudioVisualizerStyle.VINYL_SPECTRUM.label)
+        assertEquals("Aurora Waves", AudioVisualizerStyle.AURORA_WAVE.label)
+
+        assertEquals(AudioVisualizerStyle.VINYL_VIDEO, AudioVisualizerStyle.fromLabel("Vinyl Video"))
+        assertEquals(AudioVisualizerStyle.VINYL_VIDEO, AudioVisualizerStyle.fromLabel("vinyl video"))
+        assertEquals(AudioVisualizerStyle.VINYL_SPECTRUM, AudioVisualizerStyle.fromLabel("Vinyl Pulse"))
+        assertEquals(AudioVisualizerStyle.AURORA_WAVE, AudioVisualizerStyle.fromLabel("Aurora Waves"))
+        assertEquals(AudioVisualizerStyle.VINYL_VIDEO, AudioVisualizerStyle.fromLabel(null))
+        assertEquals(AudioVisualizerStyle.VINYL_VIDEO, AudioVisualizerStyle.fromLabel("unknown"))
+
+        val settings = UserSettings()
+        assertEquals("Vinyl Video", settings.audioVisualizerStyle)
     }
 }

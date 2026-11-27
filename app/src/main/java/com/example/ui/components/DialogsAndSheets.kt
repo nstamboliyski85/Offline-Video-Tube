@@ -563,7 +563,8 @@ fun SettingsSheet(
     onAudioBitrateSelect: (Int) -> Unit,
     onAutoExtractAudioChange: (Boolean) -> Unit,
     onAudioAnimationModeSelect: (AudioAnimationMode) -> Unit,
-    onBackgroundPlaybackChange: (Boolean) -> Unit
+    onBackgroundPlaybackChange: (Boolean) -> Unit,
+    onAudioVisualizerStyleSelect: (String) -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
 
@@ -617,6 +618,28 @@ fun SettingsSheet(
                         onClick = { onAudioAnimationModeSelect(mode) },
                         label = { Text(mode.label) },
                         modifier = Modifier.testTag("settings_audio_anim_${mode.name.lowercase()}")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text("Visualizer Style", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Vinyl Video plays video in the circular center, Vinyl Pulse animates spectrum bars, and Aurora Waves displays harmonic ribbons",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                listOf("Vinyl Video", "Vinyl Pulse", "Aurora Waves").forEach { styleLabel ->
+                    FilterChip(
+                        selected = settings.audioVisualizerStyle.equals(styleLabel, ignoreCase = true),
+                        onClick = { onAudioVisualizerStyleSelect(styleLabel) },
+                        label = { Text(styleLabel) },
+                        modifier = Modifier.testTag("settings_visualizer_${styleLabel.lowercase().replace(' ', '_')}")
                     )
                 }
             }

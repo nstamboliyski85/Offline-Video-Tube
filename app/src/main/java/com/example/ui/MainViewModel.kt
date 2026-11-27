@@ -1548,6 +1548,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepository.setAudioAnimationMode(mode) }
     }
 
+    fun setAudioVisualizerStyle(style: String) {
+        viewModelScope.launch { prefsRepository.setAudioVisualizerStyle(style) }
+    }
+
     fun setBackgroundPlaybackEnabled(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setBackgroundPlaybackEnabled(enabled) }
     }

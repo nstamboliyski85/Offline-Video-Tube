@@ -25,7 +25,11 @@
 
 - **MP3 Audio Extraction & Playback Visualizer**
   - Extract **128, 192, or 320 kbps MP3** audio from downloaded or cached videos.
-  - Enjoy two animated audio visualizer styles (**Vinyl Pulse** and **Aurora Waves**) in the full-screen audio player, with instant **Animated**, **Paused**, or **Off** toggles.
+  - Enjoy three visualizer styles in the full-screen player:
+    - **Vinyl Video** — Plays the actual video in real time inside the circular vinyl disc porthole with rotating vinyl grooves, radial spectrum bars, and sonar pulse rings whenever cached/downloaded video is available (falls back cleanly to cover art with an "Audio Only" badge if only audio was downloaded).
+    - **Vinyl Pulse** — Classic vinyl disc with spinning cover art, 48-bar radial spectrum, and floating motes.
+    - **Aurora Waves** — Flowing tri-layer harmonic ribbons with a 28-bar symmetrical mirror equalizer.
+  - Easily cycle styles directly on the visualizer stage or select your default in **Settings**, with instant **Animated**, **Paused**, or **Off** FX controls.
 
 - **Dedicated Playlists & Library Tabs**
   - Organize locally downloaded and cached videos/audio into custom **Playlists** with drag/button track reordering, **Play Videos**, and **Play Audio** queues.
@@ -88,7 +92,8 @@
 ### 6. Audio Visualizers, Background Playback & Stop Controls
 - Tap the gear icon in the top-right corner to open **Appearance & Offline Preferences**:
   - **Theme:** Switch between **System**, **Dark**, and **Light**.
-  - **Audio Playback Animation:** Choose **Animated**, **Paused**, or **Off** (you can also switch between **Vinyl Pulse** and **Aurora Waves** directly inside the full-screen audio player).
+  - **Audio Playback Animation:** Choose **Animated**, **Paused**, or **Off**.
+  - **Visualizer Style:** Choose **Vinyl Video** (real-time video in the circular vinyl disc), **Vinyl Pulse**, or **Aurora Waves** (or cycle between them live on the stage by tapping the style pill).
   - **MP3 Audio Quality:** Choose **128 kbps**, **192 kbps**, or **320 kbps**.
   - **Background Playback:**
     - **Off (default):** Playback pauses when you leave the app and stops when exiting.

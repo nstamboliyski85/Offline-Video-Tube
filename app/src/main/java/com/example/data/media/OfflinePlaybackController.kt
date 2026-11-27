@@ -311,16 +311,27 @@ class OfflinePlaybackController(
     ): Boolean {
         val targetItemId = items.getOrNull(startIndex)?.id
         val pairs = items.mapNotNull { entity ->
-            val path = if (audioOnly) {
-                entity.localAudioPath ?: entity.localVideoPath
-            } else {
-                entity.localVideoPath ?: entity.localAudioPath
-            } ?: return@mapNotNull null
+            val localVideo = entity.localVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            val localAudio = entity.localAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
 
-            val file = File(path)
-            if (!file.exists() || file.length() <= 0L) return@mapNotNull null
+            val streamUrl = if (localVideo == null && localAudio == null) {
+                entity.directStreamUrl?.takeIf { it.isNotBlank() }
+                    ?: AppCache.getRegisteredStreamUrl(appContext, entity.id)
+            } else null
 
-            val itemIsAudioOnly = audioOnly || entity.localVideoPath.isNullOrBlank()
+            val cacheStatus = if (streamUrl != null) {
+                AppCache.getClipCacheStatus(appContext, entity.id, streamUrl, entity.youtubeVideoId)
+            } else null
+
+            val mediaUri = when {
+                localVideo != null -> Uri.fromFile(localVideo)
+                localAudio != null -> Uri.fromFile(localAudio)
+                cacheStatus?.isInCache == true && streamUrl != null -> Uri.parse(streamUrl)
+                else -> return@mapNotNull null
+            }
+
+            val hasVideo = localVideo != null || (cacheStatus?.isInCache == true && streamUrl != null)
+            val itemIsAudioOnly = audioOnly || !hasVideo
             val extras = Bundle().apply {
                 putBoolean(EXTRA_IS_AUDIO_ONLY, itemIsAudioOnly)
                 if (!playlistTitle.isNullOrBlank()) {
@@ -329,7 +340,7 @@ class OfflinePlaybackController(
             }
 
             val mediaItem = MediaItem.Builder()
-                .setUri(Uri.fromFile(file))
+                .setUri(mediaUri)
                 .setMediaId(entity.id)
                 .setMediaMetadata(
                     MediaMetadata.Builder()
@@ -488,6 +499,10 @@ class OfflinePlaybackController(
 
     fun setFullPlayerOpen(open: Boolean) {
         _state.update { it.copy(isFullPlayerOpen = open) }
+    }
+
+    fun setAudioOnlyMode(audioOnly: Boolean) {
+        _state.update { it.copy(isAudioOnlyMode = audioOnly) }
     }
 
     fun stopAndClear() {

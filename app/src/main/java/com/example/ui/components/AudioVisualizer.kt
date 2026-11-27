@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.view.LayoutInflater
+import android.view.ViewGroup
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -58,7 +61,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Player
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.data.local.AudioAnimationMode
 import com.example.ui.theme.LocalExtendedColors
 import kotlin.math.PI
@@ -66,8 +74,14 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 enum class AudioVisualizerStyle(val label: String) {
+    VINYL_VIDEO("Vinyl Video"),
     VINYL_SPECTRUM("Vinyl Pulse"),
-    AURORA_WAVE("Aurora Waves")
+    AURORA_WAVE("Aurora Waves");
+
+    companion object {
+        fun fromLabel(label: String?): AudioVisualizerStyle =
+            entries.firstOrNull { it.label.equals(label, ignoreCase = true) } ?: VINYL_VIDEO
+    }
 }
 
 internal fun computeSpectrumBarAmplitude(
@@ -99,6 +113,10 @@ fun FullAudioVisualizerStage(
     onTogglePlayPause: () -> Unit,
     animationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     onAnimationModeChange: (AudioAnimationMode) -> Unit = {},
+    exoPlayer: Player? = null,
+    isVideoAvailable: Boolean = false,
+    initialStyle: String = AudioVisualizerStyle.VINYL_VIDEO.label,
+    onStyleChange: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -114,7 +132,10 @@ fun FullAudioVisualizerStage(
     val isAnimationPaused = animationMode == AudioAnimationMode.PAUSED
     val isActivelyAnimating = isPlaying && animationMode == AudioAnimationMode.ANIMATED
 
-    var style by remember { mutableStateOf(AudioVisualizerStyle.VINYL_SPECTRUM) }
+    var style by remember(initialStyle) {
+        mutableStateOf(AudioVisualizerStyle.fromLabel(initialStyle))
+    }
+    val isVinylMode = style == AudioVisualizerStyle.VINYL_VIDEO || style == AudioVisualizerStyle.VINYL_SPECTRUM
     var phase by remember { mutableFloatStateOf(0.8f) }
     var discRotationDeg by remember { mutableFloatStateOf(0f) }
 
@@ -295,7 +316,7 @@ fun FullAudioVisualizerStage(
                     radius = minDim * 0.44f
                 )
 
-                if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                if (isVinylMode) {
                     val discRadius = (minDim * discFraction) / 2f
 
                     // 3 expanding sonar pulse rings
@@ -444,12 +465,11 @@ fun FullAudioVisualizerStage(
                 }
             }
 
-                // Center Vinyl Disc (VINYL_SPECTRUM) or Floating Medallion (AURORA_WAVE)
-                val medallionModifier = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                // Center Vinyl Disc (VINYL_VIDEO / VINYL_SPECTRUM) or Floating Medallion (AURORA_WAVE)
+                val medallionModifier = if (isVinylMode) {
                     Modifier
                         .size(discSize)
                         .scale(discScale * centerBeatScale)
-                        .graphicsLayer { rotationZ = discRotationDeg }
                 } else {
                     Modifier
                         .size(discSize * 0.88f)
@@ -462,70 +482,169 @@ fun FullAudioVisualizerStage(
                     contentAlignment = Alignment.Center
                 ) {
                     // Vinyl grooves & luminous outer ring
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                if (isVinylMode) {
+                                    rotationZ = discRotationDeg
+                                }
+                            }
+                    ) {
                         val r = size.minDimension / 2f
                         drawCircle(
                             brush = Brush.sweepGradient(
                                 colors = listOf(
-                                    primary.copy(alpha = 0.75f),
-                                    audioIndigo.copy(alpha = 0.75f),
-                                    tertiary.copy(alpha = 0.65f),
-                                    primary.copy(alpha = 0.75f)
+                                    primary.copy(alpha = 0.85f),
+                                    audioIndigo.copy(alpha = 0.85f),
+                                    tertiary.copy(alpha = 0.75f),
+                                    secondary.copy(alpha = 0.80f),
+                                    primary.copy(alpha = 0.85f)
                                 )
                             ),
                             radius = r,
                             style = Stroke(width = 3.dp.toPx())
                         )
-                        if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                        if (isVinylMode) {
                             drawCircle(
-                                color = surfaceColor.copy(alpha = 0.85f),
+                                color = surfaceColor.copy(alpha = 0.90f),
                                 radius = r - 2.dp.toPx()
                             )
                             // Subtle vinyl grooves
-                            for (g in 1..3) {
-                                val grooveR = r * (0.92f - g * 0.065f)
+                            for (g in 1..4) {
+                                val grooveR = r * (0.94f - g * 0.055f)
                                 drawCircle(
-                                    color = onSurface.copy(alpha = 0.12f),
+                                    color = onSurface.copy(alpha = 0.14f),
                                     radius = grooveR,
                                     style = Stroke(width = 1.dp.toPx())
                                 )
                             }
+                            // Light sheen reflex across the rotating vinyl disc
+                            drawArc(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(primary.copy(alpha = 0.28f), Color.Transparent),
+                                    center = Offset(r * 1.35f, r * 0.55f),
+                                    radius = r * 0.75f
+                                ),
+                                startAngle = 35f,
+                                sweepAngle = 55f,
+                                useCenter = true
+                            )
                         }
                     }
 
-                    // Inner artwork circle
+                    // Inner circle: Video (VINYL_VIDEO) or Artwork (VINYL_SPECTRUM / AURORA_WAVE)
+                    // If VINYL_SPECTRUM, inner artwork rotates with the vinyl disc.
+                    // If VINYL_VIDEO, video remains upright (rotationZ = 0) so the user can comfortably watch it!
+                    val innerCircleModifier = Modifier
+                        .fillMaxSize(if (isVinylMode) 0.74f else 0.90f)
+                        .graphicsLayer {
+                            if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                                rotationZ = discRotationDeg
+                            }
+                        }
+                        .clip(CircleShape)
+                        .background(Color.Black)
+
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize(if (style == AudioVisualizerStyle.VINYL_SPECTRUM) 0.74f else 0.90f)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        modifier = innerCircleModifier,
                         contentAlignment = Alignment.Center
                     ) {
-                        if (!thumbnailUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = thumbnailUrl,
-                                contentDescription = title,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
+                        val canPlayVideo = style == AudioVisualizerStyle.VINYL_VIDEO && isVideoAvailable && exoPlayer != null
+                        if (canPlayVideo) {
+                            // Real-time video inside the vinyl circle
+                            AndroidView(
+                                factory = { ctx ->
+                                    (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null, false) as PlayerView).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        player = exoPlayer
+                                        useController = false
+                                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                        setOnClickListener { onTogglePlayPause() }
+                                    }
+                                },
+                                update = { pv ->
+                                    if (pv.player !== exoPlayer) {
+                                        pv.player = exoPlayer
+                                    }
+                                    pv.useController = false
+                                    pv.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                    pv.setOnClickListener { onTogglePlayPause() }
+                                },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("vinyl_video_surface")
                             )
+
+                            // Subtle radial vignette edge to blend seamlessly into the vinyl ring
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(surfaceColor.copy(alpha = if (isPlaying) 0.22f else 0.45f))
+                                    .background(
+                                        Brush.radialGradient(
+                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.35f)),
+                                            radius = discSize.value * 0.37f
+                                        )
+                                    )
                             )
+
+                            if (!isPlaying) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = 0.35f))
+                                )
+                            }
                         } else {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = "Audio playback",
-                                tint = primary,
-                                modifier = Modifier.size(44.dp)
-                            )
+                            // Static cover art / thumbnail fallback
+                            if (!thumbnailUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = thumbnailUrl,
+                                    contentDescription = title,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(surfaceColor.copy(alpha = if (isPlaying) 0.22f else 0.45f))
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Audio playback",
+                                    tint = primary,
+                                    modifier = Modifier.size(44.dp)
+                                )
+                            }
+
+                            // If user selected Vinyl Video but video isn't available/cached, show a subtle pill
+                            if (style == AudioVisualizerStyle.VINYL_VIDEO && !isVideoAvailable) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color.Black.copy(alpha = 0.72f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 8.dp)
+                                        .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(999.dp))
+                                ) {
+                                    Text(
+                                        text = "Audio Only",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.85f),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
                         }
 
                         // Center spindle ring / play-pause badge
                         Surface(
                             shape = CircleShape,
-                            color = surfaceColor.copy(alpha = 0.88f),
+                            color = surfaceColor.copy(alpha = 0.85f),
                             modifier = Modifier
                                 .size(34.dp)
                                 .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
@@ -610,11 +729,13 @@ fun FullAudioVisualizerStage(
                 } else {
                     Surface(
                         onClick = {
-                            style = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
-                                AudioVisualizerStyle.AURORA_WAVE
-                            } else {
-                                AudioVisualizerStyle.VINYL_SPECTRUM
+                            val nextStyle = when (style) {
+                                AudioVisualizerStyle.VINYL_VIDEO -> AudioVisualizerStyle.VINYL_SPECTRUM
+                                AudioVisualizerStyle.VINYL_SPECTRUM -> AudioVisualizerStyle.AURORA_WAVE
+                                AudioVisualizerStyle.AURORA_WAVE -> AudioVisualizerStyle.VINYL_VIDEO
                             }
+                            style = nextStyle
+                            onStyleChange(nextStyle.label)
                         },
                         shape = RoundedCornerShape(999.dp),
                         color = surfaceColor.copy(alpha = 0.80f),
@@ -626,8 +747,13 @@ fun FullAudioVisualizerStage(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val styleIcon = when (style) {
+                                AudioVisualizerStyle.VINYL_VIDEO -> Icons.Rounded.Videocam
+                                AudioVisualizerStyle.VINYL_SPECTRUM -> Icons.Rounded.GraphicEq
+                                AudioVisualizerStyle.AURORA_WAVE -> Icons.Rounded.AutoAwesome
+                            }
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
+                                imageVector = styleIcon,
                                 contentDescription = "Switch visualizer style",
                                 tint = primary,
                                 modifier = Modifier.size(14.dp)
