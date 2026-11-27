@@ -22,9 +22,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.PlayCircle
@@ -47,6 +49,10 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -219,7 +225,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 TopAppBar(
                     title = {
                         Text(
-                            text = "Offline YouTube",
+                            text = "Offline Video Tube",
                             style = MaterialTheme.typography.titleLarge
                         )
                     },
@@ -692,6 +698,10 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
         )
     }
 
+    var exportBackupJsonText by remember { mutableStateOf<String?>(null) }
+    var showImportBackupDialog by remember { mutableStateOf(false) }
+    var importBackupJsonInput by remember { mutableStateOf("") }
+
     // Settings Modal Bottom Sheet
     if (showSettingsSheet) {
         SettingsSheet(
@@ -702,7 +712,96 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onAutoExtractAudioChange = viewModel::setAutoExtractAudio,
             onAudioAnimationModeSelect = viewModel::setAudioAnimationMode,
             onBackgroundPlaybackChange = viewModel::setBackgroundPlaybackEnabled,
-            onAudioVisualizerStyleSelect = viewModel::setAudioVisualizerStyle
+            onAudioVisualizerStyleSelect = viewModel::setAudioVisualizerStyle,
+            onExportBackup = {
+                exportBackupJsonText = viewModel.exportAppSettingsJson()
+            },
+            onImportBackupClick = {
+                showSettingsSheet = false
+                showImportBackupDialog = true
+            }
+        )
+    }
+
+    if (exportBackupJsonText != null) {
+        val jsonStr = exportBackupJsonText!!
+        AlertDialog(
+            onDismissRequest = { exportBackupJsonText = null },
+            title = { Text("Export App Settings & Profile") },
+            text = {
+                Column {
+                    Text("Copy this backup JSON string. When you reinstall or switch devices, use Import Backup to restore your settings, search history, and account sign-in profile.")
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = jsonStr,
+                        onValueChange = {},
+                        readOnly = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                val ctx = LocalContext.current
+                Button(
+                    onClick = {
+                        val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("OfflineTube Backup", jsonStr))
+                        exportBackupJsonText = null
+                    }
+                ) {
+                    Text("Copy to Clipboard")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { exportBackupJsonText = null }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    if (showImportBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showImportBackupDialog = false },
+            title = { Text("Import Backup & Profile") },
+            text = {
+                Column {
+                    Text("Paste your exported backup JSON string below to restore app settings, search history, and account sign-in credentials.")
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = importBackupJsonInput,
+                        onValueChange = { importBackupJsonInput = it },
+                        placeholder = { Text("Paste JSON backup here...") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.importAppSettingsJson(importBackupJsonInput)
+                        showImportBackupDialog = false
+                        importBackupJsonInput = ""
+                    },
+                    enabled = importBackupJsonInput.isNotBlank()
+                ) {
+                    Text("Restore Backup")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        showImportBackupDialog = false
+                        importBackupJsonInput = ""
+                    }
+                ) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 

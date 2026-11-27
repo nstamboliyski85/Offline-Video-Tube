@@ -1580,8 +1580,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun exportAppSettingsJson(): String {
+        val settings = userSettings.value
+        val cookieHeader = feedService.getYouTubeCookieHeader()
+        val backup = AppSettingsBackup(
+            themePreference = settings.themePreference.name,
+            wifiOnlyDownload = settings.wifiOnlyDownload,
+            chargingOnlyOvernight = settings.chargingOnlyOvernight,
+            overnightEnabled = settings.overnightEnabled,
+            overnightHour = settings.overnightHour,
+            overnightMinute = settings.overnightMinute,
+            audioQualityKbps = settings.audioQualityKbps,
+            autoExtractAudioOnDownload = settings.autoExtractAudioOnDownload,
+            audioAnimationMode = settings.audioAnimationMode.name,
+            backgroundPlaybackEnabled = settings.backgroundPlaybackEnabled,
+            audioVisualizerStyle = settings.audioVisualizerStyle,
+            recentSearches = settings.recentSearches,
+            youtubeCookieHeader = cookieHeader
+        )
+        return kotlinx.serialization.json.Json { prettyPrint = true }.encodeToString(backup)
+    }
+
+    fun importAppSettingsJson(jsonString: String): Boolean {
+        val backup = runCatching {
+            kotlinx.serialization.json.Json.decodeFromString<AppSettingsBackup>(jsonString)
+        }.getOrNull() ?: return false
+
+        viewModelScope.launch {
+            runCatching {
+                setThemePreference(ThemePreference.valueOf(backup.themePreference))
+                setAudioQualityKbps(backup.audioQualityKbps)
+                setAutoExtractAudio(backup.autoExtractAudioOnDownload)
+                setAudioAnimationMode(AudioAnimationMode.valueOf(backup.audioAnimationMode))
+                setAudioVisualizerStyle(backup.audioVisualizerStyle)
+                setBackgroundPlaybackEnabled(backup.backgroundPlaybackEnabled)
+                backup.recentSearches.forEach { prefsRepository.addRecentSearch(it) }
+
+                if (!backup.youtubeCookieHeader.isNullOrBlank()) {
+                    val manager = android.webkit.CookieManager.getInstance()
+                    manager.setAcceptCookie(true)
+                    backup.youtubeCookieHeader.split(";").forEach { cookiePart ->
+                        manager.setCookie("https://www.youtube.com", cookiePart.trim())
+                        manager.setCookie("https://m.youtube.com", cookiePart.trim())
+                        manager.setCookie("https://youtube.com", cookiePart.trim())
+                    }
+                    manager.flush()
+                    refreshYouTubeSignInStatus()
+                }
+            }
+        }
+        return true
+    }
+
     override fun onCleared() {
         super.onCleared()
         playbackController.release()
     }
 }
+
+@kotlinx.serialization.Serializable
+data class AppSettingsBackup(
+    val themePreference: String,
+    val wifiOnlyDownload: Boolean,
+    val chargingOnlyOvernight: Boolean,
+    val overnightEnabled: Boolean,
+    val overnightHour: Int,
+    val overnightMinute: Int,
+    val audioQualityKbps: Int,
+    val autoExtractAudioOnDownload: Boolean,
+    val audioAnimationMode: String,
+    val backgroundPlaybackEnabled: Boolean,
+    val audioVisualizerStyle: String,
+    val recentSearches: List<String>,
+    val youtubeCookieHeader: String?
+)

@@ -275,7 +275,7 @@ fun WatchScreen(
                             onSearchOrUrlChange(value)
                         },
                         interactionSource = searchInteractionSource,
-                        placeholder = { Text("Search YouTube or paste any video link") },
+                        placeholder = { Text("Search videos or paste any video link") },
                         leadingIcon = {
                             Icon(Icons.Rounded.Search, contentDescription = null)
                         },
@@ -511,7 +511,7 @@ fun WatchScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Search YouTube above or paste a clip link from any supported platform. Your latest cached or searched clip will load here automatically.",
+                            text = "Search videos above or paste a clip link from any supported platform. Your latest cached or searched clip will load here automatically.",
                             style = MaterialTheme.typography.bodySmall,
                             color = extendedColors.mutedText
                         )
@@ -591,7 +591,7 @@ fun WatchScreen(
                         )
                     },
                     label = {
-                        Text(if (watchState.isYouTubeSignedIn) "YT Signed In" else "YouTube Sign-In")
+                        Text(if (watchState.isYouTubeSignedIn) "Signed In" else "Account Sign-In")
                     },
                     modifier = Modifier.testTag("watch_youtube_signin_chip")
                 )
@@ -795,13 +795,13 @@ fun WatchScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "YouTube Results",
+                            text = "Search Results",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
                             text = if (watchState.isSearchingYouTube) {
-                                "Searching YouTube for \"${watchState.activeSearchQuery}\"..."
+                                "Searching videos for \"${watchState.activeSearchQuery}\"..."
                             } else {
                                 "Page $searchCurrentPage of $searchTotalPages • Showing ${if (uniqueSearchResults.isEmpty()) 0 else searchStartIndex + 1}–${minOf(searchStartIndex + searchPageSize, uniqueSearchResults.size)} of ${uniqueSearchResults.size} videos"
                             },

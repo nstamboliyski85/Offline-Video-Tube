@@ -564,7 +564,9 @@ fun SettingsSheet(
     onAutoExtractAudioChange: (Boolean) -> Unit,
     onAudioAnimationModeSelect: (AudioAnimationMode) -> Unit,
     onBackgroundPlaybackChange: (Boolean) -> Unit,
-    onAudioVisualizerStyleSelect: (String) -> Unit = {}
+    onAudioVisualizerStyleSelect: (String) -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackupClick: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
 
@@ -686,6 +688,33 @@ fun SettingsSheet(
                 onCheckedChange = onAutoExtractAudioChange,
                 testTag = "settings_auto_extract"
             )
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+            Text("Backup & Restore (Settings & Profile)", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Export app settings, preferences, search history, and YouTube sign-in profile cookies to JSON so you can restore them after reinstalling.",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onExportBackup,
+                    modifier = Modifier.testTag("settings_export_backup")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export Settings & Profile")
+                }
+                OutlinedButton(
+                    onClick = onImportBackupClick,
+                    modifier = Modifier.testTag("settings_import_backup")
+                ) {
+                    Text("Import Backup")
+                }
+            }
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -1085,7 +1114,7 @@ fun YouTubeSignInDialog(
                         }
                         Column {
                             Text(
-                                text = "YouTube Sign-In",
+                                text = "Account Sign-In",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(

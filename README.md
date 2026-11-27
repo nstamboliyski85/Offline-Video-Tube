@@ -1,19 +1,19 @@
 # Offline Video Tube
 
-**Offline Video Tube** is a modern Android media player and offline organizer built with Jetpack Compose and Material 3. It lets you search and watch YouTube videos—including signing in with your real YouTube account—stream or cache clips from external video URLs, convert saved videos into high-quality MP3 tracks, and organize your offline videos and audio into custom playlists and folders.
+**Offline Video Tube** is a modern Android media player and offline organizer built with Jetpack Compose and Material 3. It lets you search and watch online videos—including signing in with your account—stream or cache clips from external video URLs, convert saved videos into high-quality MP3 tracks, and organize your offline videos and audio into custom playlists and folders.
 
 ---
 
 ## Key Capabilities
 
-- **YouTube Search with Pagination & Recent Suggestions**
-  - Search YouTube directly from the **Watch** tab with **10 results per page**, page number chips, **Previous / Next** navigation, and automatic continuation loading.
+- **Video Search with Pagination & Recent Suggestions**
+  - Search online videos directly from the **Watch** tab with **10 results per page**, page number chips, **Previous / Next** navigation, and automatic continuation loading.
   - Tap or type in the search bar to see **Latest searches** and filtered suggestions, with one-tap search or individual history removal.
   - Opens with your **latest cached, watched, or searched clip** ready to play rather than hardcoded demo feeds.
 
-- **Real YouTube Account Sign-In**
-  - Sign in with your real Google / YouTube account via the **YouTube Sign-In** chip to access authenticated sessions and watch videos that require a signed-in session.
-  - Cookies remain inside the local WebView session and can be cleared anytime with **Sign Out**.
+- **Account Sign-In**
+  - Sign in with your account via the **Account Sign-In** chip to access authenticated sessions and watch videos that require a signed-in session.
+  - Cookies remain inside the local session and can be cleared anytime with **Sign Out**.
 
 - **Watch, Cache & Download Clips from Other URLs**
   - Paste any video or audio link from **Vimeo, Dailymotion, Streamable, Archive.org, direct MP4/WebM/MP3/M4A URLs, or general web video pages** using the top-bar link button, the **Paste Clip URL** chip, or Android's **Share** menu.
@@ -21,7 +21,7 @@
 
 - **Smart Stream Caching & Local Storage Export**
   - Clips cache locally as you watch or via **Batch Cache** (up to 3 simultaneous cache jobs).
-  - Export cached media directly to your device using the clip's original title for filenames, and save copies to **Movies/OfflineYouTube** or **Music/OfflineYouTube** or share via Android's share sheet.
+  - Export cached media directly to your device using the clip's original title for filenames, and save copies to **Movies/OfflineVideoTube** or **Music/OfflineVideoTube** or share via Android's share sheet.
 
 - **MP3 Audio Extraction & Playback Visualizer**
   - Extract **128, 192, or 320 kbps MP3** audio from downloaded or cached videos.
@@ -39,6 +39,9 @@
   - Switching between the main Watch player and offline audio/video playback automatically pauses the other player so two streams never play at once.
   - Choose in **Settings** whether playback stops automatically when leaving/exiting the app (**Background Playback** off by default) or continues in the background with restored mini-player, full-screen player, and **Stop** controls when you return.
 
+- **Settings Backup & Restore**
+  - Export all settings, preferences, search history, and account sign-in profile credentials to JSON, and import backups anytime when reinstalling or switching devices.
+
 ---
 
 ## Screenshots
@@ -55,19 +58,19 @@
 
 ## User Manual
 
-### 1. Searching & Watching YouTube Videos
+### 1. Searching & Watching Videos
 1. Open the **Watch** tab.
-2. Tap the search bar (`Search YouTube or paste any video link`) to view your **Latest searches**, or type keywords (e.g., an artist or song title) and press **Search**.
+2. Tap the search bar (`Search videos or paste any video link`) to view your **Latest searches**, or type keywords (e.g., an artist or song title) and press **Search**.
 3. Browse results **10 per page** using **Previous**, **Next**, or the numbered page chips.
 4. Tap any clip card (or its **Play** icon) to load and watch it in the main player card.
 5. Your latest cached, watched, or searched clip automatically loads on startup for quick access.
 
-### 2. Signing In with Your Real YouTube Account
-1. On the **Watch** tab, scroll the quick-action chips and tap **YouTube Sign-In**.
-2. Sign in with your Google / YouTube account in the built-in sign-in dialog.
+### 2. Signing In with Your Account
+1. On the **Watch** tab, scroll the quick-action chips and tap **Account Sign-In**.
+2. Sign in with your account in the built-in sign-in dialog.
 3. Once the header shows **Session active — tap Done to watch**, tap **Done**.
-4. The chip changes to **YT Signed In**, and age-restricted or account-gated streams automatically reload using your active session.
-5. To disconnect your account, tap **YT Signed In** and select **Sign Out**.
+4. The chip changes to **Signed In**, and age-restricted or account-gated streams automatically reload using your active session.
+5. To disconnect your account, tap **Signed In** and select **Sign Out**.
 
 ### 3. Watching, Caching & Downloading Clips from Other URLs
 1. Tap the **link icon** in the top bar (or the **Paste Clip URL** chip on the **Watch** tab).
@@ -89,7 +92,7 @@
 - **Library Tab:** Filter between **All**, **Videos**, **Audio**, and **Playlists**, organize clips into **Folders**, run batch delete or batch audio extraction, or tap **Import Local** to add existing video/audio files from your device.
 - **Cached Tab:** View cache storage usage, active background cache jobs, and one-tap **Save**, **MP3**, **Watch**, or **Clear** actions.
 
-### 6. Audio Visualizers, Background Playback & Stop Controls
+### 6. Audio Visualizers, Background Playback, Stop Controls & Backup
 - Tap the gear icon in the top-right corner to open **Appearance & Offline Preferences**:
   - **Theme:** Switch between **System**, **Dark**, and **Light**.
   - **Audio Playback Animation:** Choose **Animated**, **Paused**, or **Off**.
@@ -98,6 +101,7 @@
   - **Background Playback:**
     - **Off (default):** Playback pauses when you leave the app and stops when exiting.
     - **On:** Cached/offline music and videos continue playing in the background.
+  - **Backup & Restore:** Export or import app settings, search history, and profile cookies as JSON.
 - **Stopping Playback:** Whenever media is playing (or when returning to the app during background playback), use the **Stop** square button on the bottom **Mini-Player** bar or inside the **Full-Screen Player** to stop and clear playback immediately.
 
 ---

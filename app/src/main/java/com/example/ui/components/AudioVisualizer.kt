@@ -138,6 +138,7 @@ fun FullAudioVisualizerStage(
     val isVinylMode = style == AudioVisualizerStyle.VINYL_VIDEO || style == AudioVisualizerStyle.VINYL_SPECTRUM
     var phase by remember { mutableFloatStateOf(0.8f) }
     var discRotationDeg by remember { mutableFloatStateOf(0f) }
+    var videoSlowRotationDeg by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(isActivelyAnimating, playbackSpeed) {
         if (!isActivelyAnimating) return@LaunchedEffect
@@ -149,6 +150,7 @@ fun FullAudioVisualizerStage(
                     val dtSec = ((frameMs - lastFrameMs).coerceIn(0L, 64L)) / 1000f
                     phase = (phase + dtSec * 2.4f * speedFactor) % (200f * PI.toFloat())
                     discRotationDeg = (discRotationDeg + dtSec * 28f * speedFactor) % 360f
+                    videoSlowRotationDeg = (videoSlowRotationDeg + dtSec * 9f * speedFactor) % 360f
                 }
                 lastFrameMs = frameMs
             }
@@ -534,12 +536,14 @@ fun FullAudioVisualizerStage(
                     }
 
                     // Inner circle: Video (VINYL_VIDEO) or Artwork (VINYL_SPECTRUM / AURORA_WAVE)
-                    // If VINYL_SPECTRUM, inner artwork rotates with the vinyl disc.
-                    // If VINYL_VIDEO, video remains upright (rotationZ = 0) so the user can comfortably watch it!
+                    // VINYL_VIDEO rotates slowly so the video is watchable and hypnotic!
+                    // VINYL_SPECTRUM rotates with the vinyl disc rotation.
                     val innerCircleModifier = Modifier
-                        .fillMaxSize(if (isVinylMode) 0.74f else 0.90f)
+                        .fillMaxSize(if (isVinylMode) 0.76f else 0.90f)
                         .graphicsLayer {
-                            if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                            if (style == AudioVisualizerStyle.VINYL_VIDEO) {
+                                rotationZ = videoSlowRotationDeg
+                            } else if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
                                 rotationZ = discRotationDeg
                             }
                         }
@@ -552,7 +556,7 @@ fun FullAudioVisualizerStage(
                     ) {
                         val canPlayVideo = style == AudioVisualizerStyle.VINYL_VIDEO && isVideoAvailable && exoPlayer != null
                         if (canPlayVideo) {
-                            // Real-time video inside the vinyl circle
+                            // Real-time video inside the vinyl circle, rotating slowly and clearly visible without center button!
                             AndroidView(
                                 factory = { ctx ->
                                     (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null, false) as PlayerView).apply {
@@ -579,25 +583,12 @@ fun FullAudioVisualizerStage(
                                     .testTag("vinyl_video_surface")
                             )
 
-                            // Subtle radial vignette edge to blend seamlessly into the vinyl ring
+                            // Clean edge ring overlay only (no button or darkening inside the circle)
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(
-                                        Brush.radialGradient(
-                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.35f)),
-                                            radius = discSize.value * 0.37f
-                                        )
-                                    )
+                                    .border(2.dp, primary.copy(alpha = 0.5f), CircleShape)
                             )
-
-                            if (!isPlaying) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = 0.35f))
-                                )
-                            }
                         } else {
                             // Static cover art / thumbnail fallback
                             if (!thumbnailUrl.isNullOrBlank()) {
@@ -639,23 +630,23 @@ fun FullAudioVisualizerStage(
                                     )
                                 }
                             }
-                        }
 
-                        // Center spindle ring / play-pause badge
-                        Surface(
-                            shape = CircleShape,
-                            color = surfaceColor.copy(alpha = 0.85f),
-                            modifier = Modifier
-                                .size(34.dp)
-                                .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause audio" else "Play audio",
-                                    tint = primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                            // Center spindle ring / play-pause badge only for audio/static artwork
+                            Surface(
+                                shape = CircleShape,
+                                color = surfaceColor.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause audio" else "Play audio",
+                                        tint = primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }

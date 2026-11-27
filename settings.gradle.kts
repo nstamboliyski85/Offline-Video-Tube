@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Offline YouTube"
+rootProject.name = "Offline Video Tube"
 
 include(":app")

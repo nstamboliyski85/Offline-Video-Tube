@@ -43,9 +43,12 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -58,6 +61,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
@@ -156,6 +162,7 @@ fun WatchPlayerCard(
     var lastHandledPauseNonce by remember(clip.id) { mutableLongStateOf(pauseExternalNonce) }
     var activeInlinePlayer by remember(clip.id) { mutableStateOf<ExoPlayer?>(null) }
     var activeWebView by remember(clip.id) { mutableStateOf<WebView?>(null) }
+    var isFullscreenOnlinePlayer by remember(clip.id) { mutableStateOf(false) }
 
     LaunchedEffect(clip.id, autoPlayNonce) {
         if (autoPlayNonce > 0L && !isDownloaded) {
@@ -443,15 +450,75 @@ fun WatchPlayerCard(
                                     )
                                     player = inlinePlayer
                                     useController = true
+                                    setFullscreenButtonClickListener {
+                                        isFullscreenOnlinePlayer = true
+                                    }
                                 }
                             },
                             update = { view ->
                                 if (view.player !== inlinePlayer) {
                                     view.player = inlinePlayer
                                 }
+                                view.setFullscreenButtonClickListener {
+                                    isFullscreenOnlinePlayer = true
+                                }
                             },
                             modifier = Modifier.fillMaxSize()
                         )
+
+                        if (isFullscreenOnlinePlayer) {
+                            Dialog(
+                                onDismissRequest = { isFullscreenOnlinePlayer = false },
+                                properties = DialogProperties(usePlatformDefaultWidth = false)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    color = Color.Black
+                                ) {
+                                    Box(modifier = Modifier.fillMaxSize()) {
+                                        AndroidView(
+                                            factory = { ctx ->
+                                                (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
+                                                    layoutParams = ViewGroup.LayoutParams(
+                                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                                    )
+                                                    player = inlinePlayer
+                                                    useController = true
+                                                    setFullscreenButtonClickListener {
+                                                        isFullscreenOnlinePlayer = false
+                                                    }
+                                                }
+                                            },
+                                            update = { view ->
+                                                if (view.player !== inlinePlayer) {
+                                                    view.player = inlinePlayer
+                                                }
+                                                view.setFullscreenButtonClickListener {
+                                                    isFullscreenOnlinePlayer = false
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+
+                                        IconButton(
+                                            onClick = { isFullscreenOnlinePlayer = false },
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .statusBarsPadding()
+                                                .padding(16.dp)
+                                                .testTag("fullscreen_close_button"),
+                                            colors = IconButtonDefaults.iconButtonColors(
+                                                containerColor = Color.Black.copy(alpha = 0.6f),
+                                                contentColor = Color.White
+                                            )
+                                        ) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Exit fullscreen")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     streamBlockReason != null && !forceWebPlayer -> {
