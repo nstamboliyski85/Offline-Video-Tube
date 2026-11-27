@@ -21,7 +21,9 @@ import java.net.URLDecoder
 
 private val PROGRESSIVE_ITAGS = setOf("18", "22", "37", "59", "78")
 private val VOLATILE_PLAYBACK_PARAMS = setOf("range", "rn", "rbuf", "ump", "srfvp")
-private val DIRECT_MEDIA_EXTENSIONS = setOf(".mp4", ".m4a", ".mp3", ".webm", ".mov", ".m4v")
+private val DIRECT_MEDIA_EXTENSIONS = setOf(
+    ".mp4", ".m4a", ".mp3", ".webm", ".mov", ".m4v", ".mkv", ".aac", ".ogg", ".opus", ".wav", ".flac"
+)
 
 private fun splitRawQueryPairs(url: String): Pair<String, List<Pair<String, String>>>? {
     val qIndex = url.indexOf('?')
@@ -328,6 +330,165 @@ class WebViewStreamExtractor(
                         requiresSignIn = !signedIn
                     )
                 }
+            } finally {
+                runCatching { CookieManager.getInstance().flush() }
+                runCatching {
+                    webView?.stopLoading()
+                    webView?.onPause()
+                    webView?.loadUrl("about:blank")
+                    webView?.removeAllViews()
+                    webView?.destroy()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun extractStreamFromUrl(
+        targetUrl: String,
+        refererUrl: String? = null,
+        timeoutMs: Long = 16_000L
+    ): YouTubeFeedService.PlaybackResolutionResult = extractionMutex.withLock {
+        val appContext = context.applicationContext
+        val sanitizedDirect = sanitizeCapturedStreamUrl(targetUrl)
+        if (sanitizedDirect != null) {
+            return@withLock YouTubeFeedService.PlaybackResolutionResult.Stream(
+                url = sanitizedDirect,
+                isHls = false,
+                userAgent = YouTubeFeedService.MOBILE_USER_AGENT,
+                cookieHeader = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
+            )
+        }
+
+        withContext(Dispatchers.Main) {
+            val resultDeferred = CompletableDeferred<YouTubeFeedService.PlaybackResolutionResult>()
+            var webView: WebView? = null
+
+            fun completeWithUrl(rawUrl: String) {
+                if (resultDeferred.isCompleted) return
+                val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
+                val targetView = webView
+                val finishBlock = {
+                    if (!resultDeferred.isCompleted) {
+                        runCatching { CookieManager.getInstance().flush() }
+                        val cookies = runCatching {
+                            CookieManager.getInstance().getCookie(targetUrl)
+                                ?: CookieManager.getInstance().getCookie(cleanUrl)
+                        }.getOrNull()?.takeIf { it.isNotBlank() }
+                        resultDeferred.complete(
+                            YouTubeFeedService.PlaybackResolutionResult.Stream(
+                                url = cleanUrl,
+                                isHls = false,
+                                userAgent = YouTubeFeedService.MOBILE_USER_AGENT,
+                                cookieHeader = cookies
+                            )
+                        )
+                    }
+                }
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    finishBlock()
+                } else if (targetView != null) {
+                    targetView.post { finishBlock() }
+                } else {
+                    finishBlock()
+                }
+            }
+
+            try {
+                webView = runCatching {
+                    WebView(appContext).apply {
+                        val cookieManager = CookieManager.getInstance()
+                        cookieManager.setAcceptCookie(true)
+                        cookieManager.setAcceptThirdPartyCookies(this, true)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
+                        webChromeClient = WebChromeClient()
+
+                        webViewClient = object : WebViewClient() {
+                            override fun onLoadResource(view: WebView?, url: String?) {
+                                super.onLoadResource(view, url)
+                                if (!url.isNullOrBlank()) {
+                                    completeWithUrl(url)
+                                }
+                            }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val reqUrl = request?.url?.toString()
+                                if (!reqUrl.isNullOrBlank()) {
+                                    completeWithUrl(reqUrl)
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+                        }
+
+                        if (!refererUrl.isNullOrBlank()) {
+                            loadUrl(targetUrl, mapOf("Referer" to refererUrl))
+                        } else {
+                            loadUrl(targetUrl)
+                        }
+                    }
+                }.getOrNull()
+
+                if (webView == null) {
+                    return@withContext YouTubeFeedService.PlaybackResolutionResult.Blocked(
+                        reason = "WebView stream extractor is unavailable on this device.",
+                        requiresSignIn = false
+                    )
+                }
+
+                val pollJob = launch(Dispatchers.Main) {
+                    val inspectJs = """
+                        (function() {
+                          try {
+                            var nodes = document.querySelectorAll('video, audio, source');
+                            for (var i = 0; i < nodes.length; i++) {
+                              var el = nodes[i];
+                              if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
+                                el.muted = true;
+                                if (typeof el.play === 'function') {
+                                  try { var p = el.play(); if (p && p.catch) p.catch(function(){}); } catch(e) {}
+                                }
+                              }
+                              var src = el.currentSrc || el.src || el.getAttribute('src') || '';
+                              if (src && src.indexOf('http') === 0 && src.indexOf('.m3u8') === -1) {
+                                return 'SRC:' + src;
+                              }
+                            }
+                          } catch (e) {}
+                          return 'WAIT';
+                        })();
+                    """.trimIndent()
+
+                    while (!resultDeferred.isCompleted) {
+                        webView.evaluateJavascript(inspectJs) { rawValue ->
+                            val decoded = rawValue?.trim()
+                                ?.removeSurrounding("\"")
+                                ?.replace("\\u0026", "&")
+                                ?.replace("\\/", "/")
+                                .orEmpty()
+                            if (decoded.startsWith("SRC:")) {
+                                completeWithUrl(decoded.removePrefix("SRC:"))
+                            }
+                        }
+                        delay(450L)
+                    }
+                }
+
+                val extracted = withTimeoutOrNull(timeoutMs) {
+                    resultDeferred.await()
+                }
+                pollJob.cancel()
+
+                extracted ?: YouTubeFeedService.PlaybackResolutionResult.Blocked(
+                    reason = "Could not detect a direct downloadable video/audio stream on this page. Try opening it in Watch Player first.",
+                    requiresSignIn = false
+                )
             } finally {
                 runCatching { CookieManager.getInstance().flush() }
                 runCatching {

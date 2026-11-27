@@ -10,6 +10,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,6 +41,11 @@ sealed class StreamResolutionResult {
     data class Unavailable(val reason: String) : StreamResolutionResult()
 }
 
+data class YouTubeSearchResult(
+    val clips: List<YouTubeFeedClip>,
+    val continuationToken: String? = null
+)
+
 class YouTubeFeedService {
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -51,10 +62,11 @@ class YouTubeFeedService {
     )
     private val rawYoutubeIdPattern = Pattern.compile("^([A-Za-z0-9_-]{11})$")
 
-    private val vimeoPattern = Pattern.compile("vimeo\\.com/(?:channels/[^/]+/|groups/[^/]+/videos/|video/)?(\\d+)")
-    private val dailymotionPattern = Pattern.compile("(?:dailymotion\\.com/video/|dai\\.ly/)([A-Za-z0-9]+)")
+    private val vimeoPattern = Pattern.compile("(?:player\\.)?vimeo\\.com/(?:channels/[^/]+/|groups/[^/]+/videos/|video/)?(\\d+)")
+    private val dailymotionPattern = Pattern.compile("(?:dailymotion\\.com/(?:embed/)?video/|dai\\.ly/)([A-Za-z0-9]+)")
     private val streamablePattern = Pattern.compile("streamable\\.com/(?:e/)?([A-Za-z0-9]+)")
     private val archivePattern = Pattern.compile("archive\\.org/(?:details|embed)/([^/?#]+)")
+    private val urlInTextPattern = Pattern.compile("(https?://[^\\s<>\"']+)", Pattern.CASE_INSENSITIVE)
 
     fun extractYouTubeId(input: String): String? {
         val trimmed = input.trim()
@@ -77,6 +89,19 @@ class YouTubeFeedService {
         return null
     }
 
+    fun extractFirstUrl(input: String): String? {
+        val trimmed = input.trim()
+        if (trimmed.isBlank()) return null
+        val matcher = urlInTextPattern.matcher(trimmed)
+        if (matcher.find()) {
+            return matcher.group(1)?.trimEnd('.', ',', ';', ')', ']', '!')
+        }
+        if (looksLikeUrl(trimmed)) {
+            return normalizeUrl(trimmed)
+        }
+        return null
+    }
+
     fun isDirectMediaUrl(url: String): Boolean {
         val clean = url.trim().lowercase().substringBefore('?').substringBefore('#')
         return (clean.startsWith("http://") || clean.startsWith("https://")) &&
@@ -86,8 +111,10 @@ class YouTubeFeedService {
                 clean.endsWith(".webm") ||
                 clean.endsWith(".mkv") ||
                 clean.endsWith(".mov") ||
+                clean.endsWith(".m4v") ||
                 clean.endsWith(".aac") ||
                 clean.endsWith(".ogg") ||
+                clean.endsWith(".opus") ||
                 clean.endsWith(".wav") ||
                 clean.endsWith(".flac") ||
                 clean.endsWith(".m3u8"))
@@ -95,7 +122,9 @@ class YouTubeFeedService {
 
     fun looksLikeUrl(input: String): Boolean {
         val trimmed = input.trim()
-        if (trimmed.isBlank() || trimmed.contains(' ')) return false
+        if (trimmed.isBlank()) return false
+        if (urlInTextPattern.matcher(trimmed).find()) return true
+        if (trimmed.contains(' ')) return false
         if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return true
         return trimmed.contains('.') && !trimmed.startsWith('.') && trimmed.substringAfter('.').length >= 2
     }
@@ -132,18 +161,27 @@ class YouTubeFeedService {
             )
         }
 
-        if (!looksLikeUrl(trimmed)) return@withContext null
-        val url = normalizeUrl(trimmed)
+        val url = extractFirstUrl(trimmed) ?: return@withContext null
 
         // 2. Direct media extension check
         if (isDirectMediaUrl(url)) {
-            return@withContext buildDirectClip(url)
+            val probed = probeMediaHeaders(url)
+            return@withContext buildDirectClip(
+                url = url,
+                mimeType = probed?.contentType,
+                dispositionFileName = probed?.dispositionFileName
+            )
         }
 
         // 3. Probe Content-Type header in case it's a direct CDN stream without file extension
-        val probedMime = probeContentType(url)
+        val probed = probeMediaHeaders(url)
+        val probedMime = probed?.contentType
         if (probedMime != null && (probedMime.startsWith("video/") || probedMime.startsWith("audio/"))) {
-            return@withContext buildDirectClip(url, mimeType = probedMime)
+            return@withContext buildDirectClip(
+                url = url,
+                mimeType = probedMime,
+                dispositionFileName = probed.dispositionFileName
+            )
         }
 
         // 4. Platform-specific resolvers (Vimeo, Dailymotion, Streamable, Internet Archive)
@@ -156,15 +194,32 @@ class YouTubeFeedService {
         resolveGenericWebPage(url)
     }
 
-    private fun buildDirectClip(url: String, mimeType: String? = null): YouTubeFeedClip {
+    private fun buildDirectClip(
+        url: String,
+        mimeType: String? = null,
+        dispositionFileName: String? = null
+    ): YouTubeFeedClip {
         val cleanPath = url.substringBefore('?').substringBefore('#')
-        val rawName = cleanPath.substringAfterLast('/').ifBlank { "Media Stream" }
-        val cleanTitle = rawName.substringBeforeLast('.').replace('_', ' ').replace('-', ' ').ifBlank { "Direct Stream" }
+        val rawName = dispositionFileName?.takeIf { it.isNotBlank() }
+            ?: runCatching { URLDecoder.decode(cleanPath.substringAfterLast('/'), "UTF-8") }
+                .getOrDefault(cleanPath.substringAfterLast('/'))
+                .ifBlank { "Media Stream" }
+        val cleanTitle = rawName.substringBeforeLast('.')
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { "Direct Stream" }
         val isAudio = cleanPath.endsWith(".mp3", true) ||
             cleanPath.endsWith(".m4a", true) ||
             cleanPath.endsWith(".aac", true) ||
             cleanPath.endsWith(".ogg", true) ||
+            cleanPath.endsWith(".opus", true) ||
             cleanPath.endsWith(".wav", true) ||
+            cleanPath.endsWith(".flac", true) ||
+            dispositionFileName?.let {
+                it.endsWith(".mp3", true) || it.endsWith(".m4a", true) || it.endsWith(".ogg", true)
+            } == true ||
             mimeType?.startsWith("audio/") == true
 
         val host = runCatching { Uri.parse(url).host?.removePrefix("www.") }.getOrNull() ?: "Direct URL"
@@ -178,13 +233,28 @@ class YouTubeFeedService {
             platformName = if (isAudio) "Direct Audio" else "Direct Video",
             youtubeVideoId = null,
             thumbnailUrl = null,
-            publishedLabel = if (isAudio) "MP3/Audio" else "Stream",
+            publishedLabel = if (isAudio) "Audio Stream" else "Direct Stream",
             isDirectDownloadable = !cleanPath.endsWith(".m3u8", true)
         )
     }
 
-    private fun probeContentType(url: String): String? {
-        return runCatching {
+    private data class ProbedMediaHeaders(
+        val contentType: String?,
+        val dispositionFileName: String?
+    )
+
+    private fun parseContentDispositionFileName(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        val utf8Match = Pattern.compile("""filename\*=UTF-8''([^;]+)""", Pattern.CASE_INSENSITIVE).matcher(header)
+        if (utf8Match.find()) {
+            return runCatching { URLDecoder.decode(utf8Match.group(1), "UTF-8") }.getOrNull()?.trim('"', ' ')
+        }
+        val plainMatch = Pattern.compile("""filename=["']?([^"';]+)["']?""", Pattern.CASE_INSENSITIVE).matcher(header)
+        return if (plainMatch.find()) plainMatch.group(1)?.trim('"', ' ') else null
+    }
+
+    private fun probeMediaHeaders(url: String): ProbedMediaHeaders? {
+        val headResult = runCatching {
             val headReq = Request.Builder()
                 .url(url)
                 .head()
@@ -192,29 +262,104 @@ class YouTubeFeedService {
                 .build()
             httpClient.newCall(headReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    resp.header("Content-Type")?.lowercase()
+                    ProbedMediaHeaders(
+                        contentType = resp.header("Content-Type")?.lowercase(),
+                        dispositionFileName = parseContentDispositionFileName(resp.header("Content-Disposition"))
+                    )
                 } else null
             }
         }.getOrNull()
+        if (headResult?.contentType != null &&
+            (headResult.contentType.startsWith("video/") || headResult.contentType.startsWith("audio/"))
+        ) {
+            return headResult
+        }
+
+        // Fallback Range GET (1 byte) for CDNs that block HEAD with 403/405
+        return runCatching {
+            val rangeReq = Request.Builder()
+                .url(url)
+                .get()
+                .header("Range", "bytes=0-0")
+                .header("User-Agent", MOBILE_USER_AGENT)
+                .build()
+            httpClient.newCall(rangeReq).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 206) {
+                    ProbedMediaHeaders(
+                        contentType = resp.header("Content-Type")?.lowercase() ?: headResult?.contentType,
+                        dispositionFileName = parseContentDispositionFileName(resp.header("Content-Disposition"))
+                            ?: headResult?.dispositionFileName
+                    )
+                } else headResult
+            }
+        }.getOrNull() ?: headResult
     }
 
     private fun resolveVimeo(url: String): YouTubeFeedClip? {
         val matcher = vimeoPattern.matcher(url)
         if (!matcher.find()) return null
         val vimeoId = matcher.group(1) ?: return null
+
+        var configTitle: String? = null
+        var configOwner: String? = null
+        var configThumb: String? = null
+        var configDuration = 0L
+        var progressiveMp4: String? = null
+
+        runCatching {
+            val req = Request.Builder()
+                .url("https://player.vimeo.com/video/$vimeoId/config")
+                .header("User-Agent", MOBILE_USER_AGENT)
+                .header("Referer", "https://vimeo.com/")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val json = JSONObject(resp.body?.string() ?: return@use)
+                val videoObj = json.optJSONObject("video")
+                configTitle = videoObj?.optString("title")?.takeIf { it.isNotBlank() }
+                configOwner = videoObj?.optJSONObject("owner")?.optString("name")?.takeIf { it.isNotBlank() }
+                configDuration = videoObj?.optLong("duration", 0L) ?: 0L
+                val thumbs = videoObj?.optJSONObject("thumbs")
+                configThumb = thumbs?.optString("1280")?.takeIf { it.isNotBlank() }
+                    ?: thumbs?.optString("640")?.takeIf { it.isNotBlank() }
+                    ?: thumbs?.optString("base")?.takeIf { it.isNotBlank() }
+
+                val progressive = json.optJSONObject("request")
+                    ?.optJSONObject("files")
+                    ?.optJSONArray("progressive")
+                if (progressive != null && progressive.length() > 0) {
+                    var bestHeight = -1
+                    for (i in 0 until progressive.length()) {
+                        val item = progressive.optJSONObject(i) ?: continue
+                        val mp4 = item.optString("url").takeIf { it.startsWith("http") } ?: continue
+                        val h = item.optInt("height", 0)
+                        // Prefer up to 1080p progressive MP4
+                        if (progressiveMp4 == null || (h in 1..1080 && h > bestHeight)) {
+                            progressiveMp4 = mp4
+                            bestHeight = h
+                        }
+                    }
+                }
+            }
+        }
+
         val encoded = URLEncoder.encode(url, "UTF-8")
-        val oEmbed = fetchJsonOEmbed("https://vimeo.com/api/oembed.json?url=$encoded")
+        val oEmbed = if (configTitle == null || configThumb == null) {
+            fetchJsonOEmbed("https://vimeo.com/api/oembed.json?url=$encoded")
+        } else null
+
         return YouTubeFeedClip(
             id = "vimeo_$vimeoId",
-            title = oEmbed?.title ?: "Vimeo Clip #$vimeoId",
-            channelName = oEmbed?.author ?: "Vimeo",
+            title = configTitle ?: oEmbed?.title ?: "Vimeo Clip #$vimeoId",
+            channelName = configOwner ?: oEmbed?.author ?: "Vimeo",
             sourceUrl = url,
-            directStreamUrl = null,
+            directStreamUrl = progressiveMp4,
             embedUrl = "https://player.vimeo.com/video/$vimeoId?playsinline=1",
             platformName = "Vimeo",
-            thumbnailUrl = oEmbed?.thumbnailUrl,
-            durationSeconds = oEmbed?.durationSeconds ?: 0L,
-            publishedLabel = "Vimeo"
+            thumbnailUrl = configThumb ?: oEmbed?.thumbnailUrl,
+            durationSeconds = if (configDuration > 0L) configDuration else (oEmbed?.durationSeconds ?: 0L),
+            publishedLabel = if (progressiveMp4 != null) "Vimeo MP4 Ready" else "Vimeo",
+            isDirectDownloadable = progressiveMp4 != null
         )
     }
 
@@ -222,18 +367,62 @@ class YouTubeFeedService {
         val matcher = dailymotionPattern.matcher(url)
         if (!matcher.find()) return null
         val dmId = matcher.group(1) ?: return null
+
+        var metaTitle: String? = null
+        var metaAuthor: String? = null
+        var metaThumb: String? = null
+        var metaDuration = 0L
+        var metaDirectUrl: String? = null
+
+        runCatching {
+            val req = Request.Builder()
+                .url("https://www.dailymotion.com/player/metadata/video/$dmId")
+                .header("User-Agent", MOBILE_USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val json = JSONObject(resp.body?.string() ?: return@use)
+                metaTitle = json.optString("title").takeIf { it.isNotBlank() }
+                metaAuthor = json.optJSONObject("owner")?.optString("screenname")?.takeIf { it.isNotBlank() }
+                metaDuration = json.optLong("duration", 0L)
+                val posters = json.optJSONObject("posters")
+                metaThumb = posters?.optString("720")?.takeIf { it.isNotBlank() }
+                    ?: posters?.optString("480")?.takeIf { it.isNotBlank() }
+                val qualities = json.optJSONObject("qualities")
+                val preferredKeys = listOf("720", "480", "380", "1080", "240")
+                for (q in preferredKeys) {
+                    val arr = qualities?.optJSONArray(q) ?: continue
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val type = obj.optString("type").lowercase()
+                        val mediaUrl = obj.optString("url").takeIf { it.startsWith("http") } ?: continue
+                        if (type.contains("mp4") || mediaUrl.contains(".mp4", ignoreCase = true)) {
+                            metaDirectUrl = mediaUrl
+                            break
+                        }
+                    }
+                    if (metaDirectUrl != null) break
+                }
+            }
+        }
+
         val encoded = URLEncoder.encode(url, "UTF-8")
-        val oEmbed = fetchJsonOEmbed("https://www.dailymotion.com/services/oembed?url=$encoded")
+        val oEmbed = if (metaTitle == null || metaThumb == null) {
+            fetchJsonOEmbed("https://www.dailymotion.com/services/oembed?url=$encoded")
+        } else null
+
         return YouTubeFeedClip(
             id = "dm_$dmId",
-            title = oEmbed?.title ?: "Dailymotion Video ($dmId)",
-            channelName = oEmbed?.author ?: "Dailymotion",
+            title = metaTitle ?: oEmbed?.title ?: "Dailymotion Video ($dmId)",
+            channelName = metaAuthor ?: oEmbed?.author ?: "Dailymotion",
             sourceUrl = url,
-            directStreamUrl = null,
+            directStreamUrl = metaDirectUrl,
             embedUrl = "https://www.dailymotion.com/embed/video/$dmId",
             platformName = "Dailymotion",
-            thumbnailUrl = oEmbed?.thumbnailUrl,
-            publishedLabel = "Dailymotion"
+            thumbnailUrl = metaThumb ?: oEmbed?.thumbnailUrl,
+            durationSeconds = metaDuration,
+            publishedLabel = if (metaDirectUrl != null) "Dailymotion MP4 Ready" else "Dailymotion",
+            isDirectDownloadable = metaDirectUrl != null
         )
     }
 
@@ -341,7 +530,7 @@ class YouTubeFeedService {
             ?: host
         val thumb = scraped?.thumbnailUrl ?: oEmbed?.thumbnailUrl
         val directMedia = scraped?.directMediaUrl
-        val embedIframe = oEmbed?.iframeSrc
+        val embedIframe = oEmbed?.iframeSrc ?: scraped?.embedIframeUrl
 
         return YouTubeFeedClip(
             id = "web_${url.hashCode().toUInt()}",
@@ -408,7 +597,8 @@ class YouTubeFeedService {
         val siteName: String?,
         val thumbnailUrl: String?,
         val directMediaUrl: String?,
-        val oEmbedEndpoint: String?
+        val oEmbedEndpoint: String?,
+        val embedIframeUrl: String? = null
     )
 
     private fun scrapeHtmlMediaMetadata(pageUrl: String): ScrapedPageMedia? {
@@ -430,27 +620,39 @@ class YouTubeFeedService {
                     ?: extractHtmlTitle(html)
                 val siteName = extractMetaContent(html, "og:site_name")
                 val ogImage = extractMetaContent(html, "og:image")
+                    ?: extractMetaContent(html, "twitter:image")
                 val ogVideo = extractMetaContent(html, "og:video:secure_url")
                     ?: extractMetaContent(html, "og:video:url")
                     ?: extractMetaContent(html, "og:video")
+                    ?: extractMetaContent(html, "twitter:player:stream")
                     ?: extractMetaContent(html, "og:audio:secure_url")
                     ?: extractMetaContent(html, "og:audio")
 
                 val mediaTagUrl = extractVideoOrAudioTagSrc(html)
+                val jsonLdUrl = extractJsonLdContentUrl(html)
                 val regexMediaUrl = extractDirectMediaRegex(html)
 
-                val candidateDirect = listOfNotNull(ogVideo, mediaTagUrl, regexMediaUrl)
+                val candidateDirect = listOfNotNull(ogVideo, mediaTagUrl, jsonLdUrl, regexMediaUrl)
                     .map { resolveRelativeUrl(pageUrl, it) }
-                    .firstOrNull { isDirectMediaUrl(it) || it.contains(".mp4", true) || it.contains(".mp3", true) || it.contains(".m4a", true) }
+                    .firstOrNull {
+                        isDirectMediaUrl(it) ||
+                            it.contains(".mp4", true) ||
+                            it.contains(".mp3", true) ||
+                            it.contains(".m4a", true) ||
+                            it.contains(".webm", true)
+                    }
 
                 val oEmbedEndpoint = extractOEmbedLink(html)
+                val embedIframe = extractMetaContent(html, "twitter:player")
+                    ?: extractPlayerIframeSrc(html)
 
                 ScrapedPageMedia(
                     title = ogTitle?.let(::decodeHtmlEntities),
                     siteName = siteName?.let(::decodeHtmlEntities),
                     thumbnailUrl = ogImage?.let { resolveRelativeUrl(pageUrl, it) },
                     directMediaUrl = candidateDirect,
-                    oEmbedEndpoint = oEmbedEndpoint?.let { resolveRelativeUrl(pageUrl, it) }
+                    oEmbedEndpoint = oEmbedEndpoint?.let { resolveRelativeUrl(pageUrl, it) },
+                    embedIframeUrl = embedIframe?.let { resolveRelativeUrl(pageUrl, it) }
                 )
             }
         }.getOrNull()
@@ -484,9 +686,22 @@ class YouTubeFeedService {
         return null
     }
 
-    private fun extractDirectMediaRegex(html: String): String? {
-        val p = Pattern.compile("""https?://[^"'\s<>\\]+\.(?:mp4|m4a|mp3|webm)(?:\?[^"'\s<>\\]*)?""", Pattern.CASE_INSENSITIVE)
+    private fun extractJsonLdContentUrl(html: String): String? {
+        val p = Pattern.compile(""""contentUrl"\s*:\s*"([^"]+)"""", Pattern.CASE_INSENSITIVE)
         val m = p.matcher(html)
+        return if (m.find()) m.group(1)?.replace("\\/", "/") else null
+    }
+
+    private fun extractPlayerIframeSrc(html: String): String? {
+        val p = Pattern.compile("""<iframe[^>]+src=["']([^"']+(?:vimeo|dailymotion|streamable|embed|player)[^"']*)["']""", Pattern.CASE_INSENSITIVE)
+        val m = p.matcher(html)
+        return if (m.find()) m.group(1) else null
+    }
+
+    private fun extractDirectMediaRegex(html: String): String? {
+        val normalized = html.replace("\\/", "/")
+        val p = Pattern.compile("""https?://[^"'\s<>\\]+\.(?:mp4|m4a|mp3|webm|mkv|mov)(?:\?[^"'\s<>\\]*)?""", Pattern.CASE_INSENSITIVE)
+        val m = p.matcher(normalized)
         return if (m.find()) m.group(0) else null
     }
 
@@ -510,6 +725,8 @@ class YouTubeFeedService {
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&apos;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .trim()
@@ -608,17 +825,37 @@ class YouTubeFeedService {
     }
 
     suspend fun searchYouTube(query: String): List<YouTubeFeedClip> = withContext(Dispatchers.IO) {
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return@withContext emptyList()
+        searchYouTubeExtended(query).clips
+    }
 
-        val innerTubeResults = searchYouTubeInnerTube(trimmed)
-        if (innerTubeResults.isNotEmpty()) {
-            return@withContext innerTubeResults
+    suspend fun searchYouTubeExtended(query: String): YouTubeSearchResult = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@withContext YouTubeSearchResult(emptyList(), null)
+
+        var result = searchYouTubeInnerTubeExtended(trimmed)
+        if (result.clips.isEmpty()) {
+            result = searchYouTubeHtmlFallbackExtended(trimmed)
         }
-        searchYouTubeHtmlFallback(trimmed)
+        // Pre-fetch one continuation page so artist queries return 30-40+ results immediately
+        val token = result.continuationToken
+        if (result.clips.isNotEmpty() && result.clips.size < 30 && !token.isNullOrBlank()) {
+            val page2 = fetchSearchContinuation(token)
+            if (page2.clips.isNotEmpty()) {
+                val combined = (result.clips + page2.clips).distinctBy { it.id }
+                result = YouTubeSearchResult(
+                    clips = combined,
+                    continuationToken = page2.continuationToken
+                )
+            }
+        }
+        result
     }
 
     private fun searchYouTubeInnerTube(query: String): List<YouTubeFeedClip> {
+        return searchYouTubeInnerTubeExtended(query).clips
+    }
+
+    private fun searchYouTubeInnerTubeExtended(query: String): YouTubeSearchResult {
         return runCatching {
             val payload = JSONObject().apply {
                 put("query", query)
@@ -656,14 +893,65 @@ class YouTubeFeedService {
             }
 
             httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) return@use emptyList()
-                val body = response.body?.string() ?: return@use emptyList()
-                parseYouTubeSearchJson(body)
+                if (!response.isSuccessful) return@use YouTubeSearchResult(emptyList(), null)
+                val body = response.body?.string() ?: return@use YouTubeSearchResult(emptyList(), null)
+                parseYouTubeSearchJsonExtended(body)
             }
-        }.getOrElse { emptyList() }
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
+    }
+
+    suspend fun fetchSearchContinuation(token: String): YouTubeSearchResult = withContext(Dispatchers.IO) {
+        val trimmedToken = token.trim()
+        if (trimmedToken.isBlank()) return@withContext YouTubeSearchResult(emptyList(), null)
+        runCatching {
+            val payload = JSONObject().apply {
+                put("continuation", trimmedToken)
+                put(
+                    "context",
+                    JSONObject().apply {
+                        put(
+                            "client",
+                            JSONObject().apply {
+                                put("clientName", "WEB")
+                                put("clientVersion", "2.20241120.01.00")
+                                put("hl", "en")
+                                put("gl", "US")
+                            }
+                        )
+                    }
+                )
+            }.toString()
+
+            val cookie = getYouTubeCookieHeader()
+            val sapisidAuth = cookie?.let { buildSapisidAuthHeader(it) }
+            val requestBuilder = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Origin", "https://www.youtube.com")
+            if (!cookie.isNullOrBlank()) {
+                requestBuilder.header("Cookie", cookie)
+            }
+            if (!sapisidAuth.isNullOrBlank()) {
+                requestBuilder.header("Authorization", sapisidAuth)
+                requestBuilder.header("X-Origin", "https://www.youtube.com")
+                requestBuilder.header("X-Goog-AuthUser", "0")
+            }
+
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use YouTubeSearchResult(emptyList(), null)
+                val body = response.body?.string() ?: return@use YouTubeSearchResult(emptyList(), null)
+                parseYouTubeSearchJsonExtended(body)
+            }
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
     }
 
     private fun searchYouTubeHtmlFallback(query: String): List<YouTubeFeedClip> {
+        return searchYouTubeHtmlFallbackExtended(query).clips
+    }
+
+    private fun searchYouTubeHtmlFallbackExtended(query: String): YouTubeSearchResult {
         return runCatching {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val cookie = getYouTubeCookieHeader()
@@ -678,12 +966,12 @@ class YouTubeFeedService {
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use emptyList()
-                val html = response.body?.string() ?: return@use emptyList()
-                val jsonText = extractYtInitialDataJson(html) ?: return@use emptyList()
-                parseYouTubeSearchJson(jsonText)
+                if (!response.isSuccessful) return@use YouTubeSearchResult(emptyList(), null)
+                val html = response.body?.string() ?: return@use YouTubeSearchResult(emptyList(), null)
+                val jsonText = extractYtInitialDataJson(html) ?: return@use YouTubeSearchResult(emptyList(), null)
+                parseYouTubeSearchJsonExtended(jsonText)
             }
-        }.getOrElse { emptyList() }
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
     }
 
     internal fun extractYtInitialDataJson(html: String): String? =
@@ -731,26 +1019,65 @@ class YouTubeFeedService {
     }
 
     internal fun parseYouTubeSearchJson(jsonText: String): List<YouTubeFeedClip> {
+        return parseYouTubeSearchJsonExtended(jsonText).clips
+    }
+
+    internal fun parseYouTubeSearchJsonExtended(jsonText: String): YouTubeSearchResult {
         return runCatching {
-            val root = JSONObject(jsonText)
+            val root = Json.parseToJsonElement(jsonText) as? JsonObject
+                ?: return@runCatching YouTubeSearchResult(emptyList(), null)
             val results = mutableListOf<YouTubeFeedClip>()
             val seenIds = HashSet<String>()
-            collectVideoRenderers(root, results, seenIds, maxItems = 20)
-            results
-        }.getOrElse { emptyList() }
+            collectVideoRenderers(root, results, seenIds, maxItems = 100)
+            val continuationToken = extractContinuationToken(root)
+            YouTubeSearchResult(results, continuationToken)
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
+    }
+
+    private fun extractContinuationToken(node: JsonElement?): String? {
+        if (node == null) return null
+        when (node) {
+            is JsonObject -> {
+                val contRenderer = node["continuationItemRenderer"] as? JsonObject
+                if (contRenderer != null) {
+                    val endpoint = contRenderer["continuationEndpoint"] as? JsonObject
+                    val command = endpoint?.get("continuationCommand") as? JsonObject
+                    val token = (command?.get("token") as? JsonPrimitive)
+                        ?.contentOrNull
+                        ?.takeIf { it.isNotBlank() }
+                    if (token != null) return token
+                }
+                for ((key, value) in node) {
+                    if (key == "continuationItemRenderer") continue
+                    val token = extractContinuationToken(value)
+                    if (token != null) return token
+                }
+            }
+            is JsonArray -> {
+                for (item in node) {
+                    val token = extractContinuationToken(item)
+                    if (token != null) return token
+                }
+            }
+            else -> Unit
+        }
+        return null
     }
 
     private fun collectVideoRenderers(
-        node: Any?,
+        node: JsonElement?,
         out: MutableList<YouTubeFeedClip>,
         seenIds: MutableSet<String>,
         maxItems: Int
     ) {
         if (out.size >= maxItems || node == null) return
         when (node) {
-            is JSONObject -> {
-                val videoRenderer = node.optJSONObject("videoRenderer")
-                    ?: node.optJSONObject("compactVideoRenderer")
+            is JsonObject -> {
+                val videoRenderer = (node["videoRenderer"] as? JsonObject)
+                    ?: (node["compactVideoRenderer"] as? JsonObject)
+                    ?: (node["videoWithContextRenderer"] as? JsonObject)
+                    ?: (((node["richItemRenderer"] as? JsonObject)?.get("content") as? JsonObject)?.get("videoRenderer") as? JsonObject)
+
                 if (videoRenderer != null) {
                     parseVideoRenderer(videoRenderer)?.let { clip ->
                         if (seenIds.add(clip.id)) {
@@ -759,42 +1086,44 @@ class YouTubeFeedService {
                     }
                     if (out.size >= maxItems) return
                 }
-                val keys = node.keys()
-                while (keys.hasNext() && out.size < maxItems) {
-                    val key = keys.next()
-                    if (key == "videoRenderer" || key == "compactVideoRenderer") continue
-                    collectVideoRenderers(node.opt(key), out, seenIds, maxItems)
-                }
-            }
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
+                for ((key, value) in node) {
                     if (out.size >= maxItems) break
-                    collectVideoRenderers(node.opt(i), out, seenIds, maxItems)
+                    if (key == "videoRenderer" || key == "compactVideoRenderer" || key == "videoWithContextRenderer") continue
+                    collectVideoRenderers(value, out, seenIds, maxItems)
                 }
             }
+            is JsonArray -> {
+                for (item in node) {
+                    if (out.size >= maxItems) break
+                    collectVideoRenderers(item, out, seenIds, maxItems)
+                }
+            }
+            else -> Unit
         }
     }
 
-    private fun parseVideoRenderer(renderer: JSONObject): YouTubeFeedClip? {
-        val videoId = renderer.optString("videoId").trim()
+    private fun parseVideoRenderer(renderer: JsonObject): YouTubeFeedClip? {
+        val videoId = (renderer["videoId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (videoId.length != 11) return null
 
-        val title = extractRunsText(renderer.optJSONObject("title")).ifBlank { return null }
-        val channel = extractRunsText(renderer.optJSONObject("ownerText"))
-            .ifBlank { extractRunsText(renderer.optJSONObject("longBylineText")) }
-            .ifBlank { extractRunsText(renderer.optJSONObject("shortBylineText")) }
+        val title = extractRunsText(renderer["title"] as? JsonObject)
+            .ifBlank { extractRunsText(renderer["headline"] as? JsonObject) }
+            .ifBlank { return null }
+        val channel = extractRunsText(renderer["ownerText"] as? JsonObject)
+            .ifBlank { extractRunsText(renderer["longBylineText"] as? JsonObject) }
+            .ifBlank { extractRunsText(renderer["shortBylineText"] as? JsonObject) }
             .ifBlank { "YouTube" }
 
-        val lengthText = extractRunsText(renderer.optJSONObject("lengthText"))
+        val lengthText = extractRunsText(renderer["lengthText"] as? JsonObject)
         val durationSeconds = parseDurationText(lengthText)
 
-        val views = extractRunsText(renderer.optJSONObject("shortViewCountText"))
-        val published = extractRunsText(renderer.optJSONObject("publishedTimeText"))
+        val views = extractRunsText(renderer["shortViewCountText"] as? JsonObject)
+        val published = extractRunsText(renderer["publishedTimeText"] as? JsonObject)
         val metaLabel = listOf(views, published).filter { it.isNotBlank() }.joinToString(" • ")
 
-        val thumbnails = renderer.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-        val rawThumb = if (thumbnails != null && thumbnails.length() > 0) {
-            thumbnails.optJSONObject(thumbnails.length() - 1)?.optString("url").orEmpty()
+        val thumbnails = (renderer["thumbnail"] as? JsonObject)?.get("thumbnails") as? JsonArray
+        val rawThumb = if (!thumbnails.isNullOrEmpty()) {
+            ((thumbnails.lastOrNull() as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull.orEmpty()
         } else ""
         val thumbUrl = when {
             rawThumb.startsWith("//") -> "https:$rawThumb"
@@ -816,14 +1145,15 @@ class YouTubeFeedService {
         )
     }
 
-    private fun extractRunsText(obj: JSONObject?): String {
+    private fun extractRunsText(obj: JsonObject?): String {
         if (obj == null) return ""
-        val simple = obj.optString("simpleText").trim()
+        val simple = (obj["simpleText"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (simple.isNotEmpty()) return simple
-        val runs = obj.optJSONArray("runs") ?: return ""
+        val runs = obj["runs"] as? JsonArray ?: return ""
         val sb = StringBuilder()
-        for (i in 0 until runs.length()) {
-            sb.append(runs.optJSONObject(i)?.optString("text").orEmpty())
+        for (item in runs) {
+            val text = ((item as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            sb.append(text)
         }
         return sb.toString().trim()
     }

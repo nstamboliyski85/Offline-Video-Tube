@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -73,8 +74,12 @@ import com.example.ui.MainViewModel
 import com.example.ui.components.FullOfflinePlayerScreen
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
+import com.example.ui.components.PasteExternalUrlSheet
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.YouTubeSignInDialog
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.CachedScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.WatchScreen
@@ -84,6 +89,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data object WatchRoute
+
+@Serializable
+data object PlaylistsRoute
 
 @Serializable
 data object LibraryRoute
@@ -135,6 +143,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
     val watchState by viewModel.watchState.collectAsStateWithLifecycle()
+    val externalUrlSheetState by viewModel.externalUrlSheetState.collectAsStateWithLifecycle()
     val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
     val watchedClips by viewModel.watchedClips.collectAsStateWithLifecycle()
     val offlineVideos by viewModel.offlineVideos.collectAsStateWithLifecycle()
@@ -206,6 +215,12 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                     ),
                     actions = {
                         IconButton(
+                            onClick = { viewModel.openPasteExternalUrlSheet() },
+                            modifier = Modifier.testTag("top_paste_url_button")
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = "Paste clip URL")
+                        }
+                        IconButton(
                             onClick = { viewModel.cycleThemePreference() },
                             modifier = Modifier.testTag("top_theme_toggle")
                         ) {
@@ -243,6 +258,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                             containerColor = MaterialTheme.colorScheme.surface
                         ) {
                             val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
+                            val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
                             val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
                             val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
@@ -257,6 +273,18 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 },
                                 label = { Text("Watch") },
                                 modifier = Modifier.testTag("nav_watch")
+                            )
+                            NavigationBarItem(
+                                selected = isPlaylists,
+                                onClick = { navigateTab(PlaylistsRoute) },
+                                icon = {
+                                    Icon(
+                                        if (isPlaylists) Icons.AutoMirrored.Rounded.PlaylistPlay else Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                        contentDescription = "Playlists"
+                                    )
+                                },
+                                label = { Text("Playlists") },
+                                modifier = Modifier.testTag("nav_playlists")
                             )
                             NavigationBarItem(
                                 selected = isLibrary,
@@ -302,6 +330,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             ) {
                 if (isWideScreen) {
                     val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
+                    val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
                     val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
                     val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
@@ -319,6 +348,17 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 )
                             },
                             label = { Text("Watch") }
+                        )
+                        NavigationRailItem(
+                            selected = isPlaylists,
+                            onClick = { navigateTab(PlaylistsRoute) },
+                            icon = {
+                                Icon(
+                                    if (isPlaylists) Icons.AutoMirrored.Rounded.PlaylistPlay else Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                    contentDescription = "Playlists"
+                                )
+                            },
+                            label = { Text("Playlists") }
                         )
                         NavigationRailItem(
                             selected = isLibrary,
@@ -405,7 +445,54 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onCacheBatch = viewModel::cacheClipsBatch,
                                     onCancelCacheJob = viewModel::cancelCacheJob,
                                     onCancelAllCacheJobs = viewModel::cancelAllCacheJobs,
-                                    onShareOffline = viewModel::shareMediaItem
+                                    onShareOffline = viewModel::shareMediaItem,
+                                    onOpenPasteUrlSheet = { viewModel.openPasteExternalUrlSheet() },
+                                    onCacheOnlyClip = { clip ->
+                                        viewModel.cacheClip(
+                                            clip = clip,
+                                            autoSaveToStorage = false,
+                                            autoExtractAudio = false
+                                        )
+                                    },
+                                    onNextSearchPage = viewModel::nextSearchPage,
+                                    onPreviousSearchPage = viewModel::previousSearchPage,
+                                    onGoToSearchPage = viewModel::goToSearchPage
+                                )
+                            }
+
+                            composable<PlaylistsRoute> {
+                                PlaylistsScreen(
+                                    playlists = playlists,
+                                    openedPlaylist = openedPlaylist,
+                                    openedPlaylistOrderedItems = openedPlaylistOrderedItems,
+                                    offlineVideos = offlineVideos,
+                                    offlineAudio = offlineAudio,
+                                    cachedClips = cachedClips,
+                                    allMedia = allMedia,
+                                    onOpenPlaylist = viewModel::openPlaylistDetail,
+                                    onCreatePlaylist = { name, desc ->
+                                        viewModel.createPlaylist(name, desc)
+                                    },
+                                    onRenamePlaylist = { id, name, desc ->
+                                        viewModel.renamePlaylist(id, name, desc)
+                                    },
+                                    onDeletePlaylist = viewModel::deletePlaylist,
+                                    onAddMediaToPlaylist = { id, mediaIds, cachedClipsToAdd ->
+                                        viewModel.assignClipsOrCachedToPlaylist(id, mediaIds, cachedClipsToAdd)
+                                    },
+                                    onRemoveFromPlaylist = viewModel::removeMediaFromPlaylist,
+                                    onMoveTrackOrder = viewModel::movePlaylistTrackOrder,
+                                    onPlayItemsQueue = { items, audioOnly, idx, title ->
+                                        val started = viewModel.playbackController.playQueue(
+                                            items = items,
+                                            audioOnly = audioOnly,
+                                            startIndex = idx,
+                                            playlistTitle = title
+                                        )
+                                        if (!started) {
+                                            viewModel.notifyMessage("Download clips first or verify stream cache for offline playback")
+                                        }
+                                    }
                                 )
                             }
 
@@ -606,6 +693,21 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onAuthUpdated = viewModel::refreshYouTubeSignInStatus,
             onSignOut = viewModel::signOutYouTube,
             onDismiss = { showYouTubeSignInDialog = false }
+        )
+    }
+
+    if (externalUrlSheetState.isOpen) {
+        PasteExternalUrlSheet(
+            state = externalUrlSheetState,
+            onUrlChange = viewModel::updatePasteExternalUrlInput,
+            onLoadPreview = { viewModel.resolveExternalUrlPreview() },
+            onWatch = {
+                viewModel.watchResolvedExternalClip()
+                navigateTab(WatchRoute)
+            },
+            onCache = { viewModel.cacheResolvedExternalClip() },
+            onDownload = { viewModel.downloadResolvedExternalClip() },
+            onDismiss = viewModel::dismissPasteExternalUrlSheet
         )
     }
 }

@@ -13,13 +13,17 @@ import com.example.data.media.computeWriterProgressPercent
 import com.example.data.media.countActiveCacheJobs
 import com.example.data.media.findFirstAudioTrackIndex
 import com.example.data.media.isAacAudioMime
+import com.example.data.media.isAudioMediaExtension
 import com.example.data.media.pcm16LeSampleToLameInt
 import com.example.data.media.pcmFloatToLameInt
 import com.example.data.media.resolveInitialStartPositionMs
 import com.example.data.media.resolveMediaShareMimeType
+import com.example.data.media.resolveStreamMediaExtension
 import com.example.data.media.resolveTargetMp3Bitrate
 import com.example.data.media.resolveTargetMp3SampleRate
+import com.example.data.media.resolveUniqueLocalFile
 import com.example.data.media.sanitizeMediaDisplayTitle
+import com.example.data.media.sanitizeMediaFileName
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
@@ -300,7 +304,7 @@ class ExampleUnitTest {
         assertEquals("audio/mpeg", resolveMediaShareMimeType("/tmp/track.mp3", isAudio = true))
         assertEquals("audio/ogg", resolveMediaShareMimeType("/tmp/track.opus", isAudio = true))
 
-        assertEquals("Lo-Fi StudyMix 2026", sanitizeMediaDisplayTitle("  Lo-Fi: Study/Mix? <2026>!  ", "Fallback"))
+        assertEquals("Lo-Fi Study Mix 2026 !", sanitizeMediaDisplayTitle("  Lo-Fi: Study/Mix? <2026>!  ", "Fallback"))
         assertEquals("Fallback", sanitizeMediaDisplayTitle("///:::***", "Fallback"))
     }
 
@@ -395,5 +399,145 @@ class ExampleUnitTest {
         assertTrue(floatMp3.size > 2000)
         assertEquals(0xFF, floatMp3[0].toInt() and 0xFF)
         assertEquals(0xFA, floatMp3[1].toInt() and 0xFE)
+    }
+
+    @Test
+    fun sanitizeMediaFileName_preservesCyrillicAndInternationalCharacters() {
+        val cyrillic = "Papi Hans - Умирам да живея (Official Video)"
+        val sanitized = sanitizeMediaFileName(cyrillic, "fallback_id")
+        assertEquals("Papi Hans - Умирам да живея (Official Video)", sanitized)
+
+        val withIllegal = "Papi Hans / Мой: Свят? *<HD>| 2024"
+        val sanitizedIllegal = sanitizeMediaFileName(withIllegal, "fallback_id")
+        assertEquals("Papi Hans Мой Свят HD 2024", sanitizedIllegal)
+
+        val blankTitle = "   ///:::***   "
+        val fallback = sanitizeMediaFileName(blankTitle, "yt_abc123")
+        assertEquals("yt_abc123", fallback)
+    }
+
+    @Test
+    fun resolveUniqueLocalFile_generatesSafeFileNameAndHandlesCollisions() {
+        val tempDir = createTempDirectory("naming_test").toFile()
+        try {
+            val file1 = resolveUniqueLocalFile(tempDir, "Papi Hans - Умирам да живея", "mp4", "yt_12345678901")
+            assertEquals("Papi Hans - Умирам да живея.mp4", file1.name)
+            file1.writeText("test")
+
+            val file2 = resolveUniqueLocalFile(tempDir, "Papi Hans - Умирам да живея", "mp4", "yt_12345678901")
+            assertEquals("Papi Hans - Умирам да живея_8901.mp4", file2.name)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+
+    @Test
+    fun paginationMath_calculates10PerPageCorrectly() {
+        val pageSize = 10
+        val totalItems = 25
+        val totalPages = maxOf(1, (totalItems + pageSize - 1) / pageSize)
+        assertEquals(3, totalPages)
+
+        val page1 = (0 until totalItems).toList().drop(0).take(pageSize)
+        assertEquals(10, page1.size)
+        assertEquals(0, page1.first())
+        assertEquals(9, page1.last())
+
+        val page3 = (0 until totalItems).toList().drop(20).take(pageSize)
+        assertEquals(5, page3.size)
+        assertEquals(20, page3.first())
+        assertEquals(24, page3.last())
+    }
+
+    @Test
+    fun parseYouTubeSearchJsonExtended_extractsRenderersAndContinuationToken() {
+        val sampleJson = """
+            {
+              "contents": {
+                "twoColumnSearchResultsRenderer": {
+                  "primaryContents": {
+                    "sectionListRenderer": {
+                      "contents": [
+                        {
+                          "itemSectionRenderer": {
+                            "contents": [
+                              {
+                                "videoRenderer": {
+                                  "videoId": "abcdefghijk",
+                                  "title": { "runs": [{ "text": "Papi Hans - Кекс" }] },
+                                  "ownerText": { "runs": [{ "text": "Papi Hans" }] },
+                                  "lengthText": { "simpleText": "3:15" },
+                                  "shortViewCountText": { "simpleText": "12M views" }
+                                }
+                              },
+                              {
+                                "compactVideoRenderer": {
+                                  "videoId": "lmnopqrstuv",
+                                  "title": { "simpleText": "Papi Hans - Твой" },
+                                  "shortBylineText": { "runs": [{ "text": "Papi Hans Official" }] },
+                                  "lengthText": { "simpleText": "2:45" }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                              "continuationCommand": {
+                                "token": "NEXT_PAGE_TOKEN_XYZ"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val result = feedService.parseYouTubeSearchJsonExtended(sampleJson)
+        assertEquals(2, result.clips.size)
+        assertEquals("Papi Hans - Кекс", result.clips[0].title)
+        assertEquals("Papi Hans", result.clips[0].channelName)
+        assertEquals(195L, result.clips[0].durationSeconds)
+        assertEquals("Papi Hans - Твой", result.clips[1].title)
+        assertEquals("Papi Hans Official", result.clips[1].channelName)
+        assertEquals("NEXT_PAGE_TOKEN_XYZ", result.continuationToken)
+    }
+
+    @Test
+    fun externalUrlHelpers_extractUrlsAndResolveVideoOrAudioExtensions() {
+        assertEquals(
+            "https://vimeo.com/76979871",
+            feedService.extractFirstUrl("Check out this clip: https://vimeo.com/76979871!")
+        )
+        assertEquals(
+            "https://streamable.com/abc123",
+            feedService.extractFirstUrl("streamable.com/abc123")
+        )
+        assertTrue(feedService.looksLikeUrl("Check https://cdn.example.org/clip.webm?token=1"))
+        assertFalse(feedService.looksLikeUrl("Papi Hans live"))
+
+        assertEquals("webm", resolveStreamMediaExtension("https://cdn.example.org/video.webm?exp=99"))
+        assertEquals("mkv", resolveStreamMediaExtension("https://cdn.example.org/movie.mkv"))
+        assertEquals("mp3", resolveStreamMediaExtension("https://cdn.example.org/song.mp3?dl=1"))
+        assertEquals("m4a", resolveStreamMediaExtension(null, "https://archive.org/download/id/track.m4a"))
+        assertTrue(isAudioMediaExtension("mp3"))
+        assertTrue(isAudioMediaExtension("ogg"))
+        assertFalse(isAudioMediaExtension("webm"))
+
+        assertEquals(
+            "https://cdn.example.org/video/sample.webm?token=abc",
+            sanitizeCapturedStreamUrl("https://cdn.example.org/video/sample.webm?token=abc")
+        )
+        assertEquals(
+            "https://cdn.example.org/audio/track.ogg",
+            sanitizeCapturedStreamUrl("https://cdn.example.org/audio/track.ogg")
+        )
+        assertNull(sanitizeCapturedStreamUrl("https://cdn.example.org/hls/master.m3u8"))
     }
 }

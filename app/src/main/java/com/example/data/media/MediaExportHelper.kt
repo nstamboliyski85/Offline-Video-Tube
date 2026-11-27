@@ -31,10 +31,54 @@ internal fun resolveMediaShareMimeType(filePath: String, isAudio: Boolean): Stri
 }
 
 internal fun sanitizeMediaDisplayTitle(rawTitle: String, fallback: String): String {
-    return rawTitle.replace(Regex("[^A-Za-z0-9 ._-]"), "")
+    return rawTitle
+        .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), " ")
+        .replace(Regex("\\s+"), " ")
         .trim()
-        .take(80)
+        .take(90)
         .ifBlank { fallback }
+}
+
+fun sanitizeMediaFileName(title: String, fallbackId: String): String {
+    return title
+        .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(90)
+        .ifBlank { fallbackId.replace(Regex("[^A-Za-z0-9._-]"), "_") }
+}
+
+fun resolveUniqueLocalFile(dir: File, baseName: String, extension: String, clipId: String): File {
+    dir.mkdirs()
+    val clean = sanitizeMediaFileName(baseName, clipId)
+    val candidate = File(dir, "$clean.$extension")
+    if (!candidate.exists()) return candidate
+    return File(dir, "${clean}_${clipId.takeLast(4)}.$extension")
+}
+
+private val KNOWN_VIDEO_EXTENSIONS = setOf("mp4", "webm", "mkv", "mov", "m4v")
+private val KNOWN_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "ogg", "opus", "wav", "aac", "flac")
+
+fun isAudioMediaExtension(extension: String): Boolean {
+    return extension.trim().lowercase() in KNOWN_AUDIO_EXTENSIONS
+}
+
+fun resolveStreamMediaExtension(
+    streamUrl: String?,
+    fallbackSourceUrl: String? = null,
+    isAudioHint: Boolean = false
+): String {
+    val candidates = listOfNotNull(streamUrl, fallbackSourceUrl)
+    for (url in candidates) {
+        val clean = url.trim().substringBefore('?').substringBefore('#')
+        val ext = clean.substringAfterLast('.', "").lowercase()
+        when {
+            ext in KNOWN_AUDIO_EXTENSIONS -> return ext
+            ext == "m4v" -> return "mp4"
+            ext in KNOWN_VIDEO_EXTENSIONS -> return ext
+        }
+    }
+    return if (isAudioHint) "mp3" else "mp4"
 }
 
 object MediaExportHelper {

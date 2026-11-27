@@ -41,8 +41,18 @@ import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -51,6 +61,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -65,18 +76,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.data.local.UserSettings
 import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
+import com.example.ui.ExternalUrlSheetState
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.theme.ThemePreference
 
@@ -1084,3 +1100,294 @@ fun YouTubeSignInDialog(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PasteExternalUrlSheet(
+    state: ExternalUrlSheetState,
+    onUrlChange: (String) -> Unit,
+    onLoadPreview: () -> Unit,
+    onWatch: () -> Unit,
+    onCache: () -> Unit,
+    onDownload: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val extendedColors = LocalExtendedColors.current
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Open Clip from Any URL",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Paste a Vimeo, Dailymotion, Streamable, Archive.org, direct MP4/WebM/MP3, or web video link",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = state.urlInput,
+                onValueChange = onUrlChange,
+                label = { Text("Clip URL") },
+                placeholder = { Text("https://vimeo.com/... or https://.../video.mp4") },
+                leadingIcon = {
+                    Icon(Icons.Rounded.Link, contentDescription = null)
+                },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.urlInput.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onUrlChange("") },
+                                modifier = Modifier.testTag("external_url_clear_button")
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear link")
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clipData = clipboard.primaryClip
+                                val text = if (clipData != null && clipData.itemCount > 0) {
+                                    clipData.getItemAt(0)?.text?.toString().orEmpty()
+                                } else ""
+                                if (text.isNotBlank()) {
+                                    onUrlChange(text)
+                                    onLoadPreview()
+                                }
+                            },
+                            modifier = Modifier.testTag("external_url_paste_button")
+                        ) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste from clipboard")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("external_url_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clipData = clipboard.primaryClip
+                        val text = if (clipData != null && clipData.itemCount > 0) {
+                            clipData.getItemAt(0)?.text?.toString().orEmpty()
+                        } else ""
+                        if (text.isNotBlank()) {
+                            onUrlChange(text)
+                            onLoadPreview()
+                        }
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("external_url_paste_action")
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Paste Link")
+                }
+
+                Button(
+                    onClick = onLoadPreview,
+                    enabled = state.urlInput.isNotBlank() && !state.isResolving,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("external_url_load_button")
+                ) {
+                    if (state.isResolving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Inspecting...")
+                    } else {
+                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Inspect Clip")
+                    }
+                }
+            }
+
+            if (!state.errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            state.resolvedClip?.let { clip ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                        .testTag("external_url_preview_card")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(96.dp)
+                                .height(60.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surface),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (!clip.thumbnailUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = clip.thumbnailUrl,
+                                    contentDescription = clip.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.VideoLibrary,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = clip.platformName.uppercase(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = clip.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    append(clip.channelName)
+                                    append(" • ")
+                                    append(
+                                        if (!clip.directStreamUrl.isNullOrBlank()) {
+                                            "Direct stream ready"
+                                        } else {
+                                            "Web player + auto-capture"
+                                        }
+                                    )
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            val actionsEnabled = state.urlInput.isNotBlank() && !state.isResolving
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onWatch,
+                    enabled = actionsEnabled,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("external_url_watch_button")
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Watch", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                OutlinedButton(
+                    onClick = onCache,
+                    enabled = actionsEnabled,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("external_url_cache_button")
+                ) {
+                    Icon(Icons.Rounded.Cached, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Cache", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                Button(
+                    onClick = onDownload,
+                    enabled = actionsEnabled,
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .height(48.dp)
+                        .testTag("external_url_download_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Download", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+        }
+    }
+}
+

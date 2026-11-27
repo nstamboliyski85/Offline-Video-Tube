@@ -2,6 +2,7 @@ package com.example.data.media
 
 import android.content.Context
 import android.net.Uri
+import android.webkit.CookieManager
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -388,16 +389,47 @@ class BatchCacheManager(
             }
         }
 
-        val direct = clip.directStreamUrl?.takeIf { it.isNotBlank() }
-            ?: savedDirectUrl?.takeIf { it.isNotBlank() }
-            ?: feedService.resolveInputUrl(clip.sourceUrl)?.directStreamUrl
+        val registeredNonYt = if (!forceFresh) {
+            AppCache.getRegisteredStreamUrl(appContext, clip.id)?.takeIf { it.isNotBlank() }
+        } else null
+        val resolvedFromInput = if (clip.directStreamUrl.isNullOrBlank() && savedDirectUrl.isNullOrBlank() && registeredNonYt == null) {
+            feedService.resolveInputUrl(clip.sourceUrl)?.directStreamUrl?.takeIf { it.isNotBlank() }
+        } else null
+
+        var direct = (if (!forceFresh) clip.directStreamUrl?.takeIf { it.isNotBlank() } else null)
+            ?: (if (!forceFresh) savedDirectUrl?.takeIf { it.isNotBlank() } else null)
+            ?: registeredNonYt
+            ?: resolvedFromInput
+
+        var resolvedUa: String? = AppCache.getRegisteredUserAgent(appContext, clip.id)
+        var resolvedCookie: String? = AppCache.getRegisteredCookieHeader(appContext, clip.id)
+
+        if (direct.isNullOrBlank() && webViewExtractor != null) {
+            val targetPage = clip.embedUrl?.takeIf { it.isNotBlank() } ?: clip.sourceUrl
+            when (val webRes = webViewExtractor.extractStreamFromUrl(targetPage, refererUrl = clip.sourceUrl)) {
+                is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
+                    direct = webRes.url
+                    resolvedUa = webRes.userAgent
+                    resolvedCookie = webRes.cookieHeader
+                }
+                is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
+                    throw IllegalStateException(webRes.reason)
+                }
+            }
+        }
+
         if (direct.isNullOrBlank()) {
             throw IllegalStateException("No direct stream URL found for \"${clip.title}\".")
         }
         if (direct.contains(".m3u8", ignoreCase = true)) {
             throw IllegalStateException("HLS (.m3u8) streams cannot be batch-cached as MP4.")
         }
-        return ResolvedCacheStream(url = direct)
+        return ResolvedCacheStream(
+            url = direct,
+            userAgent = resolvedUa ?: YouTubeFeedService.MOBILE_USER_AGENT,
+            cookieHeader = resolvedCookie ?: runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull(),
+            fromRegisteredCache = registeredNonYt != null && direct == registeredNonYt
+        )
     }
 
     private fun writeStreamToSimpleCache(
@@ -418,7 +450,8 @@ class BatchCacheManager(
             "https://www.youtube.com"
         }
         val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
-            ?: if (isYouTubeRelated) feedService.getYouTubeCookieHeader() else null
+            ?: if (isYouTubeRelated) feedService.getYouTubeCookieHeader()
+            else runCatching { CookieManager.getInstance().getCookie(streamUrl) }.getOrNull()?.takeIf { it.isNotBlank() }
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -492,13 +525,27 @@ class BatchCacheManager(
         streamHint: String?
     ): String? {
         val existing = repository.getMediaById(clip.id)
-        val existingFile = existing?.localVideoPath?.let(::File)
+        val ext = resolveStreamMediaExtension(
+            streamUrl = streamHint ?: clip.directStreamUrl ?: existing?.directStreamUrl,
+            fallbackSourceUrl = clip.sourceUrl,
+            isAudioHint = clip.platformName.contains("Audio", ignoreCase = true)
+        )
+        val isAudioOnly = isAudioMediaExtension(ext)
+
+        val existingFile = if (isAudioOnly) {
+            existing?.localAudioPath?.let(::File)
+        } else {
+            existing?.localVideoPath?.let(::File)
+        }
         if (existingFile != null && existingFile.exists() && existingFile.length() > 0L) {
             return existingFile.absolutePath
         }
 
-        val videosDir = File(appContext.filesDir, "offline_videos").apply { mkdirs() }
-        val outFile = File(videosDir, "offline_video_${clip.id}.mp4")
+        val targetDir = File(
+            appContext.filesDir,
+            if (isAudioOnly) "offline_audio" else "offline_videos"
+        ).apply { mkdirs() }
+        val outFile = resolveUniqueLocalFile(targetDir, clip.title, ext, clip.id)
         val exported = AppCache.exportCachedClipToFile(
             context = appContext,
             clipId = clip.id,
@@ -512,7 +559,7 @@ class BatchCacheManager(
 
         val entity = repository.prepareForDownload(
             clip = clip.copy(directStreamUrl = streamHint ?: clip.directStreamUrl),
-            downloadType = DownloadMediaType.VIDEO,
+            downloadType = if (isAudioOnly) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
             scheduledTimeMillis = null
         )
         mediaDao.updateDownloadProgress(
@@ -521,10 +568,19 @@ class BatchCacheManager(
             progress = 100,
             downloadedBytes = outFile.length(),
             totalBytes = outFile.length(),
-            localVideoPath = outFile.absolutePath,
-            localAudioPath = entity.localAudioPath,
+            localVideoPath = if (isAudioOnly) entity.localVideoPath else outFile.absolutePath,
+            localAudioPath = if (isAudioOnly) outFile.absolutePath else entity.localAudioPath,
             errorMessage = null
         )
+        if (isAudioOnly) {
+            repository.updateAudioExtraction(
+                id = entity.id,
+                status = ExtractionStatus.COMPLETED,
+                progress = 100,
+                localAudioPath = outFile.absolutePath,
+                bitrateKbps = getAudioQualityKbps()
+            )
+        }
         return outFile.absolutePath
     }
 
@@ -548,7 +604,7 @@ class BatchCacheManager(
         when (
             val res = audioExtractor.extractHighQualityAudio(
                 inputVideoPath = videoPath,
-                outputFileName = item.id,
+                outputFileName = sanitizeMediaFileName(item.title, item.id),
                 bitrateKbps = bitrate,
                 title = item.title,
                 artist = item.channelName,

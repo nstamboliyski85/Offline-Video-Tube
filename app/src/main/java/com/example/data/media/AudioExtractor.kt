@@ -58,7 +58,7 @@ class AudioExtractor(private val context: Context) {
         }
 
         val audioDir = File(context.filesDir, "offline_audio").apply { mkdirs() }
-        val sanitized = outputFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val sanitized = sanitizeMediaFileName(outputFileName, "offline_audio")
         val outputFile = File(audioDir, "${sanitized}.mp3")
         val legacyM4a = File(audioDir, "${sanitized}.m4a")
         if (outputFile.exists()) outputFile.delete()
@@ -350,7 +350,7 @@ class AudioExtractor(private val context: Context) {
             val isMp3 = source.extension.equals("mp3", ignoreCase = true)
             val mimeType = if (isMp3) "audio/mpeg" else "audio/mp4"
             val ext = if (isMp3) "mp3" else "m4a"
-            val cleanTitle = displayTitle.replace(Regex("[^A-Za-z0-9 ._-]"), "").trim().ifBlank { "Offline_Audio" }
+            val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio")
 
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")

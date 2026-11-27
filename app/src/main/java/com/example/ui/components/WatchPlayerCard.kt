@@ -114,6 +114,7 @@ fun WatchPlayerCard(
     onOpenYouTubeSignIn: () -> Unit = {},
     onSaveFromCache: () -> Unit = {},
     activeCacheJob: ClipCacheJob? = null,
+    onCacheOnly: () -> Unit = {},
     onCacheNow: () -> Unit = {},
     onCancelCache: () -> Unit = {},
     onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
@@ -534,11 +535,19 @@ fun WatchPlayerCard(
                                         post {
                                             runCatching { cookieManager.flush() }
                                             val cookies = runCatching {
-                                                listOfNotNull(
-                                                    cookieManager.getCookie("https://www.youtube.com"),
-                                                    cookieManager.getCookie("https://m.youtube.com"),
-                                                    cookieManager.getCookie("https://youtube.com")
-                                                ).filter { it.isNotBlank() }.joinToString("; ").ifBlank { null }
+                                                if (youtubeWatchUrl != null) {
+                                                    listOfNotNull(
+                                                        cookieManager.getCookie("https://www.youtube.com"),
+                                                        cookieManager.getCookie("https://m.youtube.com"),
+                                                        cookieManager.getCookie("https://youtube.com")
+                                                    ).filter { it.isNotBlank() }.joinToString("; ").ifBlank { null }
+                                                } else {
+                                                    listOfNotNull(
+                                                        cookieManager.getCookie(clip.sourceUrl),
+                                                        targetEmbed?.let { cookieManager.getCookie(it) },
+                                                        cookieManager.getCookie(cleanUrl)
+                                                    ).filter { it.isNotBlank() }.distinct().joinToString("; ").ifBlank { null }
+                                                }
                                             }.getOrNull()
                                             onStreamCaptured(
                                                 clip.id,
@@ -567,6 +576,14 @@ fun WatchPlayerCard(
                                                 view?.evaluateJavascript(disableMseJs, null)
                                                 view?.evaluateJavascript(
                                                     "(function(){var v=document.querySelector('video');return v?(v.currentSrc||v.src||''):'';})();"
+                                                ) { rawSrc ->
+                                                    val decoded = rawSrc?.trim()?.removeSurrounding("\"")
+                                                        ?.replace("\\u0026", "&")?.replace("\\/", "/")
+                                                    tryCaptureStream(decoded)
+                                                }
+                                            } else {
+                                                view?.evaluateJavascript(
+                                                    "(function(){var nodes=document.querySelectorAll('video,audio,source');for(var i=0;i<nodes.length;i++){var n=nodes[i];var s=n.currentSrc||n.src||n.getAttribute('src')||'';if(s&&s.indexOf('http')===0)return s;}return '';})();"
                                                 ) { rawSrc ->
                                                     val decoded = rawSrc?.trim()?.removeSurrounding("\"")
                                                         ?.replace("\\u0026", "&")?.replace("\\/", "/")
@@ -845,18 +862,29 @@ fun WatchPlayerCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     val isBatchJobActive = activeCacheJob?.isActive == true
+                    if (!isDownloaded && !isFullyCached && !isBatchJobActive) {
+                        QuickActionPill(
+                            icon = Icons.Rounded.Cached,
+                            label = "Cache",
+                            highlighted = isPartiallyCached,
+                            enabled = true,
+                            onClick = onCacheOnly,
+                            testTag = "quick_cache_only_button"
+                        )
+                    }
+
                     QuickActionPill(
                         icon = when {
                             isDownloaded -> Icons.Rounded.PlayArrow
                             isBatchJobActive -> Icons.Rounded.Close
                             isFullyCached -> Icons.Rounded.Download
-                            else -> Icons.Rounded.Cached
+                            else -> Icons.Rounded.Download
                         },
                         label = when {
                             isDownloaded -> "Watch Offline"
                             isBatchJobActive -> "Caching ${activeCacheJob?.progressPercent ?: 0}% (Cancel)"
-                            isFullyCached -> "Save from Cache"
-                            else -> "Cache & Save"
+                            isFullyCached -> "Download (From Cache)"
+                            else -> "Download"
                         },
                         highlighted = isFullyCached || isDownloaded || isBatchJobActive,
                         enabled = true,

@@ -18,6 +18,10 @@ import com.example.data.media.ClipCacheJob
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
+import com.example.data.media.isAudioMediaExtension
+import com.example.data.media.resolveStreamMediaExtension
+import com.example.data.media.resolveUniqueLocalFile
+import com.example.data.media.sanitizeMediaFileName
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
@@ -92,11 +96,23 @@ data class WatchUiState(
     val isYouTubeSignedIn: Boolean = false,
     val autoPlayRequestNonce: Long = 0L,
     val searchResults: List<YouTubeFeedClip> = emptyList(),
+    val searchCurrentPage: Int = 1,
+    val searchPageSize: Int = 10,
+    val searchContinuationToken: String? = null,
+    val isLoadingMoreSearch: Boolean = false,
     val searchError: String? = null,
     val feedClips: List<YouTubeFeedClip> = emptyList(),
     val openAccessClips: List<YouTubeFeedClip> = emptyList(),
     val activeClip: YouTubeFeedClip? = null,
     val feedError: String? = null
+)
+
+data class ExternalUrlSheetState(
+    val isOpen: Boolean = false,
+    val urlInput: String = "",
+    val isResolving: Boolean = false,
+    val resolvedClip: YouTubeFeedClip? = null,
+    val errorMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -159,6 +175,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         WatchUiState(openAccessClips = feedService.getOpenAccessDirectClips())
     )
     val watchState: StateFlow<WatchUiState> = _watchState.asStateFlow()
+
+    private val _externalUrlSheetState = MutableStateFlow(ExternalUrlSheetState())
+    val externalUrlSheetState: StateFlow<ExternalUrlSheetState> = _externalUrlSheetState.asStateFlow()
 
     private val _cachedSearchQuery = MutableStateFlow("")
     val cachedSearchQuery: StateFlow<String> = _cachedSearchQuery.asStateFlow()
@@ -297,6 +316,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeSearchQuery = "",
                     isSearchingYouTube = false,
                     searchResults = emptyList(),
+                    searchCurrentPage = 1,
+                    searchContinuationToken = null,
+                    isLoadingMoreSearch = false,
                     searchError = null
                 )
             } else {
@@ -313,6 +335,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeSearchQuery = "",
                 isSearchingYouTube = false,
                 searchResults = emptyList(),
+                searchCurrentPage = 1,
+                searchContinuationToken = null,
+                isLoadingMoreSearch = false,
                 searchError = null
             )
         }
@@ -345,17 +370,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     searchOrUrlInput = cleaned,
                     activeSearchQuery = cleaned,
                     isSearchingYouTube = true,
+                    searchCurrentPage = 1,
+                    searchContinuationToken = null,
+                    isLoadingMoreSearch = false,
                     searchError = null
                 )
             }
-            val results = feedService.searchYouTube(cleaned)
+            val result = feedService.searchYouTubeExtended(cleaned)
             _watchState.update {
                 it.copy(
                     isSearchingYouTube = false,
-                    searchResults = results,
-                    searchError = if (results.isEmpty()) {
+                    searchResults = result.clips,
+                    searchCurrentPage = 1,
+                    searchContinuationToken = result.continuationToken,
+                    searchError = if (result.clips.isEmpty()) {
                         "No YouTube results found for \"$cleaned\". Check your internet connection or try different keywords."
                     } else null
+                )
+            }
+        }
+    }
+
+    fun nextSearchPage() {
+        val current = _watchState.value
+        val pageSize = current.searchPageSize
+        val totalCachedPages = (current.searchResults.size + pageSize - 1) / pageSize
+        if (current.searchCurrentPage < totalCachedPages) {
+            _watchState.update { it.copy(searchCurrentPage = it.searchCurrentPage + 1) }
+            return
+        }
+        val token = current.searchContinuationToken
+        if (!token.isNullOrBlank() && !current.isLoadingMoreSearch) {
+            loadSearchContinuation(token, advancePage = true)
+        }
+    }
+
+    fun previousSearchPage() {
+        _watchState.update {
+            if (it.searchCurrentPage > 1) it.copy(searchCurrentPage = it.searchCurrentPage - 1) else it
+        }
+    }
+
+    fun goToSearchPage(page: Int) {
+        val current = _watchState.value
+        val pageSize = current.searchPageSize
+        val totalCachedPages = maxOf(1, (current.searchResults.size + pageSize - 1) / pageSize)
+        if (page in 1..totalCachedPages) {
+            _watchState.update { it.copy(searchCurrentPage = page) }
+        } else if (page > totalCachedPages && !current.searchContinuationToken.isNullOrBlank()) {
+            loadSearchContinuation(current.searchContinuationToken, advancePage = true)
+        }
+    }
+
+    private fun loadSearchContinuation(token: String, advancePage: Boolean = false) {
+        if (_watchState.value.isLoadingMoreSearch) return
+        viewModelScope.launch {
+            _watchState.update { it.copy(isLoadingMoreSearch = true) }
+            val continuationRes = feedService.fetchSearchContinuation(token)
+            _watchState.update { state ->
+                val combined = (state.searchResults + continuationRes.clips).distinctBy { it.id }
+                state.copy(
+                    searchResults = combined,
+                    searchContinuationToken = continuationRes.continuationToken,
+                    isLoadingMoreSearch = false,
+                    searchCurrentPage = if (advancePage) state.searchCurrentPage + 1 else state.searchCurrentPage
                 )
             }
         }
@@ -369,14 +447,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (resolved != null) {
                 watchClip(resolved)
                 val statusHint = if (resolved.directStreamUrl != null) {
-                    "Loaded ${resolved.platformName}: ready to watch & download"
+                    "Loaded ${resolved.platformName}: ready to watch, cache & download"
                 } else {
                     "Loaded ${resolved.platformName}: ${resolved.title}"
                 }
                 _snackbarEvents.tryEmit(statusHint)
             } else {
-                _snackbarEvents.tryEmit("Enter a valid video link (YouTube, Vimeo, Streamable, Archive.org, MP4/MP3, or web URL)")
+                _snackbarEvents.tryEmit("Enter a valid video or audio link (Vimeo, Dailymotion, Streamable, Archive.org, MP4/MP3, YouTube, or web URL)")
             }
+        }
+    }
+
+    fun openPasteExternalUrlSheet(initialUrl: String = "") {
+        _externalUrlSheetState.update {
+            ExternalUrlSheetState(
+                isOpen = true,
+                urlInput = initialUrl
+            )
+        }
+        if (initialUrl.isNotBlank()) {
+            resolveExternalUrlPreview(initialUrl)
+        }
+    }
+
+    fun dismissPasteExternalUrlSheet() {
+        _externalUrlSheetState.value = ExternalUrlSheetState()
+    }
+
+    fun updatePasteExternalUrlInput(value: String) {
+        _externalUrlSheetState.update {
+            it.copy(
+                urlInput = value,
+                errorMessage = null,
+                resolvedClip = if (value.isBlank()) null else it.resolvedClip
+            )
+        }
+    }
+
+    fun resolveExternalUrlPreview(rawOverride: String? = null) {
+        val raw = (rawOverride ?: _externalUrlSheetState.value.urlInput).trim()
+        if (raw.isBlank()) {
+            _externalUrlSheetState.update {
+                it.copy(errorMessage = "Paste a video or audio clip link first.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _externalUrlSheetState.update {
+                it.copy(
+                    urlInput = raw,
+                    isResolving = true,
+                    errorMessage = null
+                )
+            }
+            val resolved = feedService.resolveInputUrl(raw)
+            _externalUrlSheetState.update {
+                if (resolved != null) {
+                    it.copy(
+                        isResolving = false,
+                        resolvedClip = resolved,
+                        errorMessage = null
+                    )
+                } else {
+                    it.copy(
+                        isResolving = false,
+                        resolvedClip = null,
+                        errorMessage = "Could not recognize a valid URL. Include a domain or full https:// link."
+                    )
+                }
+            }
+        }
+    }
+
+    fun watchResolvedExternalClip() {
+        val clip = _externalUrlSheetState.value.resolvedClip
+        if (clip != null) {
+            dismissPasteExternalUrlSheet()
+            watchClip(clip)
+            return
+        }
+        val raw = _externalUrlSheetState.value.urlInput.trim()
+        if (raw.isBlank()) return
+        viewModelScope.launch {
+            _externalUrlSheetState.update { it.copy(isResolving = true, errorMessage = null) }
+            val resolved = feedService.resolveInputUrl(raw)
+            if (resolved != null) {
+                dismissPasteExternalUrlSheet()
+                watchClip(resolved)
+            } else {
+                _externalUrlSheetState.update {
+                    it.copy(isResolving = false, errorMessage = "Enter a valid clip URL to watch.")
+                }
+            }
+        }
+    }
+
+    fun cacheResolvedExternalClip() {
+        val currentClip = _externalUrlSheetState.value.resolvedClip
+        val raw = _externalUrlSheetState.value.urlInput.trim()
+        viewModelScope.launch {
+            val clip = currentClip ?: run {
+                _externalUrlSheetState.update { it.copy(isResolving = true, errorMessage = null) }
+                feedService.resolveInputUrl(raw)
+            }
+            if (clip == null) {
+                _externalUrlSheetState.update {
+                    it.copy(isResolving = false, errorMessage = "Enter a valid clip URL to cache.")
+                }
+                return@launch
+            }
+            repository.saveOrMarkWatched(clip)
+            dismissPasteExternalUrlSheet()
+            cacheClip(clip, autoSaveToStorage = false, autoExtractAudio = false)
+        }
+    }
+
+    fun downloadResolvedExternalClip() {
+        val currentClip = _externalUrlSheetState.value.resolvedClip
+        val raw = _externalUrlSheetState.value.urlInput.trim()
+        viewModelScope.launch {
+            val clip = currentClip ?: run {
+                _externalUrlSheetState.update { it.copy(isResolving = true, errorMessage = null) }
+                feedService.resolveInputUrl(raw)
+            }
+            if (clip == null) {
+                _externalUrlSheetState.update {
+                    it.copy(isResolving = false, errorMessage = "Enter a valid clip URL to download.")
+                }
+                return@launch
+            }
+            repository.saveOrMarkWatched(clip)
+            dismissPasteExternalUrlSheet()
+            cacheClip(
+                clip = clip,
+                autoSaveToStorage = true,
+                autoExtractAudio = userSettings.value.autoExtractAudioOnDownload
+            )
         }
     }
 
@@ -704,9 +910,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val existing = repository.getMediaById(clip.id)
-            val existingVideoFile = existing?.localVideoPath?.let(::File)
-            if (existingVideoFile != null && existingVideoFile.exists() && existingVideoFile.length() > 0L) {
-                if (extractAudioAfter) {
+            val streamHint = clip.directStreamUrl ?: existing?.directStreamUrl
+                ?: AppCache.getRegisteredStreamUrl(context, clip.id)
+            val ext = resolveStreamMediaExtension(
+                streamUrl = streamHint,
+                fallbackSourceUrl = clip.sourceUrl,
+                isAudioHint = clip.platformName.contains("Audio", ignoreCase = true)
+            )
+            val isAudioOnly = isAudioMediaExtension(ext)
+
+            val existingFile = if (isAudioOnly) {
+                existing?.localAudioPath?.let(::File)
+            } else {
+                existing?.localVideoPath?.let(::File)
+            }
+            if (existing != null && existingFile != null && existingFile.exists() && existingFile.length() > 0L) {
+                if (extractAudioAfter && !isAudioOnly) {
                     extractAudioFromItem(existing)
                 } else {
                     _snackbarEvents.tryEmit("Already downloaded from cache: \"${clip.title}\"")
@@ -714,7 +933,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val streamHint = clip.directStreamUrl ?: existing?.directStreamUrl
             val status = AppCache.getClipCacheStatus(
                 context = context,
                 clipId = clip.id,
@@ -731,8 +949,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            val videosDir = File(context.filesDir, "offline_videos").apply { mkdirs() }
-            val outFile = File(videosDir, "offline_video_${clip.id}.mp4")
+            val targetDir = File(
+                context.filesDir,
+                if (isAudioOnly) "offline_audio" else "offline_videos"
+            ).apply { mkdirs() }
+            val outFile = resolveUniqueLocalFile(targetDir, clip.title, ext, clip.id)
             val exported = AppCache.exportCachedClipToFile(
                 context = context,
                 clipId = clip.id,
@@ -743,8 +964,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (exported && outFile.exists() && outFile.length() > 0L) {
                 val entity = repository.prepareForDownload(
-                    clip = clip,
-                    downloadType = DownloadMediaType.VIDEO,
+                    clip = clip.copy(directStreamUrl = streamHint ?: clip.directStreamUrl),
+                    downloadType = if (isAudioOnly) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
                     scheduledTimeMillis = null
                 )
                 database.mediaDao().updateDownloadProgress(
@@ -753,19 +974,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     progress = 100,
                     downloadedBytes = outFile.length(),
                     totalBytes = outFile.length(),
-                    localVideoPath = outFile.absolutePath,
-                    localAudioPath = entity.localAudioPath,
+                    localVideoPath = if (isAudioOnly) entity.localVideoPath else outFile.absolutePath,
+                    localAudioPath = if (isAudioOnly) outFile.absolutePath else entity.localAudioPath,
                     errorMessage = null
                 )
+                if (isAudioOnly) {
+                    repository.updateAudioExtraction(
+                        id = entity.id,
+                        status = ExtractionStatus.COMPLETED,
+                        progress = 100,
+                        localAudioPath = outFile.absolutePath,
+                        bitrateKbps = userSettings.value.audioQualityKbps
+                    )
+                }
                 _snackbarEvents.tryEmit("Downloaded from cache: \"${clip.title}\"")
-                if (extractAudioAfter || userSettings.value.autoExtractAudioOnDownload) {
+                if (!isAudioOnly && (extractAudioAfter || userSettings.value.autoExtractAudioOnDownload)) {
                     val updated = repository.getMediaById(entity.id)
                     if (updated != null && !updated.isOfflineAudioAvailable) {
                         extractAudioFromItem(updated)
                     }
                 }
             } else {
-                _snackbarEvents.tryEmit("Could not export cached video. Re-cache the clip and try again.")
+                _snackbarEvents.tryEmit("Could not export cached media. Re-cache the clip and try again.")
             }
         }
     }
@@ -828,7 +1058,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (status.isFullyCached) {
                     val videosDir = File(appContext.filesDir, "offline_videos").apply { mkdirs() }
-                    val restored = File(videosDir, "offline_video_${item.id}.mp4")
+                    val restored = resolveUniqueLocalFile(videosDir, item.title, "mp4", item.id)
                     val ok = kotlinx.coroutines.withContext(Dispatchers.IO) {
                         AppCache.exportCachedClipToFile(
                             context = appContext,
@@ -871,7 +1101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (
                 val res = audioExtractor.extractHighQualityAudio(
                     inputVideoPath = videoPath,
-                    outputFileName = item.id,
+                    outputFileName = sanitizeMediaFileName(item.title, item.id),
                     bitrateKbps = bitrate,
                     title = item.title,
                     artist = item.channelName,
@@ -1149,6 +1379,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             clearBatchSelection()
             _snackbarEvents.tryEmit(
                 if (mediaIds.size == 1) "Added to playlist" else "Added ${mediaIds.size} clips to playlist"
+            )
+        }
+    }
+
+    fun assignClipsOrCachedToPlaylist(
+        playlistId: Long,
+        mediaIds: List<String>,
+        cachedClipsToAdd: List<YouTubeFeedClip> = emptyList()
+    ) {
+        viewModelScope.launch {
+            val allIds = mediaIds.toMutableList()
+            for (clip in cachedClipsToAdd) {
+                repository.saveOrMarkWatched(clip)
+                if (clip.id !in allIds) {
+                    allIds.add(clip.id)
+                }
+            }
+            allIds.forEach { repository.addMediaToPlaylist(playlistId, it) }
+            _playlistPickerMediaIds.value = null
+            clearBatchSelection()
+            _snackbarEvents.tryEmit(
+                if (allIds.size == 1) "Added to playlist" else "Added ${allIds.size} clips to playlist"
             )
         }
     }

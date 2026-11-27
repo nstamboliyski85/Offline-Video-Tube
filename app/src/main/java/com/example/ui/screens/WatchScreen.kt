@@ -27,6 +27,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -51,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -123,6 +127,11 @@ fun WatchScreen(
     onCancelCacheJob: (String) -> Unit,
     onCancelAllCacheJobs: () -> Unit,
     onShareOffline: (MediaItemEntity, Boolean) -> Unit,
+    onOpenPasteUrlSheet: () -> Unit = {},
+    onCacheOnlyClip: (YouTubeFeedClip) -> Unit = {},
+    onNextSearchPage: () -> Unit = {},
+    onPreviousSearchPage: () -> Unit = {},
+    onGoToSearchPage: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -164,13 +173,20 @@ fun WatchScreen(
     val uniqueSearchResults = remember(watchState.searchResults) {
         watchState.searchResults.distinctBy { it.id }
     }
+    val searchPageSize = 10
+    val searchCurrentPage = watchState.searchCurrentPage
+    val searchTotalPages = maxOf(1, (uniqueSearchResults.size + searchPageSize - 1) / searchPageSize)
+    val searchStartIndex = (searchCurrentPage - 1) * searchPageSize
+    val pagedSearchResults = remember(uniqueSearchResults, searchCurrentPage, searchPageSize) {
+        uniqueSearchResults.drop(searchStartIndex).take(searchPageSize)
+    }
     val uniqueWatchedClips = remember(watchedClips) {
         watchedClips.distinctBy { it.id }
     }
     val visibleBatchCandidates = remember(
         selectedTab,
         hasActiveYouTubeSearch,
-        watchState.searchResults,
+        pagedSearchResults,
         filteredOpenAccess,
         filteredFeeds,
         watchedClips
@@ -193,7 +209,7 @@ fun WatchScreen(
                 )
             }
             WatchFeedTab.ALL -> buildList {
-                if (hasActiveYouTubeSearch) addAll(watchState.searchResults)
+                if (hasActiveYouTubeSearch) addAll(pagedSearchResults)
                 addAll(filteredOpenAccess)
                 addAll(filteredFeeds)
             }.distinctBy { it.id }
@@ -307,6 +323,7 @@ fun WatchScreen(
                     onOpenYouTubeSignIn = onOpenYouTubeSignIn,
                     onSaveFromCache = { onSaveFromCache(active) },
                     activeCacheJob = cacheJobs[active.id],
+                    onCacheOnly = { onCacheOnlyClip(active) },
                     onCacheNow = { onCacheClip(active) },
                     onCancelCache = { onCancelCacheJob(active.id) },
                     onShareOffline = onShareOffline
@@ -379,6 +396,15 @@ fun WatchScreen(
                         Text(if (watchState.isYouTubeSignedIn) "YT Signed In" else "YouTube Sign-In")
                     },
                     modifier = Modifier.testTag("watch_youtube_signin_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenPasteUrlSheet,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("Paste Clip URL") },
+                    modifier = Modifier.testTag("watch_paste_external_url_chip")
                 )
                 FilterChip(
                     selected = false,
@@ -579,7 +605,7 @@ fun WatchScreen(
                             text = if (watchState.isSearchingYouTube) {
                                 "Searching YouTube for \"${watchState.activeSearchQuery}\"..."
                             } else {
-                                "${watchState.searchResults.size} videos for \"${watchState.activeSearchQuery}\""
+                                "Page $searchCurrentPage of $searchTotalPages • Showing ${if (uniqueSearchResults.isEmpty()) 0 else searchStartIndex + 1}–${minOf(searchStartIndex + searchPageSize, uniqueSearchResults.size)} of ${uniqueSearchResults.size} videos"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = extendedColors.mutedText
@@ -629,7 +655,7 @@ fun WatchScreen(
                     }
                 }
             } else {
-                items(uniqueSearchResults, key = { "search_${it.id}" }) { clip ->
+                items(pagedSearchResults, key = { "search_${it.id}" }) { clip ->
                     val saved = allMediaMap[clip.id]
                     FeedClipRowCard(
                         clip = clip,
@@ -654,6 +680,95 @@ fun WatchScreen(
                         onCancelCache = { onCancelCacheJob(clip.id) },
                         onShareOffline = { saved?.let { onShareOffline(it, false) } }
                     )
+                }
+
+                // 10-per-page Pagination Controls
+                item(key = "search_pagination_bar") {
+                    val hasNext = searchCurrentPage < searchTotalPages || !watchState.searchContinuationToken.isNullOrBlank()
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
+                            .testTag("search_pagination_panel")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onPreviousSearchPage,
+                                    enabled = searchCurrentPage > 1,
+                                    modifier = Modifier.testTag("search_prev_page")
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Previous")
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Page $searchCurrentPage of $searchTotalPages",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (watchState.isLoadingMoreSearch) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    }
+                                }
+
+                                Button(
+                                    onClick = onNextSearchPage,
+                                    enabled = hasNext && !watchState.isLoadingMoreSearch,
+                                    modifier = Modifier.testTag("search_next_page")
+                                ) {
+                                    Text("Next")
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+
+                            if (searchTotalPages > 1) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    (1..searchTotalPages).forEach { pageNum ->
+                                        FilterChip(
+                                            selected = pageNum == searchCurrentPage,
+                                            onClick = { onGoToSearchPage(pageNum) },
+                                            label = { Text("$pageNum") },
+                                            modifier = Modifier
+                                                .padding(horizontal = 2.dp)
+                                                .testTag("search_page_chip_$pageNum")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
