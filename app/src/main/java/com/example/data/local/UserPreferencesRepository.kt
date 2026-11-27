@@ -8,16 +8,47 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.YouTubeFeedClip
 import com.example.ui.theme.ThemePreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "offline_yt_prefs")
+private val prefsJson = Json { ignoreUnknownKeys = true }
 
 enum class AudioAnimationMode(val label: String) {
     ANIMATED("Animated"),
     PAUSED("Paused"),
     OFF("Off")
+}
+
+internal fun mergeRecentSearchQueries(
+    existing: List<String>,
+    newQuery: String,
+    maxCount: Int = 12
+): List<String> {
+    val cleaned = newQuery.trim()
+    if (cleaned.isBlank()) return existing.take(maxCount)
+    val withoutDup = existing.filterNot { it.equals(cleaned, ignoreCase = true) }
+    return (listOf(cleaned) + withoutDup).take(maxCount)
+}
+
+internal fun filterSearchSuggestions(
+    recentSearches: List<String>,
+    typedInput: String,
+    limit: Int = 8
+): List<String> {
+    val query = typedInput.trim()
+    if (query.isBlank()) return recentSearches.take(limit)
+    if (query.startsWith("http://", ignoreCase = true) || query.startsWith("https://", ignoreCase = true)) {
+        return emptyList()
+    }
+    return recentSearches
+        .filter { it.contains(query, ignoreCase = true) }
+        .sortedBy { !it.startsWith(query, ignoreCase = true) }
+        .take(limit)
 }
 
 data class UserSettings(
@@ -30,7 +61,9 @@ data class UserSettings(
     val audioQualityKbps: Int = 320,
     val autoExtractAudioOnDownload: Boolean = false,
     val audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
-    val backgroundPlaybackEnabled: Boolean = false
+    val backgroundPlaybackEnabled: Boolean = false,
+    val recentSearches: List<String> = emptyList(),
+    val lastSearchedClip: YouTubeFeedClip? = null
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -46,6 +79,8 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_EXTRACT_AUDIO = booleanPreferencesKey("auto_extract_audio")
         val AUDIO_ANIMATION_MODE = stringPreferencesKey("audio_animation_mode")
         val BACKGROUND_PLAYBACK = booleanPreferencesKey("background_playback_enabled")
+        val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
+        val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -55,6 +90,12 @@ class UserPreferencesRepository(private val context: Context) {
         val audioAnimation = runCatching {
             AudioAnimationMode.valueOf(prefs[Keys.AUDIO_ANIMATION_MODE] ?: AudioAnimationMode.ANIMATED.name)
         }.getOrDefault(AudioAnimationMode.ANIMATED)
+        val recentSearches = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+            runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
+        } ?: emptyList()
+        val lastSearchedClip = prefs[Keys.LAST_SEARCHED_CLIP]?.let { raw ->
+            runCatching { prefsJson.decodeFromString<YouTubeFeedClip>(raw) }.getOrNull()
+        }
 
         UserSettings(
             themePreference = theme,
@@ -66,7 +107,9 @@ class UserPreferencesRepository(private val context: Context) {
             audioQualityKbps = prefs[Keys.AUDIO_QUALITY_KBPS] ?: 320,
             autoExtractAudioOnDownload = prefs[Keys.AUTO_EXTRACT_AUDIO] ?: false,
             audioAnimationMode = audioAnimation,
-            backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_PLAYBACK] ?: false
+            backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_PLAYBACK] ?: false,
+            recentSearches = recentSearches,
+            lastSearchedClip = lastSearchedClip
         )
     }
 
@@ -104,5 +147,41 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setBackgroundPlaybackEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.BACKGROUND_PLAYBACK] = enabled }
+    }
+
+    suspend fun addRecentSearch(query: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+                runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = mergeRecentSearchQueries(current, query)
+            prefs[Keys.RECENT_SEARCHES] = prefsJson.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
+                runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = current.filterNot { it.equals(query, ignoreCase = true) }
+            prefs[Keys.RECENT_SEARCHES] = prefsJson.encodeToString(updated)
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.RECENT_SEARCHES)
+        }
+    }
+
+    suspend fun setLastSearchedClip(clip: YouTubeFeedClip?) {
+        context.dataStore.edit { prefs ->
+            if (clip == null) {
+                prefs.remove(Keys.LAST_SEARCHED_CLIP)
+            } else {
+                prefs[Keys.LAST_SEARCHED_CLIP] = prefsJson.encodeToString(clip)
+            }
+        }
     }
 }

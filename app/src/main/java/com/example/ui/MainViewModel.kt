@@ -103,8 +103,7 @@ data class WatchUiState(
     val searchContinuationToken: String? = null,
     val isLoadingMoreSearch: Boolean = false,
     val searchError: String? = null,
-    val feedClips: List<YouTubeFeedClip> = emptyList(),
-    val openAccessClips: List<YouTubeFeedClip> = emptyList(),
+    val recentSearches: List<String> = emptyList(),
     val activeClip: YouTubeFeedClip? = null,
     val feedError: String? = null
 )
@@ -147,7 +146,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         context = application,
         scope = viewModelScope,
         onPersistPosition = { id, pos -> repository.updatePlaybackPosition(id, pos) },
-        onPlaybackError = { message -> _snackbarEvents.tryEmit(message) }
+        onPlaybackError = { message -> _snackbarEvents.tryEmit(message) },
+        resolveEntitiesByIds = { ids -> repository.getMediaByIds(ids) }
     )
 
     val playerState: StateFlow<OfflinePlayerState> = playbackController.state
@@ -173,9 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val foldersWithContent: StateFlow<List<FolderWithContent>> = repository.foldersWithContent
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _watchState = MutableStateFlow(
-        WatchUiState(openAccessClips = feedService.getOpenAccessDirectClips())
-    )
+    private val _watchState = MutableStateFlow(WatchUiState())
     val watchState: StateFlow<WatchUiState> = _watchState.asStateFlow()
 
     private val _externalUrlSheetState = MutableStateFlow(ExternalUrlSheetState())
@@ -195,8 +193,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val candidates = linkedMapOf<String, YouTubeFeedClip>()
         watch.activeClip?.let { candidates[it.id] = it }
         watch.searchResults.forEach { candidates.putIfAbsent(it.id, it) }
-        watch.openAccessClips.forEach { candidates.putIfAbsent(it.id, it) }
-        watch.feedClips.forEach { candidates.putIfAbsent(it.id, it) }
         activeJobMap.keys.forEach { jobId ->
             batchCacheManager.getClipForJob(jobId)?.let { candidates.putIfAbsent(jobId, it) }
         }
@@ -296,26 +292,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            userSettings.collect { settings ->
+                _watchState.update { it.copy(recentSearches = settings.recentSearches) }
+                if (_watchState.value.activeClip == null) {
+                    val defaultClip = resolveDefaultActiveClip(settings.lastSearchedClip)
+                    if (defaultClip != null) {
+                        _watchState.update { state ->
+                            if (state.activeClip == null) {
+                                state.copy(activeClip = defaultClip)
+                            } else {
+                                state
+                            }
+                        }
+                    }
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { AppCache.getInstance(getApplication()) }
         }
         refreshFeeds()
     }
 
+    private suspend fun resolveDefaultActiveClip(lastSearchedClip: YouTubeFeedClip?): YouTubeFeedClip? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val appContext = getApplication<Application>()
+            val allSnapshot = repository.getAllMediaSnapshot()
+            val latestCachedOrOffline = allSnapshot
+                .sortedByDescending { maxOf(it.watchedAt, it.createdAt) }
+                .firstOrNull { entity ->
+                    val status = AppCache.getClipCacheStatus(
+                        context = appContext,
+                        clipId = entity.id,
+                        directStreamUrl = entity.directStreamUrl,
+                        youtubeVideoId = entity.youtubeVideoId
+                    )
+                    status.isInCache || entity.isOfflineVideoAvailable || entity.isOfflineAudioAvailable
+                }
+            if (latestCachedOrOffline != null) {
+                return@withContext latestCachedOrOffline.toFeedClip()
+            }
+            if (lastSearchedClip != null) {
+                return@withContext lastSearchedClip
+            }
+            allSnapshot
+                .filter { it.watchedAt > 0L }
+                .maxByOrNull { it.watchedAt }
+                ?.toFeedClip()
+        }
+
     fun refreshFeeds() {
         viewModelScope.launch {
             val signedIn = feedService.isYouTubeSignedIn()
             _watchState.update { it.copy(isLoadingFeed = true, feedError = null, isYouTubeSignedIn = signedIn) }
-            val rssClips = feedService.fetchCuratedYouTubeFeeds()
-            val openAccess = feedService.getOpenAccessDirectClips()
+            val defaultClip = _watchState.value.activeClip
+                ?: resolveDefaultActiveClip(userSettings.value.lastSearchedClip)
             _watchState.update { state ->
-                val defaultActive = state.activeClip ?: rssClips.firstOrNull() ?: openAccess.firstOrNull()
                 state.copy(
                     isLoadingFeed = false,
-                    feedClips = rssClips,
-                    openAccessClips = openAccess,
-                    activeClip = defaultActive,
-                    feedError = if (rssClips.isEmpty()) "Offline or unable to reach YouTube feeds. Open-access offline streams & your library remain ready." else null
+                    activeClip = state.activeClip ?: defaultClip,
+                    feedError = null
                 )
             }
         }
@@ -378,6 +415,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleaned = query.trim()
         if (cleaned.isBlank()) return
         searchJob?.cancel()
+        viewModelScope.launch {
+            prefsRepository.addRecentSearch(cleaned)
+        }
         searchJob = viewModelScope.launch {
             _watchState.update {
                 it.copy(
@@ -391,6 +431,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val result = feedService.searchYouTubeExtended(cleaned)
+            result.clips.firstOrNull()?.let { firstResult ->
+                prefsRepository.setLastSearchedClip(firstResult)
+            }
             _watchState.update {
                 it.copy(
                     isSearchingYouTube = false,
@@ -402,6 +445,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else null
                 )
             }
+        }
+    }
+
+    fun removeRecentSearch(query: String) {
+        viewModelScope.launch {
+            prefsRepository.removeRecentSearch(query)
+        }
+    }
+
+    fun clearRecentSearches() {
+        viewModelScope.launch {
+            prefsRepository.clearRecentSearches()
         }
     }
 
@@ -676,6 +731,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             repository.saveOrMarkWatched(sanitizedClip)
+            prefsRepository.setLastSearchedClip(sanitizedClip)
         }
         if (needsResolve) {
             resolveActiveYouTubeStream(sanitizedClip)

@@ -175,6 +175,11 @@ class MediaRepository(
 
     suspend fun getMediaById(id: String): MediaItemEntity? = dao.getMediaById(id)
 
+    suspend fun getMediaByIds(ids: List<String>): List<MediaItemEntity> =
+        if (ids.isEmpty()) emptyList() else dao.getMediaByIds(ids)
+
+    suspend fun getAllMediaSnapshot(): List<MediaItemEntity> = dao.getAllMediaSnapshot()
+
     suspend fun deleteOfflineMedia(id: String) = withContext(Dispatchers.IO) {
         val item = dao.getMediaById(id) ?: return@withContext
         item.localVideoPath?.let { File(it).takeIf(File::exists)?.delete() }

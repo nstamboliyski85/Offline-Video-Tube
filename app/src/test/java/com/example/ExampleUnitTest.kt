@@ -2,6 +2,8 @@ package com.example
 
 import com.example.data.local.AudioAnimationMode
 import com.example.data.local.UserSettings
+import com.example.data.local.filterSearchSuggestions
+import com.example.data.local.mergeRecentSearchQueries
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.CacheSpanRecord
@@ -569,5 +571,35 @@ class ExampleUnitTest {
         assertFalse(defaults.backgroundPlaybackEnabled)
         assertEquals(AudioAnimationMode.ANIMATED, defaults.audioAnimationMode)
         assertEquals(listOf("Animated", "Paused", "Off"), AudioAnimationMode.entries.map { it.label })
+    }
+
+    @Test
+    fun mergeRecentSearchQueries_dedupesMovesNewestFirstAndCapsSize() {
+        val initial = listOf("Papi Hans", "Lo-Fi Beats", "Bulgarian Pop")
+        val mergedDup = mergeRecentSearchQueries(initial, "  papi hans  ", maxCount = 12)
+        assertEquals(listOf("papi hans", "Lo-Fi Beats", "Bulgarian Pop"), mergedDup)
+
+        val ignoredBlank = mergeRecentSearchQueries(mergedDup, "   ", maxCount = 12)
+        assertEquals(mergedDup, ignoredBlank)
+
+        val capped = mergeRecentSearchQueries(listOf("One", "Two", "Three"), "Four", maxCount = 3)
+        assertEquals(listOf("Four", "One", "Two"), capped)
+    }
+
+    @Test
+    fun filterSearchSuggestions_handlesBlankPartialPrefixAndUrls() {
+        val recent = listOf("Lofi Hip Hop", "Papi Hans", "Papi Hans Live", "Ambient Piano")
+
+        assertEquals(recent, filterSearchSuggestions(recent, ""))
+        assertEquals(
+            listOf("Papi Hans", "Papi Hans Live"),
+            filterSearchSuggestions(recent, "pap")
+        )
+        val mixed = listOf("Ambient Mix", "Mix Tape", "Summer Mix")
+        assertEquals(
+            listOf("Mix Tape", "Ambient Mix", "Summer Mix"),
+            filterSearchSuggestions(mixed, "mix")
+        )
+        assertTrue(filterSearchSuggestions(recent, "https://youtube.com/watch?v=123").isEmpty())
     }
 }

@@ -1,8 +1,9 @@
 package com.example.data.media
 
 import android.content.ComponentName
-import android.net.Uri
 import android.content.Context
+import android.net.Uri
+import android.os.Bundle
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -10,6 +11,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.example.data.model.DownloadMediaType
+import com.example.data.model.DownloadStatus
+import com.example.data.model.ExtractionStatus
 import com.example.data.model.MediaItemEntity
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 internal fun resolveInitialStartPositionMs(savedPositionMs: Long, durationSeconds: Long): Long {
@@ -59,8 +64,13 @@ class OfflinePlaybackController(
     context: Context,
     private val scope: CoroutineScope,
     private val onPersistPosition: suspend (String, Long) -> Unit,
-    private val onPlaybackError: (String) -> Unit = {}
+    private val onPlaybackError: (String) -> Unit = {},
+    private val resolveEntitiesByIds: suspend (List<String>) -> List<MediaItemEntity> = { emptyList() }
 ) {
+    companion object {
+        private const val EXTRA_IS_AUDIO_ONLY = "extra_is_audio_only"
+        private const val EXTRA_PLAYLIST_TITLE = "extra_playlist_title"
+    }
     private val appContext = context.applicationContext
     private var controllerFuture: ListenableFuture<MediaController>? = null
 
@@ -98,11 +108,18 @@ class OfflinePlaybackController(
             val player = _activePlayer.value ?: return
             val idx = player.currentMediaItemIndex
             val queue = _state.value.queue
-            val nextItem = queue.getOrNull(idx)
+            val nextItem = queue.getOrNull(idx) ?: mediaItem?.let(::mediaItemToFallbackEntity)
+            val extras = mediaItem?.mediaMetadata?.extras
             _state.update {
+                val nextAudioOnly = if (extras?.containsKey(EXTRA_IS_AUDIO_ONLY) == true) {
+                    extras.getBoolean(EXTRA_IS_AUDIO_ONLY, it.isAudioOnlyMode)
+                } else {
+                    it.isAudioOnlyMode || nextItem?.localVideoPath.isNullOrBlank()
+                }
                 it.copy(
                     currentIndex = idx,
                     currentItem = nextItem ?: it.currentItem,
+                    isAudioOnlyMode = nextAudioOnly,
                     durationMs = player.duration.coerceAtLeast(0L)
                 )
             }
@@ -178,18 +195,101 @@ class OfflinePlaybackController(
     }
 
     private fun syncStateFromConnectedController(player: Player) {
-        _state.update {
-            it.copy(
-                isPlaying = player.isPlaying,
-                durationMs = player.duration.coerceAtLeast(0L),
-                positionMs = player.currentPosition.coerceAtLeast(0L),
-                playbackSpeed = player.playbackParameters.speed,
-                repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL
-            )
+        val count = player.mediaItemCount
+        val currentMedia = player.currentMediaItem
+        if (count > 0 && currentMedia != null) {
+            val fallbackQueue = (0 until count).map { idx ->
+                mediaItemToFallbackEntity(player.getMediaItemAt(idx))
+            }
+            val currentIdx = player.currentMediaItemIndex.coerceIn(0, fallbackQueue.lastIndex)
+            val fallbackCurrent = fallbackQueue[currentIdx]
+            val extras = currentMedia.mediaMetadata.extras
+            val restoredAudioOnly = extras?.getBoolean(
+                EXTRA_IS_AUDIO_ONLY,
+                fallbackCurrent.localVideoPath.isNullOrBlank()
+            ) ?: fallbackCurrent.localVideoPath.isNullOrBlank()
+            val restoredPlaylistTitle = extras?.getString(EXTRA_PLAYLIST_TITLE)
+
+            _state.update {
+                it.copy(
+                    currentItem = fallbackCurrent,
+                    queue = fallbackQueue,
+                    currentIndex = currentIdx,
+                    isAudioOnlyMode = restoredAudioOnly,
+                    playlistTitle = restoredPlaylistTitle ?: it.playlistTitle,
+                    isPlaying = player.isPlaying,
+                    durationMs = player.duration.coerceAtLeast(0L),
+                    positionMs = player.currentPosition.coerceAtLeast(0L),
+                    playbackSpeed = player.playbackParameters.speed,
+                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL
+                )
+            }
+            if (player.isPlaying) {
+                startPositionPolling()
+            }
+
+            val ids = fallbackQueue.map { it.id }.distinct()
+            scope.launch(Dispatchers.IO) {
+                val resolved = runCatching { resolveEntitiesByIds(ids) }.getOrDefault(emptyList())
+                if (resolved.isNotEmpty()) {
+                    val byId = resolved.associateBy { it.id }
+                    withContext(Dispatchers.Main) {
+                        _state.update { current ->
+                            if (current.currentItem?.id != fallbackCurrent.id && current.queue.isEmpty()) {
+                                return@update current
+                            }
+                            val enrichedQueue = current.queue.map { existing -> byId[existing.id] ?: existing }
+                            val enrichedCurrent = current.currentItem?.let { byId[it.id] ?: it }
+                            current.copy(
+                                currentItem = enrichedCurrent,
+                                queue = enrichedQueue
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    isPlaying = player.isPlaying,
+                    durationMs = player.duration.coerceAtLeast(0L),
+                    positionMs = player.currentPosition.coerceAtLeast(0L),
+                    playbackSpeed = player.playbackParameters.speed,
+                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL
+                )
+            }
+            if (player.isPlaying) {
+                startPositionPolling()
+            }
         }
-        if (player.isPlaying) {
-            startPositionPolling()
+    }
+
+    private fun mediaItemToFallbackEntity(mediaItem: MediaItem): MediaItemEntity {
+        val mediaId = mediaItem.mediaId.ifBlank {
+            mediaItem.localConfiguration?.uri?.toString().orEmpty()
         }
+        val metadata = mediaItem.mediaMetadata
+        val extras = metadata.extras
+        val uri = mediaItem.localConfiguration?.uri
+        val localPath = uri?.takeIf { it.scheme == "file" }?.path
+        val isAudio = extras?.getBoolean(EXTRA_IS_AUDIO_ONLY, true)
+            ?: (localPath?.let {
+                it.endsWith(".mp3", true) || it.endsWith(".m4a", true) ||
+                    it.endsWith(".aac", true) || it.endsWith(".ogg", true)
+            } ?: true)
+
+        return MediaItemEntity(
+            id = mediaId,
+            title = metadata.title?.toString()?.takeIf { it.isNotBlank() } ?: "Offline Media",
+            channelName = metadata.artist?.toString()?.takeIf { it.isNotBlank() } ?: "Offline Library",
+            sourceUrl = uri?.toString().orEmpty(),
+            thumbnailUrl = metadata.artworkUri?.toString(),
+            downloadType = if (isAudio) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
+            downloadStatus = DownloadStatus.COMPLETED,
+            localVideoPath = if (!isAudio) localPath else null,
+            localAudioPath = if (isAudio) localPath else null,
+            audioExtractionStatus = if (isAudio) ExtractionStatus.COMPLETED else ExtractionStatus.NONE
+        )
     }
 
     fun playItem(item: MediaItemEntity, audioOnly: Boolean, openFullPlayer: Boolean = true): Boolean {
@@ -220,6 +320,14 @@ class OfflinePlaybackController(
             val file = File(path)
             if (!file.exists() || file.length() <= 0L) return@mapNotNull null
 
+            val itemIsAudioOnly = audioOnly || entity.localVideoPath.isNullOrBlank()
+            val extras = Bundle().apply {
+                putBoolean(EXTRA_IS_AUDIO_ONLY, itemIsAudioOnly)
+                if (!playlistTitle.isNullOrBlank()) {
+                    putString(EXTRA_PLAYLIST_TITLE, playlistTitle)
+                }
+            }
+
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.fromFile(file))
                 .setMediaId(entity.id)
@@ -232,6 +340,7 @@ class OfflinePlaybackController(
                                 setArtworkUri(Uri.parse(it))
                             }
                         }
+                        .setExtras(extras)
                         .build()
                 )
                 .build()

@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +52,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -69,8 +72,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -78,6 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.data.local.filterSearchSuggestions
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
@@ -90,7 +96,6 @@ import com.example.ui.util.formatDurationSeconds
 
 private enum class WatchFeedTab {
     ALL,
-    OPEN_ACCESS,
     WATCHED
 }
 
@@ -133,19 +138,33 @@ fun WatchScreen(
     onPreviousSearchPage: () -> Unit = {},
     onGoToSearchPage: (Int) -> Unit = {},
     onMainPlayerStartedPlaying: () -> Unit = {},
+    onRemoveRecentSearch: (String) -> Unit = {},
+    onClearRecentSearches: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val extendedColors = LocalExtendedColors.current
     val listState = rememberLazyListState()
     var selectedTab by remember { mutableStateOf(WatchFeedTab.ALL) }
     var batchAutoSave by remember { mutableStateOf(true) }
     var batchExtractAudio by remember { mutableStateOf(false) }
+    var showSearchSuggestions by remember { mutableStateOf(false) }
+    val searchInteractionSource = remember { MutableInteractionSource() }
     val cacheTick by AppCache.cacheUpdates.collectAsStateWithLifecycle()
+
+    LaunchedEffect(searchInteractionSource) {
+        searchInteractionSource.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Release) {
+                showSearchSuggestions = true
+            }
+        }
+    }
 
     LaunchedEffect(watchState.activeSearchQuery, watchState.isSearchingYouTube) {
         if (watchState.activeSearchQuery.isNotBlank() || watchState.isSearchingYouTube) {
             selectedTab = WatchFeedTab.ALL
+            showSearchSuggestions = false
         }
     }
 
@@ -157,20 +176,38 @@ fun WatchScreen(
 
     val query = watchState.searchOrUrlInput.trim()
     val hasActiveYouTubeSearch = watchState.activeSearchQuery.isNotBlank() || watchState.isSearchingYouTube
-    val filteredOpenAccess = remember(watchState.openAccessClips, query) {
-        val base = if (query.isBlank() || query.startsWith("http")) watchState.openAccessClips
-        else watchState.openAccessClips.filter {
-            it.title.contains(query, true) || it.channelName.contains(query, true)
-        }
-        base.distinctBy { it.id }
+    val searchSuggestions = remember(watchState.recentSearches, watchState.searchOrUrlInput) {
+        filterSearchSuggestions(watchState.recentSearches, watchState.searchOrUrlInput)
     }
-    val filteredFeeds = remember(watchState.feedClips, query) {
-        val base = if (query.isBlank() || query.startsWith("http")) watchState.feedClips
-        else watchState.feedClips.filter {
-            it.title.contains(query, true) || it.channelName.contains(query, true)
+
+    val recentAndCachedClips = remember(allMediaMap, watchedClips, query, cacheTick) {
+        val mergedEntities = (allMediaMap.values + watchedClips)
+            .distinctBy { it.id }
+            .sortedByDescending { maxOf(it.watchedAt, it.createdAt) }
+        val filtered = if (query.isBlank() || query.startsWith("http", ignoreCase = true)) {
+            mergedEntities
+        } else {
+            mergedEntities.filter {
+                it.title.contains(query, true) || it.channelName.contains(query, true)
+            }
         }
-        base.distinctBy { it.id }
+        filtered.map { entity ->
+            YouTubeFeedClip(
+                id = entity.id,
+                title = entity.title,
+                channelName = entity.channelName,
+                sourceUrl = entity.sourceUrl,
+                directStreamUrl = entity.directStreamUrl,
+                embedUrl = entity.embedUrl,
+                platformName = entity.platformName,
+                youtubeVideoId = entity.youtubeVideoId,
+                thumbnailUrl = entity.thumbnailUrl,
+                durationSeconds = entity.durationSeconds,
+                isDirectDownloadable = !entity.directStreamUrl.isNullOrBlank()
+            )
+        }
     }
+
     val uniqueSearchResults = remember(watchState.searchResults) {
         watchState.searchResults.distinctBy { it.id }
     }
@@ -188,12 +225,10 @@ fun WatchScreen(
         selectedTab,
         hasActiveYouTubeSearch,
         pagedSearchResults,
-        filteredOpenAccess,
-        filteredFeeds,
+        recentAndCachedClips,
         watchedClips
     ) {
         when (selectedTab) {
-            WatchFeedTab.OPEN_ACCESS -> filteredOpenAccess
             WatchFeedTab.WATCHED -> watchedClips.map { entity ->
                 YouTubeFeedClip(
                     id = entity.id,
@@ -211,8 +246,7 @@ fun WatchScreen(
             }
             WatchFeedTab.ALL -> buildList {
                 if (hasActiveYouTubeSearch) addAll(pagedSearchResults)
-                addAll(filteredOpenAccess)
-                addAll(filteredFeeds)
+                addAll(recentAndCachedClips)
             }.distinctBy { it.id }
         }
     }
@@ -226,91 +260,216 @@ fun WatchScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // URL / Search Bar
+        // URL / Search Bar + Recent Search Suggestions
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = watchState.searchOrUrlInput,
-                    onValueChange = onSearchOrUrlChange,
-                    placeholder = { Text("Search YouTube or paste any video link") },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Search, contentDescription = null)
-                    },
-                    trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (watchState.searchOrUrlInput.isNotEmpty()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = watchState.searchOrUrlInput,
+                        onValueChange = { value ->
+                            showSearchSuggestions = true
+                            onSearchOrUrlChange(value)
+                        },
+                        interactionSource = searchInteractionSource,
+                        placeholder = { Text("Search YouTube or paste any video link") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Search, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (watchState.searchOrUrlInput.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = {
+                                            showSearchSuggestions = false
+                                            onClearSearch()
+                                        },
+                                        modifier = Modifier.testTag("clear_search_input_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                    }
+                                }
                                 IconButton(
-                                    onClick = onClearSearch,
-                                    modifier = Modifier.testTag("clear_search_input_button")
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val clipData = clipboard.primaryClip
+                                        val clipText = if (clipData != null && clipData.itemCount > 0) {
+                                            clipData.getItemAt(0)?.text?.toString().orEmpty()
+                                        } else {
+                                            ""
+                                        }
+                                        if (clipText.isNotBlank()) {
+                                            showSearchSuggestions = false
+                                            focusManager.clearFocus()
+                                            onSearchOrUrlChange(clipText)
+                                            onSubmitSearchOrUrl()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("paste_url_button")
                                 ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste link")
+                                }
+                                if (watchState.isResolvingUrl || watchState.isSearchingYouTube) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .padding(end = 12.dp)
+                                            .size(20.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    IconButton(
+                                        onClick = {
+                                            showSearchSuggestions = false
+                                            focusManager.clearFocus()
+                                            onSubmitSearchOrUrl()
+                                        },
+                                        modifier = Modifier.testTag("submit_url_button")
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Search or load link")
+                                    }
                                 }
                             }
-                            IconButton(
-                                onClick = {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val clipData = clipboard.primaryClip
-                                    val clipText = if (clipData != null && clipData.itemCount > 0) {
-                                        clipData.getItemAt(0)?.text?.toString().orEmpty()
-                                    } else {
-                                        ""
-                                    }
-                                    if (clipText.isNotBlank()) {
-                                        onSearchOrUrlChange(clipText)
-                                        onSubmitSearchOrUrl()
-                                    }
-                                },
-                                modifier = Modifier.testTag("paste_url_button")
-                            ) {
-                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste link")
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                showSearchSuggestions = false
+                                focusManager.clearFocus()
+                                onSubmitSearchOrUrl()
                             }
-                            if (watchState.isResolvingUrl || watchState.isSearchingYouTube) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier
-                                        .padding(end = 12.dp)
-                                        .size(20.dp),
-                                    strokeWidth = 2.dp
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    showSearchSuggestions = true
+                                }
+                            }
+                            .testTag("watch_url_input")
+                    )
+                }
+
+                if (showSearchSuggestions && searchSuggestions.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
+                            .testTag("search_suggestions_card")
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 6.dp, top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (watchState.searchOrUrlInput.isBlank()) "Latest searches" else "Suggestions",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extendedColors.mutedText
                                 )
-                            } else {
-                                IconButton(
-                                    onClick = onSubmitSearchOrUrl,
-                                    modifier = Modifier.testTag("submit_url_button")
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = {
+                                            onClearRecentSearches()
+                                            showSearchSuggestions = false
+                                        },
+                                        modifier = Modifier.testTag("clear_recent_searches_button")
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showSearchSuggestions = false
+                                            focusManager.clearFocus()
+                                        },
+                                        modifier = Modifier.testTag("dismiss_search_suggestions_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Hide suggestions",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            searchSuggestions.forEachIndexed { index, suggestion ->
+                                if (index > 0) {
+                                    HorizontalDivider(color = extendedColors.subtleBorder.copy(alpha = 0.55f))
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            showSearchSuggestions = false
+                                            focusManager.clearFocus()
+                                            onSearchOrUrlChange(suggestion)
+                                            onSubmitSearchOrUrl()
+                                        }
+                                        .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                                        .testTag("search_suggestion_$index"),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Search or load link")
+                                    Icon(
+                                        imageVector = Icons.Rounded.History,
+                                        contentDescription = null,
+                                        tint = extendedColors.mutedText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(
+                                        text = suggestion,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveRecentSearch(suggestion) },
+                                        modifier = Modifier.testTag("remove_suggestion_$index")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove search suggestion",
+                                            tint = extendedColors.mutedText,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { onSubmitSearchOrUrl() }),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("watch_url_input")
-                )
+                    }
+                }
             }
         }
 
-        // Active Video Player Card
-        watchState.activeClip?.let { active ->
-            item(key = "active_player_${active.id}") {
-                val activeSaved = allMediaMap[active.id]
+        // Active Video Player Card or Empty State Prompt
+        val activeClip = watchState.activeClip
+        if (activeClip != null) {
+            item(key = "active_player_${activeClip.id}") {
+                val activeSaved = allMediaMap[activeClip.id]
                 WatchPlayerCard(
-                    clip = active,
+                    clip = activeClip,
                     savedEntity = activeSaved,
                     onDownloadAudio = {
                         when {
                             activeSaved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(activeSaved)
                             activeSaved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(activeSaved)
-                            else -> onExtractAudioFromClip(active)
+                            else -> onExtractAudioFromClip(activeClip)
                         }
                     },
-                    onAddToPlaylist = { onAddToPlaylist(active) },
+                    onAddToPlaylist = { onAddToPlaylist(activeClip) },
                     onPlayOffline = onPlayOffline,
                     onStreamCaptured = onStreamCaptured,
                     isResolvingStream = watchState.isResolvingActiveStream,
@@ -320,17 +479,59 @@ fun WatchScreen(
                     streamRequiresSignIn = watchState.activeStreamRequiresSignIn,
                     isYouTubeSignedIn = watchState.isYouTubeSignedIn,
                     autoPlayNonce = watchState.autoPlayRequestNonce,
-                    onRequestResolveStream = { onRequestResolveStream(active) },
+                    onRequestResolveStream = { onRequestResolveStream(activeClip) },
                     onOpenYouTubeSignIn = onOpenYouTubeSignIn,
-                    onSaveFromCache = { onSaveFromCache(active) },
-                    activeCacheJob = cacheJobs[active.id],
-                    onCacheOnly = { onCacheOnlyClip(active) },
-                    onCacheNow = { onCacheClip(active) },
-                    onCancelCache = { onCancelCacheJob(active.id) },
+                    onSaveFromCache = { onSaveFromCache(activeClip) },
+                    activeCacheJob = cacheJobs[activeClip.id],
+                    onCacheOnly = { onCacheOnlyClip(activeClip) },
+                    onCacheNow = { onCacheClip(activeClip) },
+                    onCancelCache = { onCancelCacheJob(activeClip.id) },
                     onShareOffline = onShareOffline,
                     pauseExternalNonce = watchState.pauseMainPlayerNonce,
                     onMainPlayerStartedPlaying = onMainPlayerStartedPlaying
                 )
+            }
+        } else if (!watchState.isSearchingYouTube) {
+            item(key = "watch_empty_prompt") {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large)
+                        .testTag("watch_empty_prompt")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Ready to Watch & Cache",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Search YouTube above or paste a clip link from any supported platform. Your latest cached or searched clip will load here automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButtonCompat(
+                                onClick = onOpenPasteUrlSheet,
+                                icon = Icons.Rounded.Link,
+                                label = "Paste Clip URL"
+                            )
+                            OutlinedButton(onClick = onImportLocalMedia) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Import Local")
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -346,14 +547,8 @@ fun WatchScreen(
                 FilterChip(
                     selected = selectedTab == WatchFeedTab.ALL,
                     onClick = { selectedTab = WatchFeedTab.ALL },
-                    label = { Text("All Feeds") },
+                    label = { Text("All (${recentAndCachedClips.size})") },
                     modifier = Modifier.testTag("watch_filter_all")
-                )
-                FilterChip(
-                    selected = selectedTab == WatchFeedTab.OPEN_ACCESS,
-                    onClick = { selectedTab = WatchFeedTab.OPEN_ACCESS },
-                    label = { Text("Direct HD (${filteredOpenAccess.size})") },
-                    modifier = Modifier.testTag("watch_filter_direct")
                 )
                 FilterChip(
                     selected = selectedTab == WatchFeedTab.WATCHED,
@@ -829,15 +1024,15 @@ fun WatchScreen(
             }
         }
 
-        // Direct HD Open-Access Section
-        if (selectedTab == WatchFeedTab.ALL || selectedTab == WatchFeedTab.OPEN_ACCESS) {
+        // Latest Cached & Recent Clips (replaces hardcoded default feeds)
+        if (selectedTab == WatchFeedTab.ALL && !hasActiveYouTubeSearch && recentAndCachedClips.isNotEmpty()) {
             item {
                 SectionHeaderRow(
-                    title = "Open-Access HD Streams",
-                    subtitle = "Cache multiple clips at once, auto-save locally & share anytime"
+                    title = "Latest Cached & Recent",
+                    subtitle = "Your recently watched, cached, and searched clips ready for offline playback"
                 )
             }
-            items(filteredOpenAccess, key = { "open_${it.id}" }) { clip ->
+            items(recentAndCachedClips, key = { "recent_${it.id}" }) { clip ->
                 val saved = allMediaMap[clip.id]
                 FeedClipRowCard(
                     clip = clip,
@@ -847,7 +1042,11 @@ fun WatchScreen(
                     isBatchMode = isBatchMode,
                     isSelected = clip.id in selectedBatchIds,
                     onToggleBatchSelect = { onToggleBatchClip(clip.id) },
-                    onWatch = { onWatchClip(clip) },
+                    onWatch = {
+                        showSearchSuggestions = false
+                        focusManager.clearFocus()
+                        onWatchClip(clip)
+                    },
                     onPlayOffline = { saved?.let(onPlayOffline) },
                     onExtractAudio = {
                         when {
@@ -865,56 +1064,20 @@ fun WatchScreen(
             }
         }
 
-        // YouTube Channels RSS Feed
-        if (selectedTab == WatchFeedTab.ALL) {
-            item {
-                SectionHeaderRow(
-                    title = "YouTube Channels",
-                    subtitle = "Tap Cache or Batch Cache to save clips locally for offline viewing & sharing"
-                )
-            }
-            if (watchState.isLoadingFeed && filteredFeeds.isEmpty()) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator()
-                    }
-                }
-            } else {
-                items(filteredFeeds, key = { "yt_${it.id}" }) { clip ->
-                    val saved = allMediaMap[clip.id]
-                    FeedClipRowCard(
-                        clip = clip,
-                        savedEntity = saved,
-                        cacheTick = cacheTick,
-                        cacheJob = cacheJobs[clip.id],
-                        isBatchMode = isBatchMode,
-                        isSelected = clip.id in selectedBatchIds,
-                        onToggleBatchSelect = { onToggleBatchClip(clip.id) },
-                        onWatch = { onWatchClip(clip) },
-                        onPlayOffline = { saved?.let(onPlayOffline) },
-                        onExtractAudio = {
-                            when {
-                                saved?.isOfflineAudioAvailable == true -> onPlayOfflineAudio(saved)
-                                saved?.isOfflineVideoAvailable == true -> onExtractOfflineAudio(saved)
-                                else -> onExtractAudioFromClip(clip)
-                            }
-                        },
-                        onAddToPlaylist = { onAddToPlaylist(clip) },
-                        onSaveFromCache = { onSaveFromCache(clip) },
-                        onCacheClip = { onCacheClip(clip) },
-                        onCancelCache = { onCancelCacheJob(clip.id) },
-                        onShareOffline = { saved?.let { onShareOffline(it, false) } }
-                    )
-                }
-            }
-        }
-
         item { Spacer(Modifier.height(72.dp)) }
+    }
+}
+
+@Composable
+private fun FilledTonalButtonCompat(
+    onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String
+) {
+    androidx.compose.material3.FilledTonalButton(onClick = onClick) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(label)
     }
 }
 

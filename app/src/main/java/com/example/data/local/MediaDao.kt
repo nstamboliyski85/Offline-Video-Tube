@@ -38,6 +38,12 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE id = :id")
     suspend fun getMediaById(id: String): MediaItemEntity?
 
+    @Query("SELECT * FROM media_items WHERE id IN (:ids)")
+    suspend fun getMediaByIds(ids: List<String>): List<MediaItemEntity>
+
+    @Query("SELECT * FROM media_items ORDER BY watchedAt DESC, createdAt DESC")
+    suspend fun getAllMediaSnapshot(): List<MediaItemEntity>
+
     @Query("SELECT * FROM media_items WHERE downloadStatus IN ('QUEUED', 'SCHEDULED')")
     suspend fun getPendingDownloadItems(): List<MediaItemEntity>
 

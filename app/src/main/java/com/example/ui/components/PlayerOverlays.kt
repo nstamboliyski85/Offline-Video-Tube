@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -181,7 +182,7 @@ fun MiniPlayerBar(
                     onClick = onClose,
                     modifier = Modifier.testTag("mini_player_close")
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close player")
+                    Icon(Icons.Rounded.Stop, contentDescription = "Stop playback")
                 }
             }
 
@@ -213,6 +214,7 @@ fun FullOfflinePlayerScreen(
     onExportAudio: (MediaItemEntity) -> Unit,
     onExportVideo: (MediaItemEntity) -> Unit = {},
     onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
+    onStop: () -> Unit = {},
     audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {}
 ) {
@@ -432,6 +434,17 @@ fun FullOfflinePlayerScreen(
                         Icons.Rounded.Repeat,
                         contentDescription = "Toggle repeat",
                         tint = if (playerState.repeatAll) MaterialTheme.colorScheme.primary else extendedColors.mutedText
+                    )
+                }
+
+                IconButton(
+                    onClick = onStop,
+                    modifier = Modifier.testTag("full_player_stop")
+                ) {
+                    Icon(
+                        Icons.Rounded.Stop,
+                        contentDescription = "Stop playback",
+                        tint = MaterialTheme.colorScheme.error
                     )
                 }
 

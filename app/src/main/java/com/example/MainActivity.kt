@@ -472,7 +472,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onNextSearchPage = viewModel::nextSearchPage,
                                     onPreviousSearchPage = viewModel::previousSearchPage,
                                     onGoToSearchPage = viewModel::goToSearchPage,
-                                    onMainPlayerStartedPlaying = viewModel::onMainPlayerStartedPlaying
+                                    onMainPlayerStartedPlaying = viewModel::onMainPlayerStartedPlaying,
+                                    onRemoveRecentSearch = viewModel::removeRecentSearch,
+                                    onClearRecentSearches = viewModel::clearRecentSearches
                                 )
                             }
 
@@ -667,6 +669,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 onExportAudio = viewModel::exportAudioToDeviceMusic,
                 onExportVideo = viewModel::exportVideoToDeviceMovies,
                 onShareItem = viewModel::shareMediaItem,
+                onStop = { viewModel.playbackController.stopAndClear() },
                 audioAnimationMode = settings.audioAnimationMode,
                 onAudioAnimationModeChange = viewModel::setAudioAnimationMode
             )
