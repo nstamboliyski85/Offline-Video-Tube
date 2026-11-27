@@ -28,6 +28,7 @@ import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
 import com.example.data.remote.sanitizeCapturedStreamUrl
+import com.example.ui.components.computeSpectrumBarAmplitude
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import org.junit.Assert.assertArrayEquals
@@ -539,5 +540,24 @@ class ExampleUnitTest {
             sanitizeCapturedStreamUrl("https://cdn.example.org/audio/track.ogg")
         )
         assertNull(sanitizeCapturedStreamUrl("https://cdn.example.org/hls/master.m3u8"))
+    }
+
+    @Test
+    fun computeSpectrumBarAmplitude_respectsBoundsEnergyAndPhaseVariation() {
+        val activeAmps = (0 until 24).map { idx ->
+            computeSpectrumBarAmplitude(barIndex = idx, totalBars = 24, phaseRadians = 1.25f, energy = 1f)
+        }
+        val pausedAmps = (0 until 24).map { idx ->
+            computeSpectrumBarAmplitude(barIndex = idx, totalBars = 24, phaseRadians = 1.25f, energy = 0f)
+        }
+        val shiftedPhaseAmps = (0 until 24).map { idx ->
+            computeSpectrumBarAmplitude(barIndex = idx, totalBars = 24, phaseRadians = 3.75f, energy = 1f)
+        }
+
+        assertTrue(activeAmps.all { it in 0.08f..1.0f })
+        assertTrue(pausedAmps.all { it in 0.08f..0.12f })
+        assertTrue(activeAmps.average() > pausedAmps.average())
+        assertTrue(activeAmps.distinct().size > 5)
+        assertFalse(activeAmps == shiftedPhaseAmps)
     }
 }

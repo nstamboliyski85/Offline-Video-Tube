@@ -1,0 +1,626 @@
+package com.example.ui.components
+
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.ui.theme.LocalExtendedColors
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+enum class AudioVisualizerStyle(val label: String) {
+    VINYL_SPECTRUM("Vinyl Pulse"),
+    AURORA_WAVE("Aurora Waves")
+}
+
+internal fun computeSpectrumBarAmplitude(
+    barIndex: Int,
+    totalBars: Int,
+    phaseRadians: Float,
+    energy: Float
+): Float {
+    val safeTotal = totalBars.coerceAtLeast(1)
+    val safeEnergy = energy.coerceIn(0f, 1f)
+    val norm = barIndex.toFloat() / safeTotal.toFloat()
+    val angle = norm * (2f * PI.toFloat())
+    val wave1 = 0.5f + 0.5f * sin(angle * 3f + phaseRadians * 2.1f)
+    val wave2 = 0.5f + 0.5f * cos(angle * 5f - phaseRadians * 3.4f + 0.8f)
+    val wave3 = 0.5f + 0.5f * sin(angle * 8f + phaseRadians * 5.2f + norm * 4f)
+    val beatPulse = 0.82f + 0.18f * sin(phaseRadians * 2.8f)
+    val raw = (wave1 * 0.45f + wave2 * 0.35f + wave3 * 0.20f) * beatPulse
+    val idleFloor = 0.10f
+    return (idleFloor + (raw * (1f - idleFloor) * safeEnergy)).coerceIn(0.08f, 1.0f)
+}
+
+@Composable
+fun FullAudioVisualizerStage(
+    title: String,
+    thumbnailUrl: String?,
+    bitrateKbps: Int,
+    isPlaying: Boolean,
+    playbackSpeed: Float,
+    onTogglePlayPause: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val extendedColors = LocalExtendedColors.current
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val tertiary = MaterialTheme.colorScheme.tertiary
+    val audioIndigo = extendedColors.audioIndigo
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
+    val onSurface = MaterialTheme.colorScheme.onSurface
+
+    var style by remember { mutableStateOf(AudioVisualizerStyle.VINYL_SPECTRUM) }
+    var phase by remember { mutableFloatStateOf(0f) }
+    var discRotationDeg by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(isPlaying, playbackSpeed) {
+        if (!isPlaying) return@LaunchedEffect
+        var lastFrameMs = -1L
+        val speedFactor = playbackSpeed.coerceIn(0.5f, 2.5f)
+        while (true) {
+            withInfiniteAnimationFrameMillis { frameMs ->
+                if (lastFrameMs >= 0L) {
+                    val dtSec = ((frameMs - lastFrameMs).coerceIn(0L, 64L)) / 1000f
+                    phase = (phase + dtSec * 2.4f * speedFactor) % (200f * PI.toFloat())
+                    discRotationDeg = (discRotationDeg + dtSec * 28f * speedFactor) % 360f
+                }
+                lastFrameMs = frameMs
+            }
+        }
+    }
+
+    val energy by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0.16f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "visualizer_energy"
+    )
+
+    val discScale by animateFloatAsState(
+        targetValue = if (isPlaying) 1.0f else 0.94f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "disc_scale"
+    )
+
+    val centerBeatScale = if (isPlaying) {
+        1f + 0.028f * sin(phase * 3.1f) * energy
+    } else {
+        1f
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth(0.88f)
+            .aspectRatio(1f)
+            .border(
+                width = 1.2.dp,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        primary.copy(alpha = 0.55f * energy + 0.2f),
+                        audioIndigo.copy(alpha = 0.55f * energy + 0.2f),
+                        tertiary.copy(alpha = 0.4f * energy + 0.15f)
+                    )
+                ),
+                shape = MaterialTheme.shapes.extraLarge
+            )
+            .testTag("audio_visualizer_stage"),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = surfaceVariant,
+        tonalElevation = 6.dp
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(MaterialTheme.shapes.extraLarge)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onTogglePlayPause
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            val discFraction = 0.48f
+            val discSize = maxWidth * discFraction
+
+            // Soft backdrop thumbnail tint
+            if (!thumbnailUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = thumbnailUrl,
+                    contentDescription = title,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(0.20f + 0.08f * energy),
+                    contentScale = ContentScale.Crop
+                )
+            }
+
+            // Ambient gradient wash + drifting aurora glows + reactive Canvas
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val center = Offset(w / 2f, h / 2f)
+                val minDim = minOf(w, h)
+
+                // Deep atmospheric gradient overlay
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            surfaceColor.copy(alpha = 0.45f),
+                            surfaceVariant.copy(alpha = 0.78f),
+                            surfaceColor.copy(alpha = 0.92f)
+                        ),
+                        center = center,
+                        radius = minDim * 0.78f
+                    )
+                )
+
+                // Drifting aurora glow orbs
+                val orb1Center = Offset(
+                    x = center.x + cos(phase * 0.55f) * w * 0.22f,
+                    y = center.y + sin(phase * 0.70f) * h * 0.20f
+                )
+                val orb2Center = Offset(
+                    x = center.x + sin(phase * 0.48f + 1.7f) * w * 0.24f,
+                    y = center.y + cos(phase * 0.62f + 1.1f) * h * 0.22f
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            primary.copy(alpha = 0.30f * energy),
+                            Color.Transparent
+                        ),
+                        center = orb1Center,
+                        radius = minDim * 0.46f
+                    ),
+                    center = orb1Center,
+                    radius = minDim * 0.46f
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            audioIndigo.copy(alpha = 0.28f * energy),
+                            Color.Transparent
+                        ),
+                        center = orb2Center,
+                        radius = minDim * 0.44f
+                    ),
+                    center = orb2Center,
+                    radius = minDim * 0.44f
+                )
+
+                if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                    val discRadius = (minDim * discFraction) / 2f
+
+                    // 3 expanding sonar pulse rings
+                    for (ringIdx in 0 until 3) {
+                        val ringCycle = ((phase * 0.32f + ringIdx * 0.333f) % 1f)
+                        val ringRadius = discRadius + ringCycle * (minDim * 0.26f)
+                        val ringAlpha = ((1f - ringCycle) * 0.38f * energy).coerceIn(0f, 1f)
+                        val ringColor = when (ringIdx) {
+                            0 -> primary
+                            1 -> audioIndigo
+                            else -> tertiary
+                        }
+                        drawCircle(
+                            color = ringColor.copy(alpha = ringAlpha),
+                            radius = ringRadius,
+                            center = center,
+                            style = Stroke(width = (2.5.dp.toPx()) * (1.2f - ringCycle * 0.5f))
+                        )
+                    }
+
+                    // 48-bar radial circular spectrum around the vinyl disc
+                    val totalBars = 48
+                    val innerSpectrumRadius = discRadius + 10.dp.toPx()
+                    val maxBarLength = (minDim * 0.17f).coerceAtLeast(18.dp.toPx())
+                    val sweepBrush = Brush.sweepGradient(
+                        colors = listOf(primary, audioIndigo, tertiary, secondary, primary),
+                        center = center
+                    )
+
+                    for (i in 0 until totalBars) {
+                        val amp = computeSpectrumBarAmplitude(i, totalBars, phase, energy)
+                        val angleRad = (i.toFloat() / totalBars.toFloat()) * (2f * PI.toFloat()) - (PI.toFloat() / 2f)
+                        val barLen = maxBarLength * amp
+                        val start = Offset(
+                            x = center.x + cos(angleRad) * innerSpectrumRadius,
+                            y = center.y + sin(angleRad) * innerSpectrumRadius
+                        )
+                        val end = Offset(
+                            x = center.x + cos(angleRad) * (innerSpectrumRadius + barLen),
+                            y = center.y + sin(angleRad) * (innerSpectrumRadius + barLen)
+                        )
+                        drawLine(
+                            brush = sweepBrush,
+                            start = start,
+                            end = end,
+                            strokeWidth = 3.2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+
+                    // Floating sparkle motes orbiting gently
+                    val moteCount = 12
+                    for (m in 0 until moteCount) {
+                        val t = ((phase * 0.20f + m * (1f / moteCount)) % 1f)
+                        val theta = m * 1.15f + phase * 0.35f
+                        val dist = discRadius + t * (minDim * 0.28f)
+                        val pos = Offset(
+                            x = center.x + cos(theta) * dist,
+                            y = center.y + sin(theta) * dist
+                        )
+                        val moteAlpha = sin(t * PI.toFloat()).coerceIn(0f, 1f) * 0.65f * energy
+                        val moteColor = if (m % 2 == 0) primary else tertiary
+                        drawCircle(
+                            color = moteColor.copy(alpha = moteAlpha),
+                            radius = (1.8f + (m % 3) * 0.8f).dp.toPx(),
+                            center = pos
+                        )
+                    }
+
+                    // Bottom dual harmonic ribbon waves
+                    for (layer in 0 until 2) {
+                        val wavePath = Path()
+                        val baseY = h * (0.90f + layer * 0.03f)
+                        val waveAmp = (10.dp.toPx() - layer * 2.5.dp.toPx()) * energy
+                        val steps = 40
+                        for (s in 0..steps) {
+                            val x = (s.toFloat() / steps) * w
+                            val nx = (s.toFloat() / steps) * (2f * PI.toFloat())
+                            val y = baseY + sin(nx * (2f + layer) + phase * (1.8f + layer * 0.6f)) * waveAmp
+                            if (s == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                        }
+                        wavePath.lineTo(w, h)
+                        wavePath.lineTo(0f, h)
+                        wavePath.close()
+                        drawPath(
+                            path = wavePath,
+                            brush = Brush.horizontalGradient(
+                                colors = if (layer == 0) {
+                                    listOf(primary.copy(alpha = 0.22f), audioIndigo.copy(alpha = 0.22f))
+                                } else {
+                                    listOf(audioIndigo.copy(alpha = 0.16f), tertiary.copy(alpha = 0.18f))
+                                }
+                            )
+                        )
+                    }
+                } else {
+                    // AURORA_WAVE mode: 3 flowing harmonic ribbons + centered mirror equalizer
+                    val ribbonColors = listOf(
+                        listOf(primary.copy(alpha = 0.32f), audioIndigo.copy(alpha = 0.26f)),
+                        listOf(audioIndigo.copy(alpha = 0.26f), tertiary.copy(alpha = 0.24f)),
+                        listOf(tertiary.copy(alpha = 0.20f), primary.copy(alpha = 0.22f))
+                    )
+                    for (layer in 0 until 3) {
+                        val wavePath = Path()
+                        val midY = h * (0.60f + layer * 0.07f)
+                        val waveAmp = (24.dp.toPx() - layer * 4.dp.toPx()) * energy
+                        val steps = 48
+                        for (s in 0..steps) {
+                            val x = (s.toFloat() / steps) * w
+                            val nx = (s.toFloat() / steps) * (2f * PI.toFloat())
+                            val y = midY +
+                                sin(nx * (1.5f + layer * 0.7f) + phase * (1.6f + layer * 0.45f)) * waveAmp +
+                                cos(nx * 3f - phase * 1.2f) * (waveAmp * 0.35f)
+                            if (s == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
+                        }
+                        wavePath.lineTo(w, h)
+                        wavePath.lineTo(0f, h)
+                        wavePath.close()
+                        drawPath(
+                            path = wavePath,
+                            brush = Brush.horizontalGradient(ribbonColors[layer])
+                        )
+                    }
+
+                    // 28-bar symmetrical mirror equalizer across the lower-center band
+                    val barCount = 28
+                    val horizontalPadding = w * 0.10f
+                    val usableWidth = (w - horizontalPadding * 2f).coerceAtLeast(1f)
+                    val slotWidth = usableWidth / barCount
+                    val barWidth = (slotWidth * 0.56f).coerceAtLeast(2.dp.toPx())
+                    val eqCenterY = h * 0.76f
+                    val maxHalfHeight = h * 0.14f
+                    val barBrush = Brush.horizontalGradient(listOf(primary, audioIndigo, tertiary))
+
+                    for (b in 0 until barCount) {
+                        val amp = computeSpectrumBarAmplitude(b, barCount, phase * 1.15f, energy)
+                        val halfH = maxHalfHeight * amp
+                        val left = horizontalPadding + b * slotWidth + (slotWidth - barWidth) / 2f
+                        drawRoundRect(
+                            brush = barBrush,
+                            topLeft = Offset(left, eqCenterY - halfH),
+                            size = Size(barWidth, halfH * 2f),
+                            cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                        )
+                    }
+                }
+            }
+
+            // Center Vinyl Disc (VINYL_SPECTRUM) or Floating Medallion (AURORA_WAVE)
+            val medallionModifier = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                Modifier
+                    .size(discSize)
+                    .scale(discScale * centerBeatScale)
+                    .graphicsLayer { rotationZ = discRotationDeg }
+            } else {
+                Modifier
+                    .size(discSize * 0.88f)
+                    .scale(discScale * centerBeatScale)
+                    .graphicsLayer { translationY = -18.dp.toPx() }
+            }
+
+            Box(
+                modifier = medallionModifier,
+                contentAlignment = Alignment.Center
+            ) {
+                // Vinyl grooves & luminous outer ring
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val r = size.minDimension / 2f
+                    drawCircle(
+                        brush = Brush.sweepGradient(
+                            colors = listOf(
+                                primary.copy(alpha = 0.75f),
+                                audioIndigo.copy(alpha = 0.75f),
+                                tertiary.copy(alpha = 0.65f),
+                                primary.copy(alpha = 0.75f)
+                            )
+                        ),
+                        radius = r,
+                        style = Stroke(width = 3.dp.toPx())
+                    )
+                    if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                        drawCircle(
+                            color = surfaceColor.copy(alpha = 0.85f),
+                            radius = r - 2.dp.toPx()
+                        )
+                        // Subtle vinyl grooves
+                        for (g in 1..3) {
+                            val grooveR = r * (0.92f - g * 0.065f)
+                            drawCircle(
+                                color = onSurface.copy(alpha = 0.12f),
+                                radius = grooveR,
+                                style = Stroke(width = 1.dp.toPx())
+                            )
+                        }
+                    }
+                }
+
+                // Inner artwork circle
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize(if (style == AudioVisualizerStyle.VINYL_SPECTRUM) 0.74f else 0.90f)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!thumbnailUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = thumbnailUrl,
+                            contentDescription = title,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(surfaceColor.copy(alpha = if (isPlaying) 0.22f else 0.45f))
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = "Audio playback",
+                            tint = primary,
+                            modifier = Modifier.size(44.dp)
+                        )
+                    }
+
+                    // Center spindle ring / play-pause badge
+                    Surface(
+                        shape = CircleShape,
+                        color = surfaceColor.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .size(34.dp)
+                            .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause audio" else "Play audio",
+                                tint = primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Top Overlay Badges (Live Bitrate indicator + Style switcher)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = surfaceColor.copy(alpha = 0.78f),
+                    modifier = Modifier.border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(999.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isPlaying) extendedColors.offlineReady else extendedColors.scheduledAmber
+                                )
+                                .scale(if (isPlaying) 0.9f + 0.25f * sin(phase * 3f) else 1f)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isPlaying) "MP3 • $bitrateKbps kbps" else "PAUSED • $bitrateKbps kbps",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onSurface
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = {
+                        style = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                            AudioVisualizerStyle.AURORA_WAVE
+                        } else {
+                            AudioVisualizerStyle.VINYL_SPECTRUM
+                        }
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = surfaceColor.copy(alpha = 0.80f),
+                    modifier = Modifier
+                        .border(1.dp, primary.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                        .testTag("audio_visualizer_style_toggle")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "Switch visualizer style",
+                            tint = primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = style.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = onSurface
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MiniAudioEqualizer(
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val extendedColors = LocalExtendedColors.current
+    val primary = MaterialTheme.colorScheme.primary
+    val audioIndigo = extendedColors.audioIndigo
+    var phase by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        var lastMs = -1L
+        while (true) {
+            withInfiniteAnimationFrameMillis { frameMs ->
+                if (lastMs >= 0L) {
+                    val dtSec = ((frameMs - lastMs).coerceIn(0L, 64L)) / 1000f
+                    phase = (phase + dtSec * 3.0f) % (200f * PI.toFloat())
+                }
+                lastMs = frameMs
+            }
+        }
+    }
+
+    val energy by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0.22f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "mini_eq_energy"
+    )
+
+    Canvas(
+        modifier = modifier
+            .size(26.dp)
+            .testTag("mini_audio_equalizer")
+    ) {
+        val bars = 5
+        val gap = 2.dp.toPx()
+        val barWidth = ((size.width - gap * (bars - 1)) / bars).coerceAtLeast(1.5.dp.toPx())
+        val maxH = size.height
+        val brush = Brush.verticalGradient(listOf(primary, audioIndigo))
+
+        for (i in 0 until bars) {
+            val amp = computeSpectrumBarAmplitude(i * 2, bars * 2, phase, energy)
+            val barH = (maxH * amp).coerceAtLeast(3.dp.toPx())
+            val left = i * (barWidth + gap)
+            drawRoundRect(
+                brush = brush,
+                topLeft = Offset(left, maxH - barH),
+                size = Size(barWidth, barH),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+    }
+}

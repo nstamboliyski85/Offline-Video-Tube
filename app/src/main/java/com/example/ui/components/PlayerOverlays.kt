@@ -20,13 +20,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Forward10
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
@@ -108,7 +106,9 @@ fun MiniPlayerBar(
                         .background(MaterialTheme.colorScheme.primaryContainer),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (!item.thumbnailUrl.isNullOrBlank() && !playerState.isAudioOnlyMode) {
+                    if (playerState.isAudioOnlyMode) {
+                        MiniAudioEqualizer(isPlaying = playerState.isPlaying)
+                    } else if (!item.thumbnailUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = item.thumbnailUrl,
                             contentDescription = item.title,
@@ -117,7 +117,7 @@ fun MiniPlayerBar(
                         )
                     } else {
                         Icon(
-                            imageVector = if (playerState.isAudioOnlyMode) Icons.Rounded.GraphicEq else Icons.Rounded.Videocam,
+                            imageVector = Icons.Rounded.Videocam,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -296,45 +296,14 @@ fun FullOfflinePlayerScreen(
                     )
                 }
             } else {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth(0.84f)
-                        .aspectRatio(1f)
-                        .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.extraLarge),
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    tonalElevation = 4.dp
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (!item.thumbnailUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = item.thumbnailUrl,
-                                contentDescription = item.title,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background.copy(alpha = 0.45f))
-                            )
-                        }
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                            modifier = Modifier.size(84.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.GraphicEq,
-                                    contentDescription = "Audio playback",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(42.dp)
-                                )
-                            }
-                        }
-                    }
-                }
+                FullAudioVisualizerStage(
+                    title = item.title,
+                    thumbnailUrl = item.thumbnailUrl,
+                    bitrateKbps = item.audioBitrateKbps,
+                    isPlaying = playerState.isPlaying,
+                    playbackSpeed = playerState.playbackSpeed,
+                    onTogglePlayPause = onTogglePlayPause
+                )
             }
 
             Spacer(Modifier.height(24.dp))
