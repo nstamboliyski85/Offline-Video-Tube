@@ -132,6 +132,7 @@ fun WatchScreen(
     onNextSearchPage: () -> Unit = {},
     onPreviousSearchPage: () -> Unit = {},
     onGoToSearchPage: (Int) -> Unit = {},
+    onMainPlayerStartedPlaying: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -326,7 +327,9 @@ fun WatchScreen(
                     onCacheOnly = { onCacheOnlyClip(active) },
                     onCacheNow = { onCacheClip(active) },
                     onCancelCache = { onCancelCacheJob(active.id) },
-                    onShareOffline = onShareOffline
+                    onShareOffline = onShareOffline,
+                    pauseExternalNonce = watchState.pauseMainPlayerNonce,
+                    onMainPlayerStartedPlaying = onMainPlayerStartedPlaying
                 )
             }
         }

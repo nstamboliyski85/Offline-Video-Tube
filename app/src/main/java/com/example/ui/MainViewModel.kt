@@ -95,6 +95,7 @@ data class WatchUiState(
     val activeStreamRequiresSignIn: Boolean = false,
     val isYouTubeSignedIn: Boolean = false,
     val autoPlayRequestNonce: Long = 0L,
+    val pauseMainPlayerNonce: Long = 0L,
     val searchResults: List<YouTubeFeedClip> = emptyList(),
     val searchCurrentPage: Int = 1,
     val searchPageSize: Int = 10,
@@ -282,6 +283,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
     init {
+        viewModelScope.launch {
+            playbackController.pauseExternalPlayersNonce.collect { nonce ->
+                if (nonce > 0L) {
+                    _watchState.update {
+                        it.copy(
+                            pauseMainPlayerNonce = nonce,
+                            autoPlayRequestNonce = 0L
+                        )
+                    }
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { AppCache.getInstance(getApplication()) }
         }
@@ -634,7 +647,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onMainPlayerStartedPlaying() {
+        playbackController.pauseIfPlaying()
+    }
+
     fun watchClip(clip: YouTubeFeedClip) {
+        playbackController.pauseIfPlaying()
         streamResolveJob?.cancel()
         val sanitizedClip = if (!clip.youtubeVideoId.isNullOrBlank() &&
             clip.directStreamUrl?.contains("googlevideo.com", ignoreCase = true) == true
@@ -688,6 +706,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (signedIn && currentClip != null && !currentClip.youtubeVideoId.isNullOrBlank()) {
+            playbackController.pauseIfPlaying()
             val cleared = currentClip.copy(directStreamUrl = null)
             _watchState.update {
                 it.copy(

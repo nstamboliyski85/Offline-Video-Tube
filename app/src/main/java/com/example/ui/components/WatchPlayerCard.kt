@@ -6,6 +6,7 @@ import android.net.Uri
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -54,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,6 +72,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -118,6 +122,8 @@ fun WatchPlayerCard(
     onCacheNow: () -> Unit = {},
     onCancelCache: () -> Unit = {},
     onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
+    pauseExternalNonce: Long = 0L,
+    onMainPlayerStartedPlaying: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -145,10 +151,29 @@ fun WatchPlayerCard(
     var exoError by remember(clip.id, activeDirectStream, autoPlayNonce) { mutableStateOf(false) }
     var webError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
+    var pausedByOfflinePlayback by remember(clip.id) { mutableStateOf(false) }
+    var isWebViewPausedByOffline by remember(clip.id) { mutableStateOf(false) }
+    var lastHandledPauseNonce by remember(clip.id) { mutableLongStateOf(pauseExternalNonce) }
+    var activeInlinePlayer by remember(clip.id) { mutableStateOf<ExoPlayer?>(null) }
+    var activeWebView by remember(clip.id) { mutableStateOf<WebView?>(null) }
 
     LaunchedEffect(clip.id, autoPlayNonce) {
         if (autoPlayNonce > 0L && !isDownloaded) {
+            pausedByOfflinePlayback = false
+            isWebViewPausedByOffline = false
             playerStarted = true
+        }
+    }
+
+    LaunchedEffect(pauseExternalNonce) {
+        if (pauseExternalNonce > lastHandledPauseNonce) {
+            lastHandledPauseNonce = pauseExternalNonce
+            pausedByOfflinePlayback = true
+            activeInlinePlayer?.pause()
+            activeWebView?.let { wv ->
+                isWebViewPausedByOffline = true
+                pauseWebViewMedia(wv)
+            }
         }
     }
 
@@ -195,6 +220,9 @@ fun WatchPlayerCard(
                                     if (isDownloaded && savedEntity != null) {
                                         onPlayOffline(savedEntity)
                                     } else {
+                                        onMainPlayerStartedPlaying()
+                                        pausedByOfflinePlayback = false
+                                        isWebViewPausedByOffline = false
                                         playerStarted = true
                                         onRequestResolveStream()
                                     }
@@ -332,9 +360,24 @@ fun WatchPlayerCard(
                             ExoPlayer.Builder(context)
                                 .setMediaSourceFactory(DefaultMediaSourceFactory(cacheDataSourceFactory))
                                 .setLoadControl(loadControl)
+                                .setAudioAttributes(
+                                    AudioAttributes.Builder()
+                                        .setUsage(C.USAGE_MEDIA)
+                                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                                        .build(),
+                                    true
+                                )
+                                .setHandleAudioBecomingNoisy(true)
                                 .build()
                                 .apply {
                                     addListener(object : Player.Listener {
+                                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                                            if (isPlaying) {
+                                                pausedByOfflinePlayback = false
+                                                onMainPlayerStartedPlaying()
+                                            }
+                                        }
+
                                         override fun onPlayerError(error: PlaybackException) {
                                             exoError = true
                                         }
@@ -355,12 +398,12 @@ fun WatchPlayerCard(
                                     })
                                     setMediaItem(mediaItem)
                                     prepare()
-                                    playWhenReady = true
+                                    playWhenReady = !pausedByOfflinePlayback
                                 }
                         }
 
                         LaunchedEffect(inlinePlayer, autoPlayNonce) {
-                            if (autoPlayNonce > 0L) {
+                            if (autoPlayNonce > 0L && !pausedByOfflinePlayback) {
                                 if (inlinePlayer.playbackState == Player.STATE_ENDED) {
                                     inlinePlayer.seekTo(0L)
                                 }
@@ -381,7 +424,11 @@ fun WatchPlayerCard(
                         }
 
                         DisposableEffect(inlinePlayer) {
+                            activeInlinePlayer = inlinePlayer
                             onDispose {
+                                if (activeInlinePlayer === inlinePlayer) {
+                                    activeInlinePlayer = null
+                                }
                                 AppCache.notifyCacheChanged()
                                 inlinePlayer.release()
                             }
@@ -457,7 +504,12 @@ fun WatchPlayerCard(
                                         }
                                     }
                                     OutlinedButton(
-                                        onClick = { forceWebPlayer = true },
+                                        onClick = {
+                                            onMainPlayerStartedPlaying()
+                                            pausedByOfflinePlayback = false
+                                            isWebViewPausedByOffline = false
+                                            forceWebPlayer = true
+                                        },
                                         modifier = Modifier
                                             .height(48.dp)
                                             .testTag("watch_card_try_web_button")
@@ -513,6 +565,19 @@ fun WatchPlayerCard(
                                     settings.cacheMode = WebSettings.LOAD_DEFAULT
                                     settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
                                     webChromeClient = WebChromeClient()
+                                    addJavascriptInterface(
+                                        object {
+                                            @JavascriptInterface
+                                            fun onMediaPlay() {
+                                                post {
+                                                    pausedByOfflinePlayback = false
+                                                    isWebViewPausedByOffline = false
+                                                    onMainPlayerStartedPlaying()
+                                                }
+                                            }
+                                        },
+                                        "AndroidPlaybackBridge"
+                                    )
 
                                     val disableMseJs = """
                                         (function() {
@@ -525,6 +590,16 @@ fun WatchPlayerCard(
                                             try { window.MediaSource = undefined; } catch (e2) {}
                                           }
                                           try { window.ManagedMediaSource = undefined; } catch (e) {}
+                                        })();
+                                    """.trimIndent()
+
+                                    val hookPlayEventsJs = """
+                                        (function() {
+                                          if (window.__offlineYtPlayHooked) return;
+                                          window.__offlineYtPlayHooked = true;
+                                          document.addEventListener('play', function() {
+                                            try { AndroidPlaybackBridge.onMediaPlay(); } catch (e) {}
+                                          }, true);
                                         })();
                                     """.trimIndent()
 
@@ -572,6 +647,10 @@ fun WatchPlayerCard(
 
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
+                                            view?.evaluateJavascript(hookPlayEventsJs, null)
+                                            if (isWebViewPausedByOffline && view != null) {
+                                                pauseWebViewMedia(view)
+                                            }
                                             if (youtubeWatchUrl != null) {
                                                 view?.evaluateJavascript(disableMseJs, null)
                                                 view?.evaluateJavascript(
@@ -665,8 +744,13 @@ fun WatchPlayerCard(
                             }
                         } else {
                             DisposableEffect(webViewKey) {
+                                activeWebView = webView
                                 onDispose {
+                                    if (activeWebView === webView) {
+                                        activeWebView = null
+                                    }
                                     runCatching {
+                                        webView.removeJavascriptInterface("AndroidPlaybackBridge")
                                         webView.stopLoading()
                                         webView.onPause()
                                         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -676,10 +760,48 @@ fun WatchPlayerCard(
                                 }
                             }
 
-                            AndroidView(
-                                factory = { webView },
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                AndroidView(
+                                    factory = { webView },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (isWebViewPausedByOffline) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.78f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            modifier = Modifier.padding(16.dp)
+                                        ) {
+                                            Text(
+                                                text = "Paused while offline player is active",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Spacer(Modifier.height(10.dp))
+                                            Button(
+                                                onClick = {
+                                                    onMainPlayerStartedPlaying()
+                                                    pausedByOfflinePlayback = false
+                                                    isWebViewPausedByOffline = false
+                                                    resumeWebViewMedia(webView)
+                                                },
+                                                modifier = Modifier
+                                                    .height(48.dp)
+                                                    .testTag("watch_card_resume_web_button")
+                                            ) {
+                                                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Resume Here")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -727,6 +849,9 @@ fun WatchPlayerCard(
                                     }
                                     OutlinedButton(
                                         onClick = {
+                                            onMainPlayerStartedPlaying()
+                                            pausedByOfflinePlayback = false
+                                            isWebViewPausedByOffline = false
                                             exoError = false
                                             webError = false
                                             forceWebPlayer = false
@@ -986,5 +1111,49 @@ private fun QuickActionPill(
                 color = contentColor
             )
         }
+    }
+}
+
+private fun pauseWebViewMedia(webView: WebView) {
+    runCatching {
+        webView.evaluateJavascript(
+            """
+            (function(){
+              document.querySelectorAll('video,audio').forEach(function(m){ try{ m.pause(); }catch(e){} });
+              var iframes=document.querySelectorAll('iframe');
+              for(var i=0;i<iframes.length;i++){
+                try{
+                  iframes[i].contentWindow.postMessage('{"method":"pause"}','*');
+                  iframes[i].contentWindow.postMessage('{"event":"command","func":"pauseVideo","args":[]}','*');
+                  iframes[i].contentWindow.postMessage('pause','*');
+                }catch(e){}
+              }
+            })();
+            """.trimIndent(),
+            null
+        )
+        webView.onPause()
+    }
+}
+
+private fun resumeWebViewMedia(webView: WebView) {
+    runCatching {
+        webView.onResume()
+        webView.evaluateJavascript(
+            """
+            (function(){
+              document.querySelectorAll('video,audio').forEach(function(m){ try{ m.play(); }catch(e){} });
+              var iframes=document.querySelectorAll('iframe');
+              for(var i=0;i<iframes.length;i++){
+                try{
+                  iframes[i].contentWindow.postMessage('{"method":"play"}','*');
+                  iframes[i].contentWindow.postMessage('{"event":"command","func":"playVideo","args":[]}','*');
+                  iframes[i].contentWindow.postMessage('play','*');
+                }catch(e){}
+              }
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 }

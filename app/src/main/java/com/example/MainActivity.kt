@@ -456,7 +456,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     },
                                     onNextSearchPage = viewModel::nextSearchPage,
                                     onPreviousSearchPage = viewModel::previousSearchPage,
-                                    onGoToSearchPage = viewModel::goToSearchPage
+                                    onGoToSearchPage = viewModel::goToSearchPage,
+                                    onMainPlayerStartedPlaying = viewModel::onMainPlayerStartedPlaying
                                 )
                             }
 

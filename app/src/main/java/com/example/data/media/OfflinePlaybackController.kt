@@ -70,13 +70,28 @@ class OfflinePlaybackController(
     private val _state = MutableStateFlow(OfflinePlayerState())
     val state: StateFlow<OfflinePlayerState> = _state.asStateFlow()
 
+    private val _pauseExternalPlayersNonce = MutableStateFlow(0L)
+    val pauseExternalPlayersNonce: StateFlow<Long> = _pauseExternalPlayersNonce.asStateFlow()
+
     private var positionJob: Job? = null
     private var pendingPlayback: PendingQueuePlayback? = null
 
+    private fun requestPauseExternalPlayers() {
+        _pauseExternalPlayersNonce.update { it + 1L }
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val wasPlaying = _state.value.isPlaying
             _state.update { it.copy(isPlaying = isPlaying) }
-            if (isPlaying) startPositionPolling() else persistCurrentPosition()
+            if (isPlaying) {
+                if (!wasPlaying) {
+                    requestPauseExternalPlayers()
+                }
+                startPositionPolling()
+            } else {
+                persistCurrentPosition()
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -250,6 +265,8 @@ class OfflinePlaybackController(
             openFullPlayer = openFullPlayer
         )
 
+        requestPauseExternalPlayers()
+
         val player = _activePlayer.value
         if (player != null) {
             applyQueueToPlayer(player, pending)
@@ -293,11 +310,25 @@ class OfflinePlaybackController(
         }
     }
 
+    fun pauseIfPlaying() {
+        pendingPlayback = null
+        val player = _activePlayer.value
+        if (player != null && (player.isPlaying || player.playWhenReady)) {
+            player.pause()
+        }
+        if (_state.value.isPlaying) {
+            persistCurrentPosition()
+            positionJob?.cancel()
+            _state.update { it.copy(isPlaying = false) }
+        }
+    }
+
     fun togglePlayPause() {
         val player = _activePlayer.value ?: return
         if (player.isPlaying) {
             player.pause()
         } else {
+            requestPauseExternalPlayers()
             if (player.playbackState == Player.STATE_ENDED) {
                 player.seekTo(0L)
             } else if (player.playbackState == Player.STATE_IDLE) {
