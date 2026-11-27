@@ -25,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -57,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.local.AudioAnimationMode
 import com.example.ui.theme.LocalExtendedColors
 import kotlin.math.PI
 import kotlin.math.cos
@@ -94,6 +97,8 @@ fun FullAudioVisualizerStage(
     isPlaying: Boolean,
     playbackSpeed: Float,
     onTogglePlayPause: () -> Unit,
+    animationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
+    onAnimationModeChange: (AudioAnimationMode) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -105,12 +110,16 @@ fun FullAudioVisualizerStage(
     val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
     val onSurface = MaterialTheme.colorScheme.onSurface
 
+    val isVisualizerOff = animationMode == AudioAnimationMode.OFF
+    val isAnimationPaused = animationMode == AudioAnimationMode.PAUSED
+    val isActivelyAnimating = isPlaying && animationMode == AudioAnimationMode.ANIMATED
+
     var style by remember { mutableStateOf(AudioVisualizerStyle.VINYL_SPECTRUM) }
-    var phase by remember { mutableFloatStateOf(0f) }
+    var phase by remember { mutableFloatStateOf(0.8f) }
     var discRotationDeg by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(isPlaying, playbackSpeed) {
-        if (!isPlaying) return@LaunchedEffect
+    LaunchedEffect(isActivelyAnimating, playbackSpeed) {
+        if (!isActivelyAnimating) return@LaunchedEffect
         var lastFrameMs = -1L
         val speedFactor = playbackSpeed.coerceIn(0.5f, 2.5f)
         while (true) {
@@ -126,7 +135,12 @@ fun FullAudioVisualizerStage(
     }
 
     val energy by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0.16f,
+        targetValue = when {
+            isVisualizerOff -> 0f
+            !isPlaying -> 0.16f
+            isAnimationPaused -> 0.62f
+            else -> 1f
+        },
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessLow
@@ -143,7 +157,7 @@ fun FullAudioVisualizerStage(
         label = "disc_scale"
     )
 
-    val centerBeatScale = if (isPlaying) {
+    val centerBeatScale = if (isActivelyAnimating) {
         1f + 0.028f * sin(phase * 3.1f) * energy
     } else {
         1f
@@ -183,19 +197,51 @@ fun FullAudioVisualizerStage(
             val discFraction = 0.48f
             val discSize = maxWidth * discFraction
 
-            // Soft backdrop thumbnail tint
-            if (!thumbnailUrl.isNullOrBlank()) {
-                AsyncImage(
-                    model = thumbnailUrl,
-                    contentDescription = title,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(0.20f + 0.08f * energy),
-                    contentScale = ContentScale.Crop
-                )
-            }
+            if (isVisualizerOff) {
+                if (!thumbnailUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = thumbnailUrl,
+                        contentDescription = title,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(surfaceColor.copy(alpha = 0.42f))
+                    )
+                }
 
-            // Ambient gradient wash + drifting aurora glows + reactive Canvas
+                Surface(
+                    shape = CircleShape,
+                    color = surfaceColor.copy(alpha = 0.90f),
+                    modifier = Modifier
+                        .size(86.dp)
+                        .border(1.5.dp, primary.copy(alpha = 0.45f), CircleShape)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Headphones else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Audio playing" else "Play audio",
+                            tint = primary,
+                            modifier = Modifier.size(40.dp)
+                        )
+                    }
+                }
+            } else {
+                // Soft backdrop thumbnail tint
+                if (!thumbnailUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = thumbnailUrl,
+                        contentDescription = title,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(0.20f + 0.08f * energy),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+
+                // Ambient gradient wash + drifting aurora glows + reactive Canvas
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
@@ -398,105 +444,106 @@ fun FullAudioVisualizerStage(
                 }
             }
 
-            // Center Vinyl Disc (VINYL_SPECTRUM) or Floating Medallion (AURORA_WAVE)
-            val medallionModifier = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
-                Modifier
-                    .size(discSize)
-                    .scale(discScale * centerBeatScale)
-                    .graphicsLayer { rotationZ = discRotationDeg }
-            } else {
-                Modifier
-                    .size(discSize * 0.88f)
-                    .scale(discScale * centerBeatScale)
-                    .graphicsLayer { translationY = -18.dp.toPx() }
-            }
-
-            Box(
-                modifier = medallionModifier,
-                contentAlignment = Alignment.Center
-            ) {
-                // Vinyl grooves & luminous outer ring
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val r = size.minDimension / 2f
-                    drawCircle(
-                        brush = Brush.sweepGradient(
-                            colors = listOf(
-                                primary.copy(alpha = 0.75f),
-                                audioIndigo.copy(alpha = 0.75f),
-                                tertiary.copy(alpha = 0.65f),
-                                primary.copy(alpha = 0.75f)
-                            )
-                        ),
-                        radius = r,
-                        style = Stroke(width = 3.dp.toPx())
-                    )
-                    if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
-                        drawCircle(
-                            color = surfaceColor.copy(alpha = 0.85f),
-                            radius = r - 2.dp.toPx()
-                        )
-                        // Subtle vinyl grooves
-                        for (g in 1..3) {
-                            val grooveR = r * (0.92f - g * 0.065f)
-                            drawCircle(
-                                color = onSurface.copy(alpha = 0.12f),
-                                radius = grooveR,
-                                style = Stroke(width = 1.dp.toPx())
-                            )
-                        }
-                    }
+                // Center Vinyl Disc (VINYL_SPECTRUM) or Floating Medallion (AURORA_WAVE)
+                val medallionModifier = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                    Modifier
+                        .size(discSize)
+                        .scale(discScale * centerBeatScale)
+                        .graphicsLayer { rotationZ = discRotationDeg }
+                } else {
+                    Modifier
+                        .size(discSize * 0.88f)
+                        .scale(discScale * centerBeatScale)
+                        .graphicsLayer { translationY = -18.dp.toPx() }
                 }
 
-                // Inner artwork circle
                 Box(
-                    modifier = Modifier
-                        .fillMaxSize(if (style == AudioVisualizerStyle.VINYL_SPECTRUM) 0.74f else 0.90f)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    modifier = medallionModifier,
                     contentAlignment = Alignment.Center
                 ) {
-                    if (!thumbnailUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = thumbnailUrl,
-                            contentDescription = title,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop
+                    // Vinyl grooves & luminous outer ring
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val r = size.minDimension / 2f
+                        drawCircle(
+                            brush = Brush.sweepGradient(
+                                colors = listOf(
+                                    primary.copy(alpha = 0.75f),
+                                    audioIndigo.copy(alpha = 0.75f),
+                                    tertiary.copy(alpha = 0.65f),
+                                    primary.copy(alpha = 0.75f)
+                                )
+                            ),
+                            radius = r,
+                            style = Stroke(width = 3.dp.toPx())
                         )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(surfaceColor.copy(alpha = if (isPlaying) 0.22f else 0.45f))
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = "Audio playback",
-                            tint = primary,
-                            modifier = Modifier.size(44.dp)
-                        )
+                        if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                            drawCircle(
+                                color = surfaceColor.copy(alpha = 0.85f),
+                                radius = r - 2.dp.toPx()
+                            )
+                            // Subtle vinyl grooves
+                            for (g in 1..3) {
+                                val grooveR = r * (0.92f - g * 0.065f)
+                                drawCircle(
+                                    color = onSurface.copy(alpha = 0.12f),
+                                    radius = grooveR,
+                                    style = Stroke(width = 1.dp.toPx())
+                                )
+                            }
+                        }
                     }
 
-                    // Center spindle ring / play-pause badge
-                    Surface(
-                        shape = CircleShape,
-                        color = surfaceColor.copy(alpha = 0.88f),
+                    // Inner artwork circle
+                    Box(
                         modifier = Modifier
-                            .size(34.dp)
-                            .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
+                            .fillMaxSize(if (style == AudioVisualizerStyle.VINYL_SPECTRUM) 0.74f else 0.90f)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause audio" else "Play audio",
-                                tint = primary,
-                                modifier = Modifier.size(18.dp)
+                        if (!thumbnailUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = thumbnailUrl,
+                                contentDescription = title,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
                             )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(surfaceColor.copy(alpha = if (isPlaying) 0.22f else 0.45f))
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = "Audio playback",
+                                tint = primary,
+                                modifier = Modifier.size(44.dp)
+                            )
+                        }
+
+                        // Center spindle ring / play-pause badge
+                        Surface(
+                            shape = CircleShape,
+                            color = surfaceColor.copy(alpha = 0.88f),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (isPlaying) "Pause audio" else "Play audio",
+                                    tint = primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Top Overlay Badges (Live Bitrate indicator + Style switcher)
+            // Top Overlay Badges (Live Bitrate indicator + Style switcher / Enable FX)
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -521,7 +568,7 @@ fun FullAudioVisualizerStage(
                                 .background(
                                     if (isPlaying) extendedColors.offlineReady else extendedColors.scheduledAmber
                                 )
-                                .scale(if (isPlaying) 0.9f + 0.25f * sin(phase * 3f) else 1f)
+                                .scale(if (isActivelyAnimating) 0.9f + 0.25f * sin(phase * 3f) else 1f)
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
@@ -533,36 +580,134 @@ fun FullAudioVisualizerStage(
                     }
                 }
 
-                Surface(
-                    onClick = {
-                        style = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
-                            AudioVisualizerStyle.AURORA_WAVE
-                        } else {
-                            AudioVisualizerStyle.VINYL_SPECTRUM
-                        }
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    color = surfaceColor.copy(alpha = 0.80f),
-                    modifier = Modifier
-                        .border(1.dp, primary.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                        .testTag("audio_visualizer_style_toggle")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                if (isVisualizerOff) {
+                    Surface(
+                        onClick = { onAnimationModeChange(AudioAnimationMode.ANIMATED) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = surfaceColor.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .border(1.dp, primary.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .testTag("audio_visualizer_enable_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "Switch visualizer style",
-                            tint = primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = style.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = onSurface
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "Enable visualizer",
+                                tint = primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Enable FX",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = onSurface
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = {
+                            style = if (style == AudioVisualizerStyle.VINYL_SPECTRUM) {
+                                AudioVisualizerStyle.AURORA_WAVE
+                            } else {
+                                AudioVisualizerStyle.VINYL_SPECTRUM
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = surfaceColor.copy(alpha = 0.80f),
+                        modifier = Modifier
+                            .border(1.dp, primary.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .testTag("audio_visualizer_style_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "Switch visualizer style",
+                                tint = primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = style.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = onSurface
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom Overlay Animation Controls (Pause/Resume Animation & Turn Off)
+            if (!isVisualizerOff) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = {
+                            onAnimationModeChange(
+                                if (isAnimationPaused) AudioAnimationMode.ANIMATED else AudioAnimationMode.PAUSED
+                            )
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = surfaceColor.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(999.dp))
+                            .testTag("audio_visualizer_pause_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isAnimationPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = if (isAnimationPaused) "Resume animation" else "Pause animation",
+                                tint = primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (isAnimationPaused) "Resume FX" else "Pause FX",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = onSurface
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onAnimationModeChange(AudioAnimationMode.OFF) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = surfaceColor.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(999.dp))
+                            .testTag("audio_visualizer_off_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VisibilityOff,
+                                contentDescription = "Turn off animation",
+                                tint = extendedColors.mutedText,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Off",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = onSurface
+                            )
+                        }
                     }
                 }
             }

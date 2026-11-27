@@ -59,6 +59,7 @@ import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.MediaItemEntity
 import com.example.ui.theme.LocalExtendedColors
@@ -71,6 +72,7 @@ fun MiniPlayerBar(
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
     onClose: () -> Unit,
+    audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     modifier: Modifier = Modifier
 ) {
     val item = playerState.currentItem ?: return
@@ -107,7 +109,17 @@ fun MiniPlayerBar(
                     contentAlignment = Alignment.Center
                 ) {
                     if (playerState.isAudioOnlyMode) {
-                        MiniAudioEqualizer(isPlaying = playerState.isPlaying)
+                        if (audioAnimationMode == AudioAnimationMode.OFF) {
+                            Icon(
+                                imageVector = Icons.Rounded.Headphones,
+                                contentDescription = "Audio playback",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        } else {
+                            MiniAudioEqualizer(
+                                isPlaying = playerState.isPlaying && audioAnimationMode == AudioAnimationMode.ANIMATED
+                            )
+                        }
                     } else if (!item.thumbnailUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = item.thumbnailUrl,
@@ -200,7 +212,9 @@ fun FullOfflinePlayerScreen(
     onToggleRepeat: () -> Unit,
     onExportAudio: (MediaItemEntity) -> Unit,
     onExportVideo: (MediaItemEntity) -> Unit = {},
-    onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> }
+    onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
+    audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
+    onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {}
 ) {
     val item = playerState.currentItem ?: return
     val extendedColors = LocalExtendedColors.current
@@ -302,7 +316,9 @@ fun FullOfflinePlayerScreen(
                     bitrateKbps = item.audioBitrateKbps,
                     isPlaying = playerState.isPlaying,
                     playbackSpeed = playerState.playbackSpeed,
-                    onTogglePlayPause = onTogglePlayPause
+                    onTogglePlayPause = onTogglePlayPause,
+                    animationMode = audioAnimationMode,
+                    onAnimationModeChange = onAudioAnimationModeChange
                 )
             }
 

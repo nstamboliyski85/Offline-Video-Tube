@@ -122,6 +122,20 @@ class MainActivity : ComponentActivity() {
         handleIncomingShareIntent(intent)
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            viewModel.onAppBackgrounded()
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations) {
+            viewModel.onAppExiting()
+        }
+        super.onDestroy()
+    }
+
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -251,7 +265,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 onExpand = { viewModel.playbackController.setFullPlayerOpen(true) },
                                 onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                                 onNext = { viewModel.playbackController.skipNext() },
-                                onClose = { viewModel.playbackController.stopAndClear() }
+                                onClose = { viewModel.playbackController.stopAndClear() },
+                                audioAnimationMode = settings.audioAnimationMode
                             )
                         }
                         NavigationBar(
@@ -608,6 +623,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                             onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                             onNext = { viewModel.playbackController.skipNext() },
                             onClose = { viewModel.playbackController.stopAndClear() },
+                            audioAnimationMode = settings.audioAnimationMode,
                             modifier = Modifier.widthIn(max = 840.dp)
                         )
                     }
@@ -650,7 +666,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 onToggleRepeat = { viewModel.playbackController.toggleRepeat() },
                 onExportAudio = viewModel::exportAudioToDeviceMusic,
                 onExportVideo = viewModel::exportVideoToDeviceMovies,
-                onShareItem = viewModel::shareMediaItem
+                onShareItem = viewModel::shareMediaItem,
+                audioAnimationMode = settings.audioAnimationMode,
+                onAudioAnimationModeChange = viewModel::setAudioAnimationMode
             )
         }
     }
@@ -684,7 +702,9 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onDismiss = { showSettingsSheet = false },
             onThemeSelect = viewModel::setThemePreference,
             onAudioBitrateSelect = viewModel::setAudioQualityKbps,
-            onAutoExtractAudioChange = viewModel::setAutoExtractAudio
+            onAutoExtractAudioChange = viewModel::setAutoExtractAudio,
+            onAudioAnimationModeSelect = viewModel::setAudioAnimationMode,
+            onBackgroundPlaybackChange = viewModel::setBackgroundPlaybackEnabled
         )
     }
 

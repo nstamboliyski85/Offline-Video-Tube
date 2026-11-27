@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
@@ -87,6 +88,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import com.example.data.local.AudioAnimationMode
 import com.example.data.local.UserSettings
 import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
@@ -559,7 +561,9 @@ fun SettingsSheet(
     onDismiss: () -> Unit,
     onThemeSelect: (ThemePreference) -> Unit,
     onAudioBitrateSelect: (Int) -> Unit,
-    onAutoExtractAudioChange: (Boolean) -> Unit
+    onAutoExtractAudioChange: (Boolean) -> Unit,
+    onAudioAnimationModeSelect: (AudioAnimationMode) -> Unit,
+    onBackgroundPlaybackChange: (Boolean) -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
 
@@ -567,6 +571,8 @@ fun SettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
@@ -597,6 +603,25 @@ fun SettingsSheet(
             }
 
             Spacer(Modifier.height(16.dp))
+            Text("Audio Playback Animation", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Show live animated visualizer, freeze it in place, or display clean static artwork",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AudioAnimationMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = settings.audioAnimationMode == mode,
+                        onClick = { onAudioAnimationModeSelect(mode) },
+                        label = { Text(mode.label) },
+                        modifier = Modifier.testTag("settings_audio_anim_${mode.name.lowercase()}")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
             Text("MP3 Audio Quality", style = MaterialTheme.typography.titleSmall)
             Text(
                 text = "High-quality MP3 audio (up to 320 kbps) for listening on the go",
@@ -618,6 +643,18 @@ fun SettingsSheet(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = extendedColors.subtleBorder)
             Spacer(Modifier.height(12.dp))
+
+            SettingSwitchRow(
+                title = "Background Playback",
+                subtitle = if (settings.backgroundPlaybackEnabled) {
+                    "Keep audio and offline media playing after leaving the app"
+                } else {
+                    "Stop playing automatically when you exit or leave the app"
+                },
+                checked = settings.backgroundPlaybackEnabled,
+                onCheckedChange = onBackgroundPlaybackChange,
+                testTag = "settings_background_play"
+            )
 
             SettingSwitchRow(
                 title = "Auto-Extract MP3 on Save",

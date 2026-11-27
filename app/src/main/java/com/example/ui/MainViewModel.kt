@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
+import com.example.data.local.AudioAnimationMode
 import com.example.data.local.MediaRepository
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.UserSettings
@@ -152,7 +153,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playerState: StateFlow<OfflinePlayerState> = playbackController.state
 
     val userSettings: StateFlow<UserSettings> = prefsRepository.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
 
     val allMedia: StateFlow<List<MediaItemEntity>> = repository.allMedia
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -288,7 +289,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (nonce > 0L) {
                     _watchState.update {
                         it.copy(
-                            pauseMainPlayerNonce = nonce,
+                            pauseMainPlayerNonce = it.pauseMainPlayerNonce + 1L,
                             autoPlayRequestNonce = 0L
                         )
                     }
@@ -1485,6 +1486,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoExtractAudio(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setAutoExtractAudio(enabled) }
+    }
+
+    fun setAudioAnimationMode(mode: AudioAnimationMode) {
+        viewModelScope.launch { prefsRepository.setAudioAnimationMode(mode) }
+    }
+
+    fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setBackgroundPlaybackEnabled(enabled) }
+    }
+
+    fun onAppBackgrounded() {
+        if (!userSettings.value.backgroundPlaybackEnabled) {
+            playbackController.pauseIfPlaying()
+            _watchState.update {
+                it.copy(
+                    pauseMainPlayerNonce = it.pauseMainPlayerNonce + 1L,
+                    autoPlayRequestNonce = 0L
+                )
+            }
+        }
+    }
+
+    fun onAppExiting() {
+        if (!userSettings.value.backgroundPlaybackEnabled) {
+            playbackController.stopAndClear()
+            _watchState.update {
+                it.copy(
+                    pauseMainPlayerNonce = it.pauseMainPlayerNonce + 1L,
+                    autoPlayRequestNonce = 0L
+                )
+            }
+        }
     }
 
     override fun onCleared() {

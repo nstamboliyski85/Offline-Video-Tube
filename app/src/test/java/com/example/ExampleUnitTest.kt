@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.data.local.AudioAnimationMode
+import com.example.data.local.UserSettings
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.CacheSpanRecord
@@ -559,5 +561,13 @@ class ExampleUnitTest {
         assertTrue(activeAmps.average() > pausedAmps.average())
         assertTrue(activeAmps.distinct().size > 5)
         assertFalse(activeAmps == shiftedPhaseAmps)
+    }
+
+    @Test
+    fun userSettings_defaultsDisableBackgroundPlaybackAndEnableAudioAnimation() {
+        val defaults = UserSettings()
+        assertFalse(defaults.backgroundPlaybackEnabled)
+        assertEquals(AudioAnimationMode.ANIMATED, defaults.audioAnimationMode)
+        assertEquals(listOf("Animated", "Paused", "Off"), AudioAnimationMode.entries.map { it.label })
     }
 }

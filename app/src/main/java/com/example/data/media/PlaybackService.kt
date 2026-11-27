@@ -16,13 +16,27 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
+import com.example.data.local.UserPreferencesRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile
+    private var backgroundPlaybackEnabled: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
+        serviceScope.launch {
+            UserPreferencesRepository(applicationContext).settingsFlow.collect { settings ->
+                backgroundPlaybackEnabled = settings.backgroundPlaybackEnabled
+            }
+        }
         val cookieHeader = runCatching {
             val manager = CookieManager.getInstance()
             manager.getCookie("https://www.youtube.com") ?: manager.getCookie("https://m.youtube.com")
@@ -83,16 +97,20 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
-        if (player == null ||
+        if (!backgroundPlaybackEnabled ||
+            player == null ||
             !player.playWhenReady ||
             player.mediaItemCount == 0 ||
             player.playbackState == Player.STATE_ENDED
         ) {
+            player?.pause()
+            player?.stop()
             stopSelf()
         }
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         mediaSession?.run {
             player.release()
             release()
