@@ -544,6 +544,11 @@ class OfflinePlaybackController(
         scope.launch(Dispatchers.IO) { onPersistPosition(itemId, pos) }
     }
 
+    fun setPlayerVolume(volume: Float) {
+        val safeVol = volume.coerceIn(0f, 1f)
+        _activePlayer.value?.volume = safeVol
+    }
+
     fun release() {
         positionJob?.cancel()
         _activePlayer.value?.removeListener(playerListener)

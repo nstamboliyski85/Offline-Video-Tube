@@ -32,7 +32,9 @@ import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
 import com.example.data.remote.sanitizeCapturedStreamUrl
+import com.example.data.media.EqualizerPresets
 import com.example.ui.components.AudioVisualizerStyle
+import com.example.ui.components.VinylTurntableTheme
 import com.example.ui.components.computeSpectrumBarAmplitude
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
@@ -567,9 +569,12 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun userSettings_defaultsDisableBackgroundPlaybackAndEnableAudioAnimation() {
+    fun userSettings_defaultsEnableKeepAwakeBackgroundPlaybackAndAudioAnimation() {
         val defaults = UserSettings()
-        assertFalse(defaults.backgroundPlaybackEnabled)
+        assertTrue(defaults.backgroundPlaybackEnabled)
+        assertTrue(defaults.keepScreenAwakeDuringPlayback)
+        assertTrue(defaults.sleepTimerFadeOut)
+        assertEquals("classic_obsidian", defaults.vinylTurntableTheme)
         assertEquals(AudioAnimationMode.ANIMATED, defaults.audioAnimationMode)
         assertEquals(listOf("Animated", "Paused", "Off"), AudioAnimationMode.entries.map { it.label })
     }
@@ -619,5 +624,19 @@ class ExampleUnitTest {
 
         val settings = UserSettings()
         assertEquals("Vinyl Video", settings.audioVisualizerStyle)
+    }
+
+    @Test
+    fun equalizerPresets_and_vinylTurntableThemes_resolveValidConfigs() {
+        val bassBoost = EqualizerPresets.getByName("Bass Boost")
+        assertEquals("Bass Boost", bassBoost.name)
+        assertEquals(5, bassBoost.bandLevels.size)
+        assertTrue(bassBoost.bassBoost > 0)
+        assertEquals("Flat", EqualizerPresets.getByName("nonexistent").name)
+
+        assertEquals(VinylTurntableTheme.CLASSIC_OBSIDIAN, VinylTurntableTheme.fromId(null))
+        assertEquals(VinylTurntableTheme.CYBERPUNK_NEON, VinylTurntableTheme.fromId("cyberpunk_neon"))
+        assertEquals(VinylTurntableTheme.RUBY_CHERRY, VinylTurntableTheme.fromId("RUBY_CHERRY"))
+        assertEquals(5, VinylTurntableTheme.entries.size)
     }
 }

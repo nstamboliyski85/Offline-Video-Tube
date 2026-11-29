@@ -27,16 +27,22 @@ import kotlinx.coroutines.launch
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val equalizerManager = AppEqualizerManager()
     @Volatile
-    private var backgroundPlaybackEnabled: Boolean = false
+    private var backgroundPlaybackEnabled: Boolean = true
+    @Volatile
+    private var lastEqEnabled: Boolean = false
+    @Volatile
+    private var lastEqBands: List<Int> = listOf(0, 0, 0, 0, 0)
+    @Volatile
+    private var lastBassBoost: Int = 0
+    @Volatile
+    private var lastVirtualizer: Int = 0
+    @Volatile
+    private var activeExoPlayer: ExoPlayer? = null
 
     override fun onCreate() {
         super.onCreate()
-        serviceScope.launch {
-            UserPreferencesRepository(applicationContext).settingsFlow.collect { settings ->
-                backgroundPlaybackEnabled = settings.backgroundPlaybackEnabled
-            }
-        }
         val cookieHeader = runCatching {
             val manager = CookieManager.getInstance()
             manager.getCookie("https://www.youtube.com") ?: manager.getCookie("https://m.youtube.com")
@@ -76,7 +82,41 @@ class PlaybackService : MediaSessionService() {
                 true
             )
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
+        activeExoPlayer = player
+
+        player.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                equalizerManager.attachSession(
+                    sessionId = audioSessionId,
+                    enabled = lastEqEnabled,
+                    bands = lastEqBands,
+                    bassBoostStrength = lastBassBoost,
+                    virtualizerStrength = lastVirtualizer
+                )
+            }
+        })
+
+        serviceScope.launch {
+            UserPreferencesRepository(applicationContext).settingsFlow.collect { settings ->
+                backgroundPlaybackEnabled = settings.backgroundPlaybackEnabled
+                lastEqEnabled = settings.equalizerEnabled
+                lastEqBands = settings.equalizerBands
+                lastBassBoost = settings.bassBoostStrength
+                lastVirtualizer = settings.virtualizerStrength
+                val sessionId = activeExoPlayer?.audioSessionId ?: 0
+                if (sessionId > 0) {
+                    equalizerManager.attachSession(
+                        sessionId = sessionId,
+                        enabled = settings.equalizerEnabled,
+                        bands = settings.equalizerBands,
+                        bassBoostStrength = settings.bassBoostStrength,
+                        virtualizerStrength = settings.virtualizerStrength
+                    )
+                }
+            }
+        }
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -110,6 +150,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        equalizerManager.release()
+        activeExoPlayer = null
         serviceScope.cancel()
         mediaSession?.run {
             player.release()

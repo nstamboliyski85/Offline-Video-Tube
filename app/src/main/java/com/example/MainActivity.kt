@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,7 +60,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +71,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -77,11 +82,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.MainViewModel
+import com.example.ui.components.EqualizerSheet
 import com.example.ui.components.FullOfflinePlayerScreen
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.PasteExternalUrlSheet
+import com.example.data.media.sanitizeMediaFileName
 import com.example.ui.components.SettingsSheet
+import com.example.ui.components.SleepTimerSheet
+import com.example.ui.components.StorageLocationSheet
 import com.example.ui.components.YouTubeSignInDialog
 import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
@@ -89,9 +98,12 @@ import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.CachedScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.WatchScreen
-import com.example.ui.theme.OfflineYouTubeTheme
+import com.example.ui.theme.OfflineVideoTubeTheme
 import com.example.ui.theme.ThemePreference
 import kotlinx.serialization.Serializable
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Serializable
 data object WatchRoute
@@ -117,7 +129,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by viewModel.userSettings.collectAsStateWithLifecycle()
 
-            OfflineYouTubeTheme(themePreference = settings.themePreference) {
+            OfflineVideoTubeTheme(themePreference = settings.themePreference) {
                 OfflineYouTubeApp(viewModel = viewModel)
             }
         }
@@ -159,9 +171,12 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSleepTimerSheet by remember { mutableStateOf(false) }
+    var showEqualizerSheet by remember { mutableStateOf(false) }
     var showYouTubeSignInDialog by remember { mutableStateOf(false) }
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
+    val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val watchState by viewModel.watchState.collectAsStateWithLifecycle()
     val externalUrlSheetState by viewModel.externalUrlSheetState.collectAsStateWithLifecycle()
     val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
@@ -194,6 +209,56 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let { viewModel.importLocalMedia(it) }
+    }
+
+    val storageLocationPromptClip by viewModel.storageLocationPromptClip.collectAsStateWithLifecycle()
+    val pendingCustomPickerClip by viewModel.pendingCustomPickerClip.collectAsStateWithLifecycle()
+
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/*")
+    ) { uri ->
+        val clip = pendingCustomPickerClip
+        if (uri != null && clip != null) {
+            viewModel.saveClipToCustomUri(clip, uri)
+        } else {
+            viewModel.clearPendingCustomPickerClip()
+        }
+    }
+
+    LaunchedEffect(pendingCustomPickerClip) {
+        val clip = pendingCustomPickerClip ?: return@LaunchedEffect
+        val isAudio = clip.platformName.contains("Audio", ignoreCase = true)
+        val ext = if (isAudio) "mp3" else "mp4"
+        val filename = "${sanitizeMediaFileName(clip.title, clip.id)}.$ext"
+        createDocumentLauncher.launch(filename)
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        uri?.let(viewModel::saveAppSettingsBackupToUri)
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let(viewModel::importAppSettingsBackupFromUri)
+    }
+
+    val view = LocalView.current
+    val activity = LocalContext.current as? ComponentActivity
+    val shouldKeepAwake = settings.keepScreenAwakeDuringPlayback
+    DisposableEffect(shouldKeepAwake) {
+        view.keepScreenOn = shouldKeepAwake
+        if (shouldKeepAwake) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            view.keepScreenOn = false
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -234,6 +299,26 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                         titleContentColor = MaterialTheme.colorScheme.onBackground
                     ),
                     actions = {
+                        IconButton(
+                            onClick = { showEqualizerSheet = true },
+                            modifier = Modifier.testTag("top_equalizer_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Equalizer,
+                                contentDescription = "Audio Equalizer",
+                                tint = if (settings.equalizerEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(
+                            onClick = { showSleepTimerSheet = true },
+                            modifier = Modifier.testTag("top_sleep_timer_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bedtime,
+                                contentDescription = "Sleep Timer",
+                                tint = if (sleepTimerState.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                         IconButton(
                             onClick = { viewModel.openPasteExternalUrlSheet() },
                             modifier = Modifier.testTag("top_paste_url_button")
@@ -480,7 +565,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onGoToSearchPage = viewModel::goToSearchPage,
                                     onMainPlayerStartedPlaying = viewModel::onMainPlayerStartedPlaying,
                                     onRemoveRecentSearch = viewModel::removeRecentSearch,
-                                    onClearRecentSearches = viewModel::clearRecentSearches
+                                    onClearRecentSearches = viewModel::clearRecentSearches,
+                                    keepScreenAwake = settings.keepScreenAwakeDuringPlayback
                                 )
                             }
 
@@ -671,7 +757,13 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 audioAnimationMode = settings.audioAnimationMode,
                 onAudioAnimationModeChange = viewModel::setAudioAnimationMode,
                 audioVisualizerStyle = settings.audioVisualizerStyle,
-                onAudioVisualizerStyleChange = viewModel::setAudioVisualizerStyle
+                onAudioVisualizerStyleChange = viewModel::setAudioVisualizerStyle,
+                turntableThemeId = settings.vinylTurntableTheme,
+                onTurntableThemeChange = viewModel::setVinylTurntableTheme,
+                sleepTimerState = sleepTimerState,
+                equalizerEnabled = settings.equalizerEnabled,
+                onOpenSleepTimer = { showSleepTimerSheet = true },
+                onOpenEqualizer = { showEqualizerSheet = true }
             )
         }
     }
@@ -706,19 +798,72 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     if (showSettingsSheet) {
         SettingsSheet(
             settings = settings,
+            sleepTimerState = sleepTimerState,
             onDismiss = { showSettingsSheet = false },
             onThemeSelect = viewModel::setThemePreference,
             onAudioBitrateSelect = viewModel::setAudioQualityKbps,
             onAutoExtractAudioChange = viewModel::setAutoExtractAudio,
             onAudioAnimationModeSelect = viewModel::setAudioAnimationMode,
             onBackgroundPlaybackChange = viewModel::setBackgroundPlaybackEnabled,
+            onKeepScreenAwakeChange = viewModel::setKeepScreenAwakeDuringPlayback,
             onAudioVisualizerStyleSelect = viewModel::setAudioVisualizerStyle,
-            onExportBackup = {
+            onVinylTurntableThemeSelect = viewModel::setVinylTurntableTheme,
+            onDefaultStorageDestinationSelect = viewModel::setDefaultStorageDestination,
+            onAskStorageLocationBeforeDownloadChange = viewModel::setAskStorageLocationBeforeDownload,
+            onOpenSleepTimer = {
+                showSettingsSheet = false
+                showSleepTimerSheet = true
+            },
+            onOpenEqualizer = {
+                showSettingsSheet = false
+                showEqualizerSheet = true
+            },
+            onExportBackupToFile = {
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                exportBackupLauncher.launch("OfflineVideoTube_Backup_$stamp.json")
+            },
+            onImportBackupFromFile = {
+                importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+            },
+            onExportBackupJsonDialog = {
                 exportBackupJsonText = viewModel.exportAppSettingsJson()
             },
-            onImportBackupClick = {
-                showSettingsSheet = false
+            onImportBackupJsonDialog = {
                 showImportBackupDialog = true
+            }
+        )
+    }
+
+    if (showSleepTimerSheet) {
+        SleepTimerSheet(
+            sleepTimerState = sleepTimerState,
+            fadeOutEnabled = settings.sleepTimerFadeOut,
+            onFadeOutChange = viewModel::setSleepTimerFadeOut,
+            onStartTimer = viewModel::startSleepTimer,
+            onCancelTimer = viewModel::cancelSleepTimer,
+            onDismiss = { showSleepTimerSheet = false }
+        )
+    }
+
+    if (showEqualizerSheet) {
+        EqualizerSheet(
+            settings = settings,
+            onToggleEnabled = viewModel::setEqualizerEnabled,
+            onSelectPreset = viewModel::applyEqualizerPreset,
+            onBandChange = viewModel::setEqualizerBandLevel,
+            onBassBoostChange = viewModel::setBassBoostStrength,
+            onVirtualizerChange = viewModel::setVirtualizerStrength,
+            onDismiss = { showEqualizerSheet = false }
+        )
+    }
+
+    storageLocationPromptClip?.let { clip ->
+        StorageLocationSheet(
+            clip = clip,
+            defaultDestination = settings.defaultStorageDestination,
+            onDismiss = viewModel::dismissStorageLocationPrompt,
+            onConfirm = { destination, rememberChoice ->
+                viewModel.onStorageDestinationChosen(clip, destination, rememberChoice)
             }
         )
     }

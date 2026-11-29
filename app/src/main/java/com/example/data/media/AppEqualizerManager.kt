@@ -1,0 +1,142 @@
+package com.example.data.media
+
+import android.media.audiofx.BassBoost
+import android.media.audiofx.Equalizer
+import android.media.audiofx.Virtualizer
+import android.util.Log
+
+data class EqualizerPreset(
+    val name: String,
+    val bandLevels: List<Int>, // in dB: -12 to +12
+    val bassBoost: Int, // 0 to 1000
+    val virtualizer: Int // 0 to 1000
+)
+
+object EqualizerPresets {
+    val PRESETS = listOf(
+        EqualizerPreset("Flat", listOf(0, 0, 0, 0, 0), bassBoost = 0, virtualizer = 0),
+        EqualizerPreset("Bass Boost", listOf(7, 4, 0, -1, 1), bassBoost = 700, virtualizer = 200),
+        EqualizerPreset("Vocal Clarity", listOf(-2, 1, 5, 4, 1), bassBoost = 0, virtualizer = 300),
+        EqualizerPreset("Acoustic", listOf(4, 3, 1, 3, 4), bassBoost = 250, virtualizer = 350),
+        EqualizerPreset("Dance", listOf(6, 3, -1, 3, 5), bassBoost = 600, virtualizer = 400),
+        EqualizerPreset("Rock", listOf(5, 3, -1, 3, 6), bassBoost = 400, virtualizer = 300)
+    )
+
+    fun getByName(name: String): EqualizerPreset =
+        PRESETS.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: PRESETS.first()
+}
+
+class AppEqualizerManager {
+    private var equalizer: Equalizer? = null
+    private var bassBoost: BassBoost? = null
+    private var virtualizer: Virtualizer? = null
+    private var currentSessionId: Int = 0
+
+    fun attachSession(
+        sessionId: Int,
+        enabled: Boolean,
+        bands: List<Int>,
+        bassBoostStrength: Int,
+        virtualizerStrength: Int
+    ) {
+        if (sessionId <= 0) return
+        if (sessionId == currentSessionId && equalizer != null) {
+            updateSettings(enabled, bands, bassBoostStrength, virtualizerStrength)
+            return
+        }
+        release()
+        currentSessionId = sessionId
+        try {
+            equalizer = Equalizer(0, sessionId).apply {
+                this.enabled = enabled
+            }
+            bassBoost = BassBoost(0, sessionId).apply {
+                this.enabled = enabled
+            }
+            virtualizer = Virtualizer(0, sessionId).apply {
+                this.enabled = enabled
+            }
+            if (enabled) {
+                applyBands(bands)
+                applyBassBoost(bassBoostStrength)
+                applyVirtualizer(virtualizerStrength)
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Audiofx not supported on this session: ${e.message}")
+        }
+    }
+
+    fun updateSettings(
+        enabled: Boolean,
+        bands: List<Int>,
+        bassBoostStrength: Int,
+        virtualizerStrength: Int
+    ) {
+        try {
+            equalizer?.enabled = enabled
+            bassBoost?.enabled = enabled
+            virtualizer?.enabled = enabled
+            if (enabled) {
+                applyBands(bands)
+                applyBassBoost(bassBoostStrength)
+                applyVirtualizer(virtualizerStrength)
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Error updating equalizer: ${e.message}")
+        }
+    }
+
+    private fun applyBands(bands: List<Int>) {
+        val eq = equalizer ?: return
+        try {
+            val numBands = eq.numberOfBands.toInt()
+            val minLevel = eq.bandLevelRange?.getOrNull(0) ?: -1500
+            val maxLevel = eq.bandLevelRange?.getOrNull(1) ?: 1500
+            for (i in 0 until minOf(numBands, bands.size)) {
+                val mB = (bands[i] * 100).toShort().coerceIn(minLevel, maxLevel)
+                eq.setBandLevel(i.toShort(), mB)
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Error applying bands: ${e.message}")
+        }
+    }
+
+    private fun applyBassBoost(strength: Int) {
+        try {
+            bassBoost?.let {
+                if (it.strengthSupported) {
+                    it.setStrength(strength.toShort().coerceIn(0, 1000))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Error applying bass boost: ${e.message}")
+        }
+    }
+
+    private fun applyVirtualizer(strength: Int) {
+        try {
+            virtualizer?.let {
+                if (it.strengthSupported) {
+                    it.setStrength(strength.toShort().coerceIn(0, 1000))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Error applying virtualizer: ${e.message}")
+        }
+    }
+
+    fun release() {
+        try {
+            equalizer?.release()
+            bassBoost?.release()
+            virtualizer?.release()
+        } catch (e: Exception) {
+            // ignore
+        } finally {
+            equalizer = null
+            bassBoost = null
+            virtualizer = null
+            currentSessionId = 0
+        }
+    }
+}

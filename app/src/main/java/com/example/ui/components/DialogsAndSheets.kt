@@ -55,6 +55,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -88,15 +89,28 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Equalizer
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import com.example.data.local.AudioAnimationMode
+import com.example.data.local.StorageDestination
 import com.example.data.local.UserSettings
+import com.example.data.media.EqualizerPresets
 import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
+import com.example.data.model.YouTubeFeedClip
 import com.example.ui.ExternalUrlSheetState
+import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.theme.ThemePreference
+import kotlin.math.roundToInt
 
 val FOLDER_ICON_OPTIONS: List<Pair<String, String>> = listOf(
     "folder" to "Folder",
@@ -558,15 +572,24 @@ fun AddClipsToContainerSheet(
 @Composable
 fun SettingsSheet(
     settings: UserSettings,
+    sleepTimerState: SleepTimerState = SleepTimerState(),
     onDismiss: () -> Unit,
     onThemeSelect: (ThemePreference) -> Unit,
     onAudioBitrateSelect: (Int) -> Unit,
     onAutoExtractAudioChange: (Boolean) -> Unit,
     onAudioAnimationModeSelect: (AudioAnimationMode) -> Unit,
     onBackgroundPlaybackChange: (Boolean) -> Unit,
+    onKeepScreenAwakeChange: (Boolean) -> Unit = {},
     onAudioVisualizerStyleSelect: (String) -> Unit = {},
-    onExportBackup: () -> Unit = {},
-    onImportBackupClick: () -> Unit = {}
+    onVinylTurntableThemeSelect: (String) -> Unit = {},
+    onDefaultStorageDestinationSelect: (StorageDestination) -> Unit = {},
+    onAskStorageLocationBeforeDownloadChange: (Boolean) -> Unit = {},
+    onOpenSleepTimer: () -> Unit = {},
+    onOpenEqualizer: () -> Unit = {},
+    onExportBackupToFile: () -> Unit = {},
+    onImportBackupFromFile: () -> Unit = {},
+    onExportBackupJsonDialog: () -> Unit = {},
+    onImportBackupJsonDialog: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
 
@@ -666,13 +689,112 @@ fun SettingsSheet(
             }
 
             Spacer(Modifier.height(16.dp))
+            Text("Vinyl Turntable Theme", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Customize the rotating disc finish and accent glow",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                VinylTurntableTheme.entries.forEach { discTheme ->
+                    FilterChip(
+                        selected = settings.vinylTurntableTheme.equals(discTheme.id, ignoreCase = true),
+                        onClick = { onVinylTurntableThemeSelect(discTheme.id) },
+                        label = { Text(discTheme.displayName) },
+                        modifier = Modifier.testTag("settings_turntable_${discTheme.id}")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text("Audio Tools", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenEqualizer,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_open_equalizer")
+                ) {
+                    Icon(Icons.Rounded.Equalizer, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (settings.equalizerEnabled) "EQ: ${settings.equalizerPreset}" else "Equalizer")
+                }
+                OutlinedButton(
+                    onClick = onOpenSleepTimer,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_open_sleep_timer")
+                ) {
+                    Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (sleepTimerState.isActive) {
+                            val mins = (sleepTimerState.remainingSeconds / 60).coerceAtLeast(1)
+                            "Timer: ${mins}m"
+                        } else {
+                            "Sleep Timer"
+                        }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+
+            Text("Download Storage Destination", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Default device storage path for offline videos and extracted audio",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                StorageDestination.entries.forEach { dest ->
+                    FilterChip(
+                        selected = settings.defaultStorageDestination == dest,
+                        onClick = { onDefaultStorageDestinationSelect(dest) },
+                        label = { Text(dest.label) },
+                        modifier = Modifier.testTag("settings_storage_${dest.id}")
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            SettingSwitchRow(
+                title = "Ask Storage Path Before Download",
+                subtitle = "Prompt to select destination folder whenever saving a cached clip",
+                checked = settings.askStorageLocationBeforeDownload,
+                onCheckedChange = onAskStorageLocationBeforeDownloadChange,
+                testTag = "settings_ask_storage_location"
+            )
+
+            Spacer(Modifier.height(12.dp))
             HorizontalDivider(color = extendedColors.subtleBorder)
             Spacer(Modifier.height(12.dp))
 
             SettingSwitchRow(
+                title = "Keep Screen Awake During Playback",
+                subtitle = "Prevent the phone display from turning off while playing video or audio",
+                checked = settings.keepScreenAwakeDuringPlayback,
+                onCheckedChange = onKeepScreenAwakeChange,
+                testTag = "settings_keep_screen_awake"
+            )
+
+            SettingSwitchRow(
                 title = "Background Playback",
                 subtitle = if (settings.backgroundPlaybackEnabled) {
-                    "Keep audio and offline media playing after leaving the app"
+                    "Keep audio and offline media playing after leaving the app or locking screen"
                 } else {
                     "Stop playing automatically when you exit or leave the app"
                 },
@@ -694,28 +816,465 @@ fun SettingsSheet(
             Spacer(Modifier.height(12.dp))
             Text("Backup & Restore (Settings & Profile)", style = MaterialTheme.typography.titleSmall)
             Text(
-                text = "Export app settings, preferences, search history, and YouTube sign-in profile cookies to JSON so you can restore them after reinstalling.",
+                text = "Save your app settings, equalizer presets, search history, and account sign-in profile into a .json file to restore after reinstalling.",
                 style = MaterialTheme.typography.bodySmall,
                 color = extendedColors.mutedText
             )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onExportBackup,
-                    modifier = Modifier.testTag("settings_export_backup")
+                    onClick = onExportBackupToFile,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_export_backup")
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Export Settings & Profile")
+                    Text("Save Backup File")
                 }
                 OutlinedButton(
-                    onClick = onImportBackupClick,
-                    modifier = Modifier.testTag("settings_import_backup")
+                    onClick = onImportBackupFromFile,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_import_backup")
                 ) {
-                    Text("Import Backup")
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Load Backup File")
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                TextButton(
+                    onClick = onExportBackupJsonDialog,
+                    modifier = Modifier.testTag("settings_view_json_backup")
+                ) {
+                    Text("View / copy JSON")
+                }
+                TextButton(
+                    onClick = onImportBackupJsonDialog,
+                    modifier = Modifier.testTag("settings_paste_json_backup")
+                ) {
+                    Text("Paste JSON")
                 }
             }
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SleepTimerSheet(
+    sleepTimerState: SleepTimerState,
+    fadeOutEnabled: Boolean,
+    onFadeOutChange: (Boolean) -> Unit,
+    onStartTimer: (Int) -> Unit,
+    onCancelTimer: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bedtime,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Sleep Timer",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = if (sleepTimerState.isActive) {
+                            val mins = sleepTimerState.remainingSeconds / 60
+                            val secs = sleepTimerState.remainingSeconds % 60
+                            String.format("Pausing playback in %02d:%02d", mins, secs)
+                        } else {
+                            "Automatically pause playback after a set duration"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (sleepTimerState.isActive) MaterialTheme.colorScheme.primary else extendedColors.mutedText
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text("Quick Duration", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(8.dp))
+
+            val presets = listOf(10, 15, 30, 45, 60, 90)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                presets.chunked(3).forEach { rowMins ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowMins.forEach { mins ->
+                            val selected = sleepTimerState.isActive && sleepTimerState.durationMinutes == mins
+                            FilledTonalButton(
+                                onClick = {
+                                    onStartTimer(mins)
+                                    onDismiss()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("sleep_timer_preset_$mins")
+                            ) {
+                                Text(
+                                    text = "$mins min",
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            SettingSwitchRow(
+                title = "Gentle Volume Fade-Out",
+                subtitle = "Smoothly fade audio volume down over the final 10 seconds",
+                checked = fadeOutEnabled,
+                onCheckedChange = onFadeOutChange,
+                testTag = "sleep_timer_fade_out_switch"
+            )
+
+            if (sleepTimerState.isActive) {
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = {
+                        onCancelTimer()
+                        onDismiss()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("sleep_timer_cancel_button")
+                ) {
+                    Text("Cancel Active Sleep Timer", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EqualizerSheet(
+    settings: UserSettings,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectPreset: (String) -> Unit,
+    onBandChange: (bandIndex: Int, levelDb: Int) -> Unit,
+    onBassBoostChange: (Int) -> Unit,
+    onVirtualizerChange: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val bandLabels = listOf("60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz")
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Equalizer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "5-Band Equalizer",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        Text(
+                            text = if (settings.equalizerEnabled) "Active • ${settings.equalizerPreset}" else "Bypassed (Flat)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                    }
+                }
+                Switch(
+                    checked = settings.equalizerEnabled,
+                    onCheckedChange = onToggleEnabled,
+                    modifier = Modifier.testTag("equalizer_enabled_switch")
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text("Sound Presets", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                EqualizerPresets.PRESETS.forEach { preset ->
+                    FilterChip(
+                        selected = settings.equalizerPreset.equals(preset.name, ignoreCase = true),
+                        onClick = { onSelectPreset(preset.name) },
+                        label = { Text(preset.name) },
+                        modifier = Modifier.testTag("eq_preset_${preset.name.lowercase().replace(' ', '_')}")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text("Frequency Bands (-12 dB to +12 dB)", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(8.dp))
+            bandLabels.forEachIndexed { idx, freqLabel ->
+                val bandValue = settings.equalizerBands.getOrElse(idx) { 0 }.coerceIn(-12, 12)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = freqLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.width(56.dp)
+                    )
+                    Slider(
+                        value = bandValue.toFloat(),
+                        onValueChange = { onBandChange(idx, it.roundToInt()) },
+                        valueRange = -12f..12f,
+                        enabled = settings.equalizerEnabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("eq_band_slider_$idx")
+                    )
+                    Text(
+                        text = if (bandValue > 0) "+${bandValue}dB" else "${bandValue}dB",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = extendedColors.mutedText,
+                        modifier = Modifier.width(46.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+
+            Text("Bass Boost (${(settings.bassBoostStrength / 10)}%)", style = MaterialTheme.typography.titleSmall)
+            Slider(
+                value = settings.bassBoostStrength.toFloat(),
+                onValueChange = { onBassBoostChange(it.roundToInt()) },
+                valueRange = 0f..1000f,
+                enabled = settings.equalizerEnabled,
+                modifier = Modifier.testTag("eq_bass_boost_slider")
+            )
+
+            Spacer(Modifier.height(6.dp))
+            Text("3D Surround Virtualizer (${(settings.virtualizerStrength / 10)}%)", style = MaterialTheme.typography.titleSmall)
+            Slider(
+                value = settings.virtualizerStrength.toFloat(),
+                onValueChange = { onVirtualizerChange(it.roundToInt()) },
+                valueRange = 0f..1000f,
+                enabled = settings.equalizerEnabled,
+                modifier = Modifier.testTag("eq_virtualizer_slider")
+            )
+
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StorageLocationSheet(
+    clip: YouTubeFeedClip,
+    defaultDestination: StorageDestination,
+    onDismiss: () -> Unit,
+    onConfirm: (destination: StorageDestination, rememberChoice: Boolean) -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    var selectedDestination by remember { mutableStateOf(defaultDestination) }
+    var rememberChoice by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Choose Storage Destination",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = clip.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = "Select where to download and store this media file on your device:",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Spacer(Modifier.height(12.dp))
+
+            StorageDestination.entries.forEach { destination ->
+                val isSelected = selectedDestination == destination
+                Surface(
+                    onClick = { selectedDestination = destination },
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .testTag("storage_dest_option_${destination.id}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { selectedDestination = destination }
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = destination.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = destination.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { rememberChoice = !rememberChoice }
+                    .padding(vertical = 4.dp)
+            ) {
+                Checkbox(
+                    checked = rememberChoice,
+                    onCheckedChange = { rememberChoice = it },
+                    modifier = Modifier.testTag("remember_storage_choice_checkbox")
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Always use this destination (don't ask again)",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("storage_dest_cancel_button")
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = { onConfirm(selectedDestination, rememberChoice) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("storage_dest_confirm_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Media")
+                }
+            }
+            Spacer(Modifier.height(20.dp))
         }
     }
 }

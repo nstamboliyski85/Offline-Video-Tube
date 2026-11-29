@@ -130,7 +130,7 @@ object MediaExportHelper {
                 put(MediaStore.Video.Media.DISPLAY_NAME, "$cleanTitle.$ext")
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OfflineYouTube")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OfflineVideoTube")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }
@@ -156,6 +156,114 @@ object MediaExportHelper {
                 resolver.update(itemUri, values, null, null)
             }
             itemUri
+        }
+    }
+
+    suspend fun exportAudioToDeviceMusic(
+        context: Context,
+        sourceAudioPath: String,
+        displayTitle: String
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourceAudioPath)
+            require(source.exists() && source.length() > 0L) { "Audio file not found" }
+            val ext = source.extension.lowercase().ifBlank { "mp3" }
+            val mimeType = resolveMediaShareMimeType(sourceAudioPath, isAudio = true)
+            val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio")
+
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube")
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+            }
+
+            val resolver = context.contentResolver
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            }
+            val itemUri = resolver.insert(collection, values)
+                ?: error("Could not create MediaStore audio entry")
+
+            resolver.openOutputStream(itemUri)?.use { out ->
+                source.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+            } ?: error("Failed to open audio output stream")
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            }
+            itemUri
+        }
+    }
+
+    suspend fun exportMediaToDeviceDownloads(
+        context: Context,
+        sourcePath: String,
+        displayTitle: String,
+        isAudio: Boolean
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourcePath)
+            require(source.exists() && source.length() > 0L) { "Source file not found" }
+            val ext = source.extension.lowercase().ifBlank { if (isAudio) "mp3" else "mp4" }
+            val mimeType = resolveMediaShareMimeType(sourcePath, isAudio = isAudio)
+            val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, if (isAudio) "Offline_Audio" else "Offline_Video")
+
+            val resolver = context.contentResolver
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, "$cleanTitle.$ext")
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/OfflineVideoTube")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val itemUri = resolver.insert(collection, values)
+                    ?: error("Could not create Downloads entry")
+
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Failed to write to Downloads")
+
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+                itemUri
+            } else {
+                @Suppress("DEPRECATION")
+                val downloadsDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "OfflineVideoTube"
+                ).apply { mkdirs() }
+                val targetFile = resolveUniqueLocalFile(downloadsDir, cleanTitle, ext, "dl")
+                source.inputStream().use { input ->
+                    targetFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                Uri.fromFile(targetFile)
+            }
+        }
+    }
+
+    suspend fun exportMediaToUri(
+        context: Context,
+        sourcePath: String,
+        targetUri: Uri
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourcePath)
+            require(source.exists() && source.length() > 0L) { "Source media file not found" }
+            context.contentResolver.openOutputStream(targetUri)?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            } ?: error("Failed to open target URI output stream")
+            Unit
         }
     }
 }

@@ -97,7 +97,7 @@ val AppShapes = Shapes(
 )
 
 @Composable
-fun OfflineYouTubeTheme(
+fun OfflineVideoTubeTheme(
     themePreference: ThemePreference = ThemePreference.SYSTEM,
     content: @Composable () -> Unit,
 ) {
@@ -137,3 +137,10 @@ fun OfflineYouTubeTheme(
         )
     }
 }
+
+@Composable
+fun OfflineYouTubeTheme(
+    themePreference: ThemePreference = ThemePreference.SYSTEM,
+    content: @Composable () -> Unit,
+) = OfflineVideoTubeTheme(themePreference = themePreference, content = content)
+

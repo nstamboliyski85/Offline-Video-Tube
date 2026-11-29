@@ -51,6 +51,18 @@ internal fun filterSearchSuggestions(
         .take(limit)
 }
 
+enum class StorageDestination(val id: String, val label: String, val subtitle: String) {
+    APP_STORAGE("app_storage", "App Offline Storage", "Internal app folder, fast and integrated with in-app player"),
+    DEVICE_MEDIA("device_media", "Device Movies & Music", "Public Movies or Music folder, visible in gallery and media players"),
+    DEVICE_DOWNLOADS("device_downloads", "Device Downloads", "Public Downloads folder, easily accessible in Files app"),
+    CUSTOM_PICKER("custom_picker", "Custom Folder / Location", "Choose exact folder or file destination via system file picker");
+
+    companion object {
+        fun fromId(id: String?): StorageDestination =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: APP_STORAGE
+    }
+}
+
 data class UserSettings(
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val wifiOnlyDownload: Boolean = true,
@@ -61,8 +73,18 @@ data class UserSettings(
     val audioQualityKbps: Int = 320,
     val autoExtractAudioOnDownload: Boolean = false,
     val audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
-    val backgroundPlaybackEnabled: Boolean = false,
+    val backgroundPlaybackEnabled: Boolean = true,
+    val keepScreenAwakeDuringPlayback: Boolean = true,
     val audioVisualizerStyle: String = "Vinyl Video",
+    val vinylTurntableTheme: String = "classic_obsidian",
+    val sleepTimerFadeOut: Boolean = true,
+    val defaultStorageDestination: StorageDestination = StorageDestination.APP_STORAGE,
+    val askStorageLocationBeforeDownload: Boolean = true,
+    val equalizerEnabled: Boolean = false,
+    val equalizerPreset: String = "Flat",
+    val equalizerBands: List<Int> = listOf(0, 0, 0, 0, 0),
+    val bassBoostStrength: Int = 0,
+    val virtualizerStrength: Int = 0,
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -80,7 +102,17 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_EXTRACT_AUDIO = booleanPreferencesKey("auto_extract_audio")
         val AUDIO_ANIMATION_MODE = stringPreferencesKey("audio_animation_mode")
         val AUDIO_VISUALIZER_STYLE = stringPreferencesKey("audio_visualizer_style")
+        val VINYL_TURNTABLE_THEME = stringPreferencesKey("vinyl_turntable_theme")
         val BACKGROUND_PLAYBACK = booleanPreferencesKey("background_playback_enabled")
+        val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake_during_playback")
+        val SLEEP_TIMER_FADE_OUT = booleanPreferencesKey("sleep_timer_fade_out")
+        val DEFAULT_STORAGE_DESTINATION = stringPreferencesKey("default_storage_destination")
+        val ASK_STORAGE_LOCATION = booleanPreferencesKey("ask_storage_location_before_download")
+        val EQUALIZER_ENABLED = booleanPreferencesKey("equalizer_enabled")
+        val EQUALIZER_PRESET = stringPreferencesKey("equalizer_preset")
+        val EQUALIZER_BANDS = stringPreferencesKey("equalizer_bands_json")
+        val BASS_BOOST = intPreferencesKey("bass_boost_strength")
+        val VIRTUALIZER = intPreferencesKey("virtualizer_strength")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -93,6 +125,14 @@ class UserPreferencesRepository(private val context: Context) {
             AudioAnimationMode.valueOf(prefs[Keys.AUDIO_ANIMATION_MODE] ?: AudioAnimationMode.ANIMATED.name)
         }.getOrDefault(AudioAnimationMode.ANIMATED)
         val visualizerStyle = prefs[Keys.AUDIO_VISUALIZER_STYLE] ?: "Vinyl Video"
+        val turntableTheme = prefs[Keys.VINYL_TURNTABLE_THEME] ?: "classic_obsidian"
+        val storageDestination = runCatching {
+            StorageDestination.fromId(prefs[Keys.DEFAULT_STORAGE_DESTINATION])
+        }.getOrDefault(StorageDestination.APP_STORAGE)
+        val askStorage = prefs[Keys.ASK_STORAGE_LOCATION] ?: true
+        val eqBands = prefs[Keys.EQUALIZER_BANDS]?.let { raw ->
+            runCatching { prefsJson.decodeFromString<List<Int>>(raw) }.getOrNull()
+        } ?: listOf(0, 0, 0, 0, 0)
         val recentSearches = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
             runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
@@ -110,8 +150,18 @@ class UserPreferencesRepository(private val context: Context) {
             audioQualityKbps = prefs[Keys.AUDIO_QUALITY_KBPS] ?: 320,
             autoExtractAudioOnDownload = prefs[Keys.AUTO_EXTRACT_AUDIO] ?: false,
             audioAnimationMode = audioAnimation,
-            backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_PLAYBACK] ?: false,
+            backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_PLAYBACK] ?: true,
+            keepScreenAwakeDuringPlayback = prefs[Keys.KEEP_SCREEN_AWAKE] ?: true,
             audioVisualizerStyle = visualizerStyle,
+            vinylTurntableTheme = turntableTheme,
+            sleepTimerFadeOut = prefs[Keys.SLEEP_TIMER_FADE_OUT] ?: true,
+            defaultStorageDestination = storageDestination,
+            askStorageLocationBeforeDownload = askStorage,
+            equalizerEnabled = prefs[Keys.EQUALIZER_ENABLED] ?: false,
+            equalizerPreset = prefs[Keys.EQUALIZER_PRESET] ?: "Flat",
+            equalizerBands = eqBands,
+            bassBoostStrength = prefs[Keys.BASS_BOOST] ?: 0,
+            virtualizerStrength = prefs[Keys.VIRTUALIZER] ?: 0,
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -155,6 +205,46 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setBackgroundPlaybackEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.BACKGROUND_PLAYBACK] = enabled }
+    }
+
+    suspend fun setKeepScreenAwakeDuringPlayback(keepAwake: Boolean) {
+        context.dataStore.edit { it[Keys.KEEP_SCREEN_AWAKE] = keepAwake }
+    }
+
+    suspend fun setVinylTurntableTheme(themeId: String) {
+        context.dataStore.edit { it[Keys.VINYL_TURNTABLE_THEME] = themeId }
+    }
+
+    suspend fun setSleepTimerFadeOut(fadeOut: Boolean) {
+        context.dataStore.edit { it[Keys.SLEEP_TIMER_FADE_OUT] = fadeOut }
+    }
+
+    suspend fun setDefaultStorageDestination(destination: StorageDestination) {
+        context.dataStore.edit { it[Keys.DEFAULT_STORAGE_DESTINATION] = destination.id }
+    }
+
+    suspend fun setAskStorageLocationBeforeDownload(ask: Boolean) {
+        context.dataStore.edit { it[Keys.ASK_STORAGE_LOCATION] = ask }
+    }
+
+    suspend fun setEqualizerEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EQUALIZER_ENABLED] = enabled }
+    }
+
+    suspend fun setEqualizerPreset(preset: String) {
+        context.dataStore.edit { it[Keys.EQUALIZER_PRESET] = preset }
+    }
+
+    suspend fun setEqualizerBands(bands: List<Int>) {
+        context.dataStore.edit { it[Keys.EQUALIZER_BANDS] = prefsJson.encodeToString(bands) }
+    }
+
+    suspend fun setBassBoostStrength(strength: Int) {
+        context.dataStore.edit { it[Keys.BASS_BOOST] = strength.coerceIn(0, 1000) }
+    }
+
+    suspend fun setVirtualizerStrength(strength: Int) {
+        context.dataStore.edit { it[Keys.VIRTUALIZER] = strength.coerceIn(0, 1000) }
     }
 
     suspend fun addRecentSearch(query: String) {

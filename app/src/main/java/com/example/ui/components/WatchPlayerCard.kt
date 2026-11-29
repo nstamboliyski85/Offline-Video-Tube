@@ -73,6 +73,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -130,6 +131,7 @@ fun WatchPlayerCard(
     onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
     pauseExternalNonce: Long = 0L,
     onMainPlayerStartedPlaying: () -> Unit = {},
+    keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -375,6 +377,7 @@ fun WatchPlayerCard(
                                     true
                                 )
                                 .setHandleAudioBecomingNoisy(true)
+                                .setWakeMode(C.WAKE_MODE_LOCAL)
                                 .build()
                                 .apply {
                                     addListener(object : Player.Listener {
@@ -450,6 +453,7 @@ fun WatchPlayerCard(
                                     )
                                     player = inlinePlayer
                                     useController = true
+                                    keepScreenOn = keepScreenAwake
                                     setFullscreenButtonClickListener {
                                         isFullscreenOnlinePlayer = true
                                     }
@@ -459,6 +463,7 @@ fun WatchPlayerCard(
                                 if (view.player !== inlinePlayer) {
                                     view.player = inlinePlayer
                                 }
+                                view.keepScreenOn = keepScreenAwake
                                 view.setFullscreenButtonClickListener {
                                     isFullscreenOnlinePlayer = true
                                 }
@@ -471,6 +476,11 @@ fun WatchPlayerCard(
                                 onDismissRequest = { isFullscreenOnlinePlayer = false },
                                 properties = DialogProperties(usePlatformDefaultWidth = false)
                             ) {
+                                val dialogView = LocalView.current
+                                DisposableEffect(keepScreenAwake) {
+                                    dialogView.keepScreenOn = keepScreenAwake
+                                    onDispose { dialogView.keepScreenOn = false }
+                                }
                                 Surface(
                                     modifier = Modifier.fillMaxSize(),
                                     color = Color.Black
@@ -485,6 +495,7 @@ fun WatchPlayerCard(
                                                     )
                                                     player = inlinePlayer
                                                     useController = true
+                                                    keepScreenOn = keepScreenAwake
                                                     setFullscreenButtonClickListener {
                                                         isFullscreenOnlinePlayer = false
                                                     }
@@ -494,6 +505,7 @@ fun WatchPlayerCard(
                                                 if (view.player !== inlinePlayer) {
                                                     view.player = inlinePlayer
                                                 }
+                                                view.keepScreenOn = keepScreenAwake
                                                 view.setFullscreenButtonClickListener {
                                                     isFullscreenOnlinePlayer = false
                                                 }

@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Headphones
@@ -66,6 +68,7 @@ import com.example.data.media.AppCache
 import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.MediaItemEntity
+import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatMillis
 import java.io.File
@@ -222,7 +225,13 @@ fun FullOfflinePlayerScreen(
     audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {},
     audioVisualizerStyle: String = "Vinyl Video",
-    onAudioVisualizerStyleChange: (String) -> Unit = {}
+    onAudioVisualizerStyleChange: (String) -> Unit = {},
+    turntableThemeId: String = "classic_obsidian",
+    onTurntableThemeChange: (String) -> Unit = {},
+    sleepTimerState: SleepTimerState = SleepTimerState(),
+    equalizerEnabled: Boolean = false,
+    onOpenSleepTimer: () -> Unit = {},
+    onOpenEqualizer: () -> Unit = {}
 ) {
     val item = playerState.currentItem ?: return
     val extendedColors = LocalExtendedColors.current
@@ -268,13 +277,21 @@ fun FullOfflinePlayerScreen(
                     Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize player")
                 }
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (playerState.isAudioOnlyMode) "AUDIO MODE" else "OFFLINE VIDEO",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    if (!playerState.playlistTitle.isNullOrBlank()) {
+                    if (sleepTimerState.isActive) {
+                        val mins = sleepTimerState.remainingSeconds / 60
+                        val secs = sleepTimerState.remainingSeconds % 60
+                        Text(
+                            text = String.format("Sleep in %02d:%02d", mins, secs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extendedColors.scheduledAmber
+                        )
+                    } else if (!playerState.playlistTitle.isNullOrBlank()) {
                         Text(
                             text = playerState.playlistTitle,
                             style = MaterialTheme.typography.bodySmall,
@@ -283,19 +300,39 @@ fun FullOfflinePlayerScreen(
                     }
                 }
 
-                // Switch between Video & Audio-only if video exists
-                if (item.isOfflineVideoAvailable) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
-                        onClick = { onToggleMode(!playerState.isAudioOnlyMode) },
-                        modifier = Modifier.testTag("full_player_mode_toggle")
+                        onClick = onOpenEqualizer,
+                        modifier = Modifier.testTag("full_player_equalizer")
                     ) {
                         Icon(
-                            imageVector = if (playerState.isAudioOnlyMode) Icons.Rounded.Videocam else Icons.Rounded.Headphones,
-                            contentDescription = if (playerState.isAudioOnlyMode) "Switch to Video" else "Switch to Audio Only"
+                            imageVector = Icons.Rounded.Equalizer,
+                            contentDescription = "Equalizer",
+                            tint = if (equalizerEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText
                         )
                     }
-                } else {
-                    Spacer(Modifier.size(48.dp))
+                    IconButton(
+                        onClick = onOpenSleepTimer,
+                        modifier = Modifier.testTag("full_player_sleep_timer")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bedtime,
+                            contentDescription = "Sleep Timer",
+                            tint = if (sleepTimerState.isActive) extendedColors.scheduledAmber else extendedColors.mutedText
+                        )
+                    }
+                    // Switch between Video & Audio-only if video exists
+                    if (item.isOfflineVideoAvailable) {
+                        IconButton(
+                            onClick = { onToggleMode(!playerState.isAudioOnlyMode) },
+                            modifier = Modifier.testTag("full_player_mode_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (playerState.isAudioOnlyMode) Icons.Rounded.Videocam else Icons.Rounded.Headphones,
+                                contentDescription = if (playerState.isAudioOnlyMode) "Switch to Video" else "Switch to Audio Only"
+                            )
+                        }
+                    }
                 }
             }
 
@@ -342,7 +379,9 @@ fun FullOfflinePlayerScreen(
                     exoPlayer = exoPlayer,
                     isVideoAvailable = isVideoAvailable,
                     initialStyle = audioVisualizerStyle,
-                    onStyleChange = onAudioVisualizerStyleChange
+                    onStyleChange = onAudioVisualizerStyleChange,
+                    turntableThemeId = turntableThemeId,
+                    onTurntableThemeChange = onTurntableThemeChange
                 )
             }
 

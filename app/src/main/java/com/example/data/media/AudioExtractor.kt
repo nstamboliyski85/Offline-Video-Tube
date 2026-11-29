@@ -356,7 +356,7 @@ class AudioExtractor(private val context: Context) {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/OfflineYouTube")
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube")
                     put(MediaStore.Audio.Media.IS_PENDING, 1)
                 }
             }

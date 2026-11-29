@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Videocam
@@ -84,6 +85,67 @@ enum class AudioVisualizerStyle(val label: String) {
     }
 }
 
+enum class VinylTurntableTheme(
+    val id: String,
+    val displayName: String,
+    val outerRimColors: List<Color>,
+    val discBaseColor: Color,
+    val grooveColor: Color,
+    val sheenColor: Color,
+    val accentGlow: Color
+) {
+    CLASSIC_OBSIDIAN(
+        id = "classic_obsidian",
+        displayName = "Classic Obsidian",
+        outerRimColors = listOf(Color(0xFF888888), Color(0xFFDCDCDC), Color(0xFF333333), Color(0xFFB0B0B0), Color(0xFF888888)),
+        discBaseColor = Color(0xFF141418),
+        grooveColor = Color(0xFFFFFFFF).copy(alpha = 0.14f),
+        sheenColor = Color(0xFFFFFFFF).copy(alpha = 0.28f),
+        accentGlow = Color(0xFF90A4AE)
+    ),
+    RETRO_GOLD(
+        id = "retro_gold",
+        displayName = "Retro Gold",
+        outerRimColors = listOf(Color(0xFFFFD700), Color(0xFFFFA000), Color(0xFFFFECB3), Color(0xFFFF8F00), Color(0xFFFFD700)),
+        discBaseColor = Color(0xFF241B04),
+        grooveColor = Color(0xFFFFD54F).copy(alpha = 0.22f),
+        sheenColor = Color(0xFFFFE082).copy(alpha = 0.35f),
+        accentGlow = Color(0xFFFFC107)
+    ),
+    CYBERPUNK_NEON(
+        id = "cyberpunk_neon",
+        displayName = "Cyberpunk Neon",
+        outerRimColors = listOf(Color(0xFF00E5FF), Color(0xFFFF007F), Color(0xFF76FF03), Color(0xFFD500F9), Color(0xFF00E5FF)),
+        discBaseColor = Color(0xFF0C091A),
+        grooveColor = Color(0xFF00E5FF).copy(alpha = 0.24f),
+        sheenColor = Color(0xFFFF4081).copy(alpha = 0.32f),
+        accentGlow = Color(0xFF00E5FF)
+    ),
+    RUBY_CHERRY(
+        id = "ruby_cherry",
+        displayName = "Ruby Cherry",
+        outerRimColors = listOf(Color(0xFFFF1744), Color(0xFFD50000), Color(0xFFFF8A80), Color(0xFFB71C1C), Color(0xFFFF1744)),
+        discBaseColor = Color(0xFF28070D),
+        grooveColor = Color(0xFFFF5252).copy(alpha = 0.22f),
+        sheenColor = Color(0xFFFF8A80).copy(alpha = 0.32f),
+        accentGlow = Color(0xFFFF1744)
+    ),
+    PASTEL_AURORA(
+        id = "pastel_aurora",
+        displayName = "Pastel Aurora",
+        outerRimColors = listOf(Color(0xFFB388FF), Color(0xFF80DEEA), Color(0xFFF48FB1), Color(0xFFB388FF)),
+        discBaseColor = Color(0xFF130E22),
+        grooveColor = Color(0xFF80CBC4).copy(alpha = 0.20f),
+        sheenColor = Color(0xFFCE93D8).copy(alpha = 0.30f),
+        accentGlow = Color(0xFFB388FF)
+    );
+
+    companion object {
+        fun fromId(id: String?): VinylTurntableTheme =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: CLASSIC_OBSIDIAN
+    }
+}
+
 internal fun computeSpectrumBarAmplitude(
     barIndex: Int,
     totalBars: Int,
@@ -117,6 +179,8 @@ fun FullAudioVisualizerStage(
     isVideoAvailable: Boolean = false,
     initialStyle: String = AudioVisualizerStyle.VINYL_VIDEO.label,
     onStyleChange: (String) -> Unit = {},
+    turntableThemeId: String = "classic_obsidian",
+    onTurntableThemeChange: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -127,6 +191,8 @@ fun FullAudioVisualizerStage(
     val surfaceColor = MaterialTheme.colorScheme.surface
     val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
     val onSurface = MaterialTheme.colorScheme.onSurface
+
+    val currentTheme = remember(turntableThemeId) { VinylTurntableTheme.fromId(turntableThemeId) }
 
     val isVisualizerOff = animationMode == AudioAnimationMode.OFF
     val isAnimationPaused = animationMode == AudioAnimationMode.PAUSED
@@ -495,28 +561,20 @@ fun FullAudioVisualizerStage(
                     ) {
                         val r = size.minDimension / 2f
                         drawCircle(
-                            brush = Brush.sweepGradient(
-                                colors = listOf(
-                                    primary.copy(alpha = 0.85f),
-                                    audioIndigo.copy(alpha = 0.85f),
-                                    tertiary.copy(alpha = 0.75f),
-                                    secondary.copy(alpha = 0.80f),
-                                    primary.copy(alpha = 0.85f)
-                                )
-                            ),
+                            brush = Brush.sweepGradient(colors = currentTheme.outerRimColors),
                             radius = r,
                             style = Stroke(width = 3.dp.toPx())
                         )
                         if (isVinylMode) {
                             drawCircle(
-                                color = surfaceColor.copy(alpha = 0.90f),
+                                color = currentTheme.discBaseColor,
                                 radius = r - 2.dp.toPx()
                             )
                             // Subtle vinyl grooves
                             for (g in 1..4) {
                                 val grooveR = r * (0.94f - g * 0.055f)
                                 drawCircle(
-                                    color = onSurface.copy(alpha = 0.14f),
+                                    color = currentTheme.grooveColor,
                                     radius = grooveR,
                                     style = Stroke(width = 1.dp.toPx())
                                 )
@@ -524,7 +582,7 @@ fun FullAudioVisualizerStage(
                             // Light sheen reflex across the rotating vinyl disc
                             drawArc(
                                 brush = Brush.radialGradient(
-                                    colors = listOf(primary.copy(alpha = 0.28f), Color.Transparent),
+                                    colors = listOf(currentTheme.sheenColor, Color.Transparent),
                                     center = Offset(r * 1.35f, r * 0.55f),
                                     radius = r * 0.75f
                                 ),
@@ -631,23 +689,13 @@ fun FullAudioVisualizerStage(
                                 }
                             }
 
-                            // Center spindle ring / play-pause badge only for audio/static artwork
-                            Surface(
-                                shape = CircleShape,
-                                color = surfaceColor.copy(alpha = 0.85f),
+                            // Subtle authentic vinyl center spindle hole (clean, no play/pause button)
+                            Box(
                                 modifier = Modifier
-                                    .size(34.dp)
-                                    .border(1.5.dp, primary.copy(alpha = 0.7f), CircleShape)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pause audio" else "Play audio",
-                                        tint = primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
+                                    .size(14.dp)
+                                    .background(currentTheme.discBaseColor.copy(alpha = 0.95f), CircleShape)
+                                    .border(1.dp, currentTheme.accentGlow.copy(alpha = 0.6f), CircleShape)
+                            )
                         }
                     }
                 }
@@ -825,6 +873,41 @@ fun FullAudioVisualizerStage(
                                 color = onSurface
                             )
                         }
+                    }
+                }
+
+                // Bottom Start: Turntable Theme switcher
+                Surface(
+                    onClick = {
+                        val allThemes = VinylTurntableTheme.entries
+                        val currentIndex = allThemes.indexOf(currentTheme).coerceAtLeast(0)
+                        val nextTheme = allThemes[(currentIndex + 1) % allThemes.size]
+                        onTurntableThemeChange(nextTheme.id)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = surfaceColor.copy(alpha = 0.82f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(12.dp)
+                        .border(1.dp, currentTheme.accentGlow.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                        .testTag("audio_visualizer_turntable_theme_toggle")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Palette,
+                            contentDescription = "Switch vinyl turntable theme",
+                            tint = currentTheme.accentGlow,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = currentTheme.displayName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = onSurface
+                        )
                     }
                 }
             }

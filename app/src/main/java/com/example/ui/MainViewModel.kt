@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.AudioAnimationMode
 import com.example.data.local.MediaRepository
+import com.example.data.local.StorageDestination
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.UserSettings
 import com.example.data.media.AppCache
@@ -16,6 +17,7 @@ import com.example.data.media.BatchCacheManager
 import com.example.data.media.CacheJobState
 import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
+import com.example.data.media.EqualizerPresets
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
@@ -40,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -116,9 +119,16 @@ data class ExternalUrlSheetState(
     val errorMessage: String? = null
 )
 
+data class SleepTimerState(
+    val isActive: Boolean = false,
+    val remainingSeconds: Long = 0L,
+    val durationMinutes: Int = 0
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var streamResolveJob: Job? = null
+    private var sleepTimerJob: Job? = null
 
     private val database = AppDatabase.getInstance(application)
     private val repository = MediaRepository(application, database.mediaDao())
@@ -275,6 +285,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _playlistPickerMediaIds = MutableStateFlow<List<String>?>(null)
     val playlistPickerMediaIds: StateFlow<List<String>?> = _playlistPickerMediaIds.asStateFlow()
+
+    private val _storageLocationPromptClip = MutableStateFlow<YouTubeFeedClip?>(null)
+    val storageLocationPromptClip: StateFlow<YouTubeFeedClip?> = _storageLocationPromptClip.asStateFlow()
+
+    private val _pendingCustomPickerClip = MutableStateFlow<YouTubeFeedClip?>(null)
+    val pendingCustomPickerClip: StateFlow<YouTubeFeedClip?> = _pendingCustomPickerClip.asStateFlow()
+
+    private val _sleepTimerState = MutableStateFlow(SleepTimerState())
+    val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
@@ -982,7 +1001,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarEvents.tryEmit("Cancelled active cache jobs")
     }
 
+    fun requestSaveClipFromCache(clip: YouTubeFeedClip, extractAudioAfter: Boolean = false) {
+        if (userSettings.value.askStorageLocationBeforeDownload) {
+            _storageLocationPromptClip.value = clip
+        } else {
+            saveClipFromCacheToDestination(
+                clip = clip,
+                destination = userSettings.value.defaultStorageDestination,
+                extractAudioAfter = extractAudioAfter
+            )
+        }
+    }
+
+    fun dismissStorageLocationPrompt() {
+        _storageLocationPromptClip.value = null
+    }
+
+    fun clearPendingCustomPickerClip() {
+        _pendingCustomPickerClip.value = null
+    }
+
+    fun onStorageDestinationChosen(
+        clip: YouTubeFeedClip,
+        destination: StorageDestination,
+        rememberChoice: Boolean = false,
+        extractAudioAfter: Boolean = false
+    ) {
+        _storageLocationPromptClip.value = null
+        if (rememberChoice) {
+            viewModelScope.launch {
+                prefsRepository.setDefaultStorageDestination(destination)
+                prefsRepository.setAskStorageLocationBeforeDownload(false)
+            }
+        }
+        if (destination == StorageDestination.CUSTOM_PICKER) {
+            _pendingCustomPickerClip.value = clip
+        } else {
+            saveClipFromCacheToDestination(
+                clip = clip,
+                destination = destination,
+                extractAudioAfter = extractAudioAfter
+            )
+        }
+    }
+
+    fun saveClipToCustomUri(clip: YouTubeFeedClip, uri: Uri, extractAudioAfter: Boolean = false) {
+        _pendingCustomPickerClip.value = null
+        saveClipFromCacheToDestination(
+            clip = clip,
+            destination = StorageDestination.CUSTOM_PICKER,
+            customUri = uri,
+            extractAudioAfter = extractAudioAfter
+        )
+    }
+
     fun saveClipFromCache(clip: YouTubeFeedClip, extractAudioAfter: Boolean = false) {
+        requestSaveClipFromCache(clip, extractAudioAfter)
+    }
+
+    fun saveClipFromCacheToDestination(
+        clip: YouTubeFeedClip,
+        destination: StorageDestination = StorageDestination.APP_STORAGE,
+        customUri: Uri? = null,
+        extractAudioAfter: Boolean = false
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val existing = repository.getMediaById(clip.id)
@@ -1063,7 +1145,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bitrateKbps = userSettings.value.audioQualityKbps
                     )
                 }
-                _snackbarEvents.tryEmit("Downloaded from cache: \"${clip.title}\"")
+
+                when (destination) {
+                    StorageDestination.APP_STORAGE -> {
+                        _snackbarEvents.tryEmit("Downloaded to App Storage: \"${clip.title}\"")
+                    }
+                    StorageDestination.DEVICE_MEDIA -> {
+                        if (isAudioOnly) {
+                            MediaExportHelper.exportAudioToDeviceMusic(context, outFile.absolutePath, clip.title)
+                                .onSuccess { _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube: \"${clip.title}\"") }
+                                .onFailure { _snackbarEvents.tryEmit("Export to Music folder failed: ${it.localizedMessage}") }
+                        } else {
+                            MediaExportHelper.exportVideoToDeviceMovies(context, outFile.absolutePath, clip.title)
+                                .onSuccess { _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube: \"${clip.title}\"") }
+                                .onFailure { _snackbarEvents.tryEmit("Export to Movies folder failed: ${it.localizedMessage}") }
+                        }
+                    }
+                    StorageDestination.DEVICE_DOWNLOADS -> {
+                        MediaExportHelper.exportMediaToDeviceDownloads(
+                            context = context,
+                            sourcePath = outFile.absolutePath,
+                            displayTitle = clip.title,
+                            isAudio = isAudioOnly
+                        )
+                            .onSuccess { _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube: \"${clip.title}\"") }
+                            .onFailure { _snackbarEvents.tryEmit("Export to Downloads failed: ${it.localizedMessage}") }
+                    }
+                    StorageDestination.CUSTOM_PICKER -> {
+                        if (customUri != null) {
+                            MediaExportHelper.exportMediaToUri(context, outFile.absolutePath, customUri)
+                                .onSuccess { _snackbarEvents.tryEmit("Saved to selected custom location: \"${clip.title}\"") }
+                                .onFailure { _snackbarEvents.tryEmit("Saving to custom location failed: ${it.localizedMessage}") }
+                        } else {
+                            _snackbarEvents.tryEmit("Downloaded to App Storage: \"${clip.title}\"")
+                        }
+                    }
+                }
+
                 if (!isAudioOnly && (extractAudioAfter || userSettings.value.autoExtractAudioOnDownload)) {
                     val updated = repository.getMediaById(entity.id)
                     if (updated != null && !updated.isOfflineAudioAvailable) {
@@ -1227,7 +1345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             audioExtractor.exportAudioToDeviceMusic(audioPath, item.title)
                 .onSuccess {
-                    _snackbarEvents.tryEmit("Saved audio to Music/OfflineYouTube")
+                    _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube")
                 }
                 .onFailure { err ->
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
@@ -1240,7 +1358,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             MediaExportHelper.exportVideoToDeviceMovies(getApplication(), videoPath, item.title)
                 .onSuccess {
-                    _snackbarEvents.tryEmit("Saved video to Movies/OfflineYouTube")
+                    _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube")
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
+                }
+        }
+    }
+
+    fun exportMediaToDeviceDownloads(item: MediaItemEntity, isAudio: Boolean) {
+        val path = if (isAudio) item.localAudioPath else item.localVideoPath
+        if (path.isNullOrBlank()) return
+        viewModelScope.launch {
+            MediaExportHelper.exportMediaToDeviceDownloads(getApplication(), path, item.title, isAudio)
+                .onSuccess {
+                    _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube")
                 }
                 .onFailure { err ->
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
@@ -1556,6 +1688,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepository.setBackgroundPlaybackEnabled(enabled) }
     }
 
+    fun setKeepScreenAwakeDuringPlayback(keepAwake: Boolean) {
+        viewModelScope.launch { prefsRepository.setKeepScreenAwakeDuringPlayback(keepAwake) }
+    }
+
+    fun setVinylTurntableTheme(themeId: String) {
+        viewModelScope.launch { prefsRepository.setVinylTurntableTheme(themeId) }
+    }
+
+    fun setSleepTimerFadeOut(fadeOut: Boolean) {
+        viewModelScope.launch { prefsRepository.setSleepTimerFadeOut(fadeOut) }
+    }
+
+    fun setDefaultStorageDestination(destination: StorageDestination) {
+        viewModelScope.launch { prefsRepository.setDefaultStorageDestination(destination) }
+    }
+
+    fun setAskStorageLocationBeforeDownload(ask: Boolean) {
+        viewModelScope.launch { prefsRepository.setAskStorageLocationBeforeDownload(ask) }
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setEqualizerEnabled(enabled) }
+    }
+
+    fun applyEqualizerPreset(presetName: String) {
+        val preset = EqualizerPresets.getByName(presetName)
+        viewModelScope.launch {
+            prefsRepository.setEqualizerPreset(preset.name)
+            prefsRepository.setEqualizerBands(preset.bandLevels)
+            prefsRepository.setBassBoostStrength(preset.bassBoost)
+            prefsRepository.setVirtualizerStrength(preset.virtualizer)
+            if (!userSettings.value.equalizerEnabled && preset.name != "Flat") {
+                prefsRepository.setEqualizerEnabled(true)
+            }
+        }
+    }
+
+    fun setEqualizerBandLevel(bandIndex: Int, levelDb: Int) {
+        viewModelScope.launch {
+            val current = userSettings.value.equalizerBands.toMutableList()
+            while (current.size < 5) current.add(0)
+            if (bandIndex in current.indices) {
+                current[bandIndex] = levelDb.coerceIn(-12, 12)
+                prefsRepository.setEqualizerPreset("Custom")
+                prefsRepository.setEqualizerBands(current)
+            }
+        }
+    }
+
+    fun setBassBoostStrength(strength: Int) {
+        viewModelScope.launch {
+            prefsRepository.setEqualizerPreset("Custom")
+            prefsRepository.setBassBoostStrength(strength)
+        }
+    }
+
+    fun setVirtualizerStrength(strength: Int) {
+        viewModelScope.launch {
+            prefsRepository.setEqualizerPreset("Custom")
+            prefsRepository.setVirtualizerStrength(strength)
+        }
+    }
+
+    fun startSleepTimer(minutes: Int) {
+        val safeMinutes = minutes.coerceIn(1, 360)
+        sleepTimerJob?.cancel()
+        playbackController.setPlayerVolume(1.0f)
+        val totalSeconds = safeMinutes * 60L
+        _sleepTimerState.value = SleepTimerState(
+            isActive = true,
+            remainingSeconds = totalSeconds,
+            durationMinutes = safeMinutes
+        )
+        _snackbarEvents.tryEmit("Sleep Timer set for $safeMinutes min")
+
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = totalSeconds
+            while (remaining > 0L) {
+                delay(1000L)
+                remaining--
+                _sleepTimerState.update { it.copy(remainingSeconds = remaining) }
+                if (userSettings.value.sleepTimerFadeOut && remaining in 1L..10L) {
+                    playbackController.setPlayerVolume(remaining / 10f)
+                }
+            }
+            playbackController.pauseIfPlaying()
+            playbackController.setPlayerVolume(1.0f)
+            _watchState.update {
+                it.copy(
+                    pauseMainPlayerNonce = it.pauseMainPlayerNonce + 1L,
+                    autoPlayRequestNonce = 0L
+                )
+            }
+            _sleepTimerState.value = SleepTimerState()
+            _snackbarEvents.tryEmit("Sleep Timer finished — playback paused")
+        }
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        playbackController.setPlayerVolume(1.0f)
+        _sleepTimerState.value = SleepTimerState()
+        _snackbarEvents.tryEmit("Sleep Timer cancelled")
+    }
+
     fun onAppBackgrounded() {
         if (!userSettings.value.backgroundPlaybackEnabled) {
             playbackController.pauseIfPlaying()
@@ -1594,16 +1832,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoExtractAudioOnDownload = settings.autoExtractAudioOnDownload,
             audioAnimationMode = settings.audioAnimationMode.name,
             backgroundPlaybackEnabled = settings.backgroundPlaybackEnabled,
+            keepScreenAwakeDuringPlayback = settings.keepScreenAwakeDuringPlayback,
             audioVisualizerStyle = settings.audioVisualizerStyle,
+            vinylTurntableTheme = settings.vinylTurntableTheme,
+            sleepTimerFadeOut = settings.sleepTimerFadeOut,
+            defaultStorageDestination = settings.defaultStorageDestination.id,
+            askStorageLocationBeforeDownload = settings.askStorageLocationBeforeDownload,
+            equalizerEnabled = settings.equalizerEnabled,
+            equalizerPreset = settings.equalizerPreset,
+            equalizerBands = settings.equalizerBands,
+            bassBoostStrength = settings.bassBoostStrength,
+            virtualizerStrength = settings.virtualizerStrength,
             recentSearches = settings.recentSearches,
             youtubeCookieHeader = cookieHeader
         )
         return kotlinx.serialization.json.Json { prettyPrint = true }.encodeToString(backup)
     }
 
+    fun saveAppSettingsBackupToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val json = exportAppSettingsJson()
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Unable to open backup file for writing")
+            }.onSuccess {
+                _snackbarEvents.tryEmit("Settings & profile backup saved to file")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit("Failed to save backup file: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun importAppSettingsBackupFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val content = runCatching {
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    input.bufferedReader(Charsets.UTF_8).readText()
+                }
+            }.getOrNull()
+            if (content.isNullOrBlank()) {
+                _snackbarEvents.tryEmit("Selected backup file is empty or unreadable")
+                return@launch
+            }
+            val ok = importAppSettingsJson(content)
+            if (ok) {
+                _snackbarEvents.tryEmit("Restored settings & profile from backup file")
+            } else {
+                _snackbarEvents.tryEmit("Invalid backup file format")
+            }
+        }
+    }
+
     fun importAppSettingsJson(jsonString: String): Boolean {
         val backup = runCatching {
-            kotlinx.serialization.json.Json.decodeFromString<AppSettingsBackup>(jsonString)
+            kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                .decodeFromString<AppSettingsBackup>(jsonString)
         }.getOrNull() ?: return false
 
         viewModelScope.launch {
@@ -1613,8 +1897,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 setAutoExtractAudio(backup.autoExtractAudioOnDownload)
                 setAudioAnimationMode(AudioAnimationMode.valueOf(backup.audioAnimationMode))
                 setAudioVisualizerStyle(backup.audioVisualizerStyle)
+                setVinylTurntableTheme(backup.vinylTurntableTheme)
                 setBackgroundPlaybackEnabled(backup.backgroundPlaybackEnabled)
-                backup.recentSearches.forEach { prefsRepository.addRecentSearch(it) }
+                setKeepScreenAwakeDuringPlayback(backup.keepScreenAwakeDuringPlayback)
+                setSleepTimerFadeOut(backup.sleepTimerFadeOut)
+                setDefaultStorageDestination(StorageDestination.fromId(backup.defaultStorageDestination))
+                setAskStorageLocationBeforeDownload(backup.askStorageLocationBeforeDownload)
+                prefsRepository.setEqualizerEnabled(backup.equalizerEnabled)
+                prefsRepository.setEqualizerPreset(backup.equalizerPreset)
+                prefsRepository.setEqualizerBands(backup.equalizerBands)
+                prefsRepository.setBassBoostStrength(backup.bassBoostStrength)
+                prefsRepository.setVirtualizerStrength(backup.virtualizerStrength)
+                backup.recentSearches.reversed().forEach { prefsRepository.addRecentSearch(it) }
 
                 if (!backup.youtubeCookieHeader.isNullOrBlank()) {
                     val manager = android.webkit.CookieManager.getInstance()
@@ -1634,6 +1928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        sleepTimerJob?.cancel()
         playbackController.release()
     }
 }
@@ -1650,7 +1945,17 @@ data class AppSettingsBackup(
     val autoExtractAudioOnDownload: Boolean,
     val audioAnimationMode: String,
     val backgroundPlaybackEnabled: Boolean,
+    val keepScreenAwakeDuringPlayback: Boolean = true,
     val audioVisualizerStyle: String,
+    val vinylTurntableTheme: String = "classic_obsidian",
+    val sleepTimerFadeOut: Boolean = true,
+    val defaultStorageDestination: String = "app_storage",
+    val askStorageLocationBeforeDownload: Boolean = true,
+    val equalizerEnabled: Boolean = false,
+    val equalizerPreset: String = "Flat",
+    val equalizerBands: List<Int> = listOf(0, 0, 0, 0, 0),
+    val bassBoostStrength: Int = 0,
+    val virtualizerStrength: Int = 0,
     val recentSearches: List<String>,
     val youtubeCookieHeader: String?
 )

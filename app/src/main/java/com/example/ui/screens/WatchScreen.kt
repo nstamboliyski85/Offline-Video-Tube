@@ -140,6 +140,7 @@ fun WatchScreen(
     onMainPlayerStartedPlaying: () -> Unit = {},
     onRemoveRecentSearch: (String) -> Unit = {},
     onClearRecentSearches: () -> Unit = {},
+    keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -488,7 +489,8 @@ fun WatchScreen(
                     onCancelCache = { onCancelCacheJob(activeClip.id) },
                     onShareOffline = onShareOffline,
                     pauseExternalNonce = watchState.pauseMainPlayerNonce,
-                    onMainPlayerStartedPlaying = onMainPlayerStartedPlaying
+                    onMainPlayerStartedPlaying = onMainPlayerStartedPlaying,
+                    keepScreenAwake = keepScreenAwake
                 )
             }
         } else if (!watchState.isSearchingYouTube) {
