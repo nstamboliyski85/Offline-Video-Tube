@@ -855,6 +855,20 @@ fun WatchScreen(
                     }
                 }
             } else {
+                // Top 10-per-page Pagination Controls
+                item(key = "search_pagination_bar_top") {
+                    SearchPaginationPanel(
+                        searchCurrentPage = searchCurrentPage,
+                        searchTotalPages = searchTotalPages,
+                        hasContinuation = !watchState.searchContinuationToken.isNullOrBlank(),
+                        isLoadingMore = watchState.isLoadingMoreSearch,
+                        onPreviousPage = onPreviousSearchPage,
+                        onNextPage = onNextSearchPage,
+                        onGoToPage = onGoToSearchPage,
+                        tagSuffix = "_top"
+                    )
+                }
+
                 items(pagedSearchResults, key = { "search_${it.id}" }) { clip ->
                     val saved = allMediaMap[clip.id]
                     FeedClipRowCard(
@@ -882,93 +896,18 @@ fun WatchScreen(
                     )
                 }
 
-                // 10-per-page Pagination Controls
+                // Bottom 10-per-page Pagination Controls
                 item(key = "search_pagination_bar") {
-                    val hasNext = searchCurrentPage < searchTotalPages || !watchState.searchContinuationToken.isNullOrBlank()
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
-                            .testTag("search_pagination_panel")
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                OutlinedButton(
-                                    onClick = onPreviousSearchPage,
-                                    enabled = searchCurrentPage > 1,
-                                    modifier = Modifier.testTag("search_prev_page")
-                                ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.ArrowBack,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Previous")
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Page $searchCurrentPage of $searchTotalPages",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    if (watchState.isLoadingMoreSearch) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp
-                                        )
-                                    }
-                                }
-
-                                Button(
-                                    onClick = onNextSearchPage,
-                                    enabled = hasNext && !watchState.isLoadingMoreSearch,
-                                    modifier = Modifier.testTag("search_next_page")
-                                ) {
-                                    Text("Next")
-                                    Spacer(Modifier.width(4.dp))
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.ArrowForward,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-
-                            if (searchTotalPages > 1) {
-                                Spacer(Modifier.height(8.dp))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    (1..searchTotalPages).forEach { pageNum ->
-                                        FilterChip(
-                                            selected = pageNum == searchCurrentPage,
-                                            onClick = { onGoToSearchPage(pageNum) },
-                                            label = { Text("$pageNum") },
-                                            modifier = Modifier
-                                                .padding(horizontal = 2.dp)
-                                                .testTag("search_page_chip_$pageNum")
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    SearchPaginationPanel(
+                        searchCurrentPage = searchCurrentPage,
+                        searchTotalPages = searchTotalPages,
+                        hasContinuation = !watchState.searchContinuationToken.isNullOrBlank(),
+                        isLoadingMore = watchState.isLoadingMoreSearch,
+                        onPreviousPage = onPreviousSearchPage,
+                        onNextPage = onNextSearchPage,
+                        onGoToPage = onGoToSearchPage,
+                        tagSuffix = ""
+                    )
                 }
             }
         }
@@ -1397,6 +1336,105 @@ private fun FeedClipRowCard(
                     modifier = Modifier.testTag("clip_playlist_${clip.id}")
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = "Add to playlist")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchPaginationPanel(
+    searchCurrentPage: Int,
+    searchTotalPages: Int,
+    hasContinuation: Boolean,
+    isLoadingMore: Boolean,
+    onPreviousPage: () -> Unit,
+    onNextPage: () -> Unit,
+    onGoToPage: (Int) -> Unit,
+    tagSuffix: String = ""
+) {
+    val extendedColors = LocalExtendedColors.current
+    val hasNext = searchCurrentPage < searchTotalPages || hasContinuation
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
+            .testTag("search_pagination_panel$tagSuffix")
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onPreviousPage,
+                    enabled = searchCurrentPage > 1,
+                    modifier = Modifier.testTag("search_prev_page$tagSuffix")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Previous")
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Page $searchCurrentPage of $searchTotalPages",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (isLoadingMore) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onNextPage,
+                    enabled = hasNext && !isLoadingMore,
+                    modifier = Modifier.testTag("search_next_page$tagSuffix")
+                ) {
+                    Text("Next")
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            if (searchTotalPages > 1) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    (1..searchTotalPages).forEach { pageNum ->
+                        FilterChip(
+                            selected = pageNum == searchCurrentPage,
+                            onClick = { onGoToPage(pageNum) },
+                            label = { Text("$pageNum") },
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .testTag("search_page_chip_${pageNum}$tagSuffix")
+                        )
+                    }
                 }
             }
         }
