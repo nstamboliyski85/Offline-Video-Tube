@@ -250,6 +250,7 @@ class Mp3CutterEngine(private val context: Context) {
         outputTitle: String,
         bitrateKbps: Int = 320,
         artist: String? = null,
+        album: String = "Offline Video Tube",
         fadeInMs: Long = 0L,
         fadeOutMs: Long = 0L,
         onProgress: (Int) -> Unit = {}
@@ -497,6 +498,13 @@ class Mp3CutterEngine(private val context: Context) {
             if (!outputFile.exists() || outputFile.length() == 0L) {
                 return@withContext Mp3CutResult.Failure("Failed to save cut MP3 file.")
             }
+
+            Mp3Id3TagHelper.writeMp3Id3Tags(
+                filePath = outputFile.absolutePath,
+                title = outputTitle.trim().ifBlank { outputFile.nameWithoutExtension },
+                artist = artist.orEmpty().trim(),
+                album = album.trim().ifBlank { "Offline Video Tube" }
+            )
 
             onProgress(100)
             Mp3CutResult.Success(

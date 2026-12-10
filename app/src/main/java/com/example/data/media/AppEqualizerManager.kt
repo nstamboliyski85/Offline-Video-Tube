@@ -2,6 +2,7 @@ package com.example.data.media
 
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
 import android.util.Log
 
@@ -30,6 +31,7 @@ class AppEqualizerManager {
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
     private var virtualizer: Virtualizer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var currentSessionId: Int = 0
 
     fun attachSession(
@@ -37,11 +39,12 @@ class AppEqualizerManager {
         enabled: Boolean,
         bands: List<Int>,
         bassBoostStrength: Int,
-        virtualizerStrength: Int
+        virtualizerStrength: Int,
+        loudnessNormalized: Boolean = false
     ) {
         if (sessionId <= 0) return
-        if (sessionId == currentSessionId && equalizer != null) {
-            updateSettings(enabled, bands, bassBoostStrength, virtualizerStrength)
+        if (sessionId == currentSessionId && (equalizer != null || loudnessEnhancer != null)) {
+            updateSettings(enabled, bands, bassBoostStrength, virtualizerStrength, loudnessNormalized)
             return
         }
         release()
@@ -62,7 +65,15 @@ class AppEqualizerManager {
                 applyVirtualizer(virtualizerStrength)
             }
         } catch (e: Exception) {
-            Log.w("AppEqualizerManager", "Audiofx not supported on this session: ${e.message}")
+            Log.w("AppEqualizerManager", "Audiofx EQ not supported on this session: ${e.message}")
+        }
+        try {
+            loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
+                setTargetGain(if (loudnessNormalized) 650 else 0)
+                this.enabled = loudnessNormalized
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "LoudnessEnhancer not supported on this session: ${e.message}")
         }
     }
 
@@ -70,7 +81,8 @@ class AppEqualizerManager {
         enabled: Boolean,
         bands: List<Int>,
         bassBoostStrength: Int,
-        virtualizerStrength: Int
+        virtualizerStrength: Int,
+        loudnessNormalized: Boolean = false
     ) {
         try {
             equalizer?.enabled = enabled
@@ -83,6 +95,14 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error updating equalizer: ${e.message}")
+        }
+        try {
+            loudnessEnhancer?.let { enhancer ->
+                enhancer.setTargetGain(if (loudnessNormalized) 650 else 0)
+                enhancer.enabled = loudnessNormalized
+            }
+        } catch (e: Exception) {
+            Log.w("AppEqualizerManager", "Error updating loudness enhancer: ${e.message}")
         }
     }
 
@@ -130,12 +150,14 @@ class AppEqualizerManager {
             equalizer?.release()
             bassBoost?.release()
             virtualizer?.release()
+            loudnessEnhancer?.release()
         } catch (e: Exception) {
             // ignore
         } finally {
             equalizer = null
             bassBoost = null
             virtualizer = null
+            loudnessEnhancer = null
             currentSessionId = 0
         }
     }

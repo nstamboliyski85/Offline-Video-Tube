@@ -25,20 +25,30 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,6 +67,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,14 +83,18 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.example.data.media.Mp3Id3Tags
+import com.example.data.media.SystemToneType
 import com.example.data.media.formatSavedLocationSummary
 import com.example.data.model.MediaItemEntity
 import com.example.ui.Mp3CutDestination
 import com.example.ui.Mp3CutterUiState
+import com.example.ui.components.EditId3TagsDialog
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatMillis
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +108,8 @@ fun Mp3CutterScreen(
         startMs: Long,
         endMs: Long,
         outputTitle: String,
+        artist: String,
+        album: String,
         destination: Mp3CutDestination,
         fadeInMs: Long,
         fadeOutMs: Long
@@ -101,9 +118,17 @@ fun Mp3CutterScreen(
         startMs: Long,
         endMs: Long,
         outputTitle: String,
+        artist: String,
+        album: String,
         fadeInMs: Long,
         fadeOutMs: Long
     ) -> Unit,
+    onSaveId3Tags: (itemId: String?, mp3FilePath: String?, title: String, artist: String, album: String) -> Unit = { _, _, _, _, _ -> },
+    onLoadId3TagsForItem: suspend (MediaItemEntity) -> Mp3Id3Tags = {
+        Mp3Id3Tags(title = it.title, artist = it.channelName, album = "Offline Video Tube")
+    },
+    onExportToSystemTone: (mp3FilePath: String?, title: String, artist: String, toneType: SystemToneType) -> Unit = { _, _, _, _ -> },
+    onOpenSoundSettings: () -> Unit = {},
     onPlayOfflineAudio: (MediaItemEntity) -> Unit,
     onShareAudio: (MediaItemEntity) -> Unit,
     onPauseMainPlayer: () -> Unit,
@@ -111,8 +136,11 @@ fun Mp3CutterScreen(
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
+    val uiScope = rememberCoroutineScope()
 
     var showSourcePickerSheet by remember { mutableStateOf(false) }
+    var editingTagsItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var editingTagsInitial by remember { mutableStateOf<Mp3Id3Tags?>(null) }
     var startMs by remember(cutterState.mp3FilePath, cutterState.durationMs) {
         mutableLongStateOf(0L)
     }
@@ -123,6 +151,15 @@ fun Mp3CutterScreen(
         mutableStateOf(
             cutterState.selectedItem?.let { "${it.title} (Cut)" } ?: ""
         )
+    }
+    var tagTitle by remember(cutterState.selectedItem?.id, cutterState.mp3FilePath, cutterState.tagTitle) {
+        mutableStateOf(cutterState.tagTitle.ifBlank { cutterState.selectedItem?.title.orEmpty() })
+    }
+    var tagArtist by remember(cutterState.selectedItem?.id, cutterState.mp3FilePath, cutterState.tagArtist) {
+        mutableStateOf(cutterState.tagArtist.ifBlank { cutterState.selectedItem?.channelName.orEmpty() })
+    }
+    var tagAlbum by remember(cutterState.selectedItem?.id, cutterState.mp3FilePath, cutterState.tagAlbum) {
+        mutableStateOf(cutterState.tagAlbum.ifBlank { "Offline Video Tube" })
     }
     var selectedDestination by remember { mutableStateOf(Mp3CutDestination.MUSIC_MP3_CUT) }
     var fadeInEnabled by remember { mutableStateOf(false) }
@@ -583,7 +620,117 @@ fun Mp3CutterScreen(
                 }
             }
 
-            // Output Settings & Cut Action
+            // ID3 Tag Editor Card (Edit Title / Artist / Album on Loaded MP3)
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large)
+                    .testTag("cutter_id3_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Edit,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "ID3 Tag Metadata",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Embedded into the loaded MP3 or automatically written to new cuts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = tagTitle,
+                        onValueChange = { tagTitle = it },
+                        label = { Text("Track Title (ID3)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cutter_id3_title_input")
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = tagArtist,
+                            onValueChange = { tagArtist = it },
+                            label = { Text("Artist (ID3)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cutter_id3_artist_input")
+                        )
+                        OutlinedTextField(
+                            value = tagAlbum,
+                            onValueChange = { tagAlbum = it },
+                            label = { Text("Album") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cutter_id3_album_input")
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                onSaveId3Tags(
+                                    selectedItem.id,
+                                    cutterState.mp3FilePath,
+                                    tagTitle,
+                                    tagArtist,
+                                    tagAlbum
+                                )
+                            },
+                            enabled = tagTitle.isNotBlank() && !cutterState.isSavingTags,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("cutter_save_id3_button")
+                        ) {
+                            if (cutterState.isSavingTags) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(if (cutterState.isSavingTags) "Saving..." else "Save Tags to Loaded MP3")
+                        }
+                    }
+                }
+            }
+
+            // Output Settings, Cut & One-Tap Ringtone/Alarm Export
             Surface(
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surface,
@@ -663,10 +810,29 @@ fun Mp3CutterScreen(
                         onClick = {
                             val fadeIn = if (fadeInEnabled) 2000L else 0L
                             val fadeOut = if (fadeOutEnabled) 2000L else 0L
+                            val resolvedArtist = tagArtist.trim().ifBlank { selectedItem.channelName }
+                            val resolvedAlbum = tagAlbum.trim().ifBlank { "Offline Video Tube" }
                             if (selectedDestination == Mp3CutDestination.CUSTOM_PICKER) {
-                                onRequestCustomSaveLocation(startMs, endMs, outputTitle, fadeIn, fadeOut)
+                                onRequestCustomSaveLocation(
+                                    startMs,
+                                    endMs,
+                                    outputTitle,
+                                    resolvedArtist,
+                                    resolvedAlbum,
+                                    fadeIn,
+                                    fadeOut
+                                )
                             } else {
-                                onCutAndSave(startMs, endMs, outputTitle, selectedDestination, fadeIn, fadeOut)
+                                onCutAndSave(
+                                    startMs,
+                                    endMs,
+                                    outputTitle,
+                                    resolvedArtist,
+                                    resolvedAlbum,
+                                    selectedDestination,
+                                    fadeIn,
+                                    fadeOut
+                                )
                             }
                         },
                         enabled = !cutterState.isCutting && (endMs - startMs) >= 300L,
@@ -684,6 +850,74 @@ fun Mp3CutterScreen(
                                 "Cut & Save MP3"
                             }
                         )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = extendedColors.subtleBorder)
+                    Spacer(Modifier.height(10.dp))
+
+                    Text(
+                        text = "One-Tap Ringtone & Alarm Export",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Export the loaded or latest cut MP3 directly into Android Ringtones or Alarms.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
+                    )
+                    Spacer(Modifier.height(8.dp))
+
+                    val toneSourcePath = cutterState.lastCutEntity?.localAudioPath
+                        ?.takeIf { File(it).exists() }
+                        ?: cutterState.mp3FilePath
+                    val toneTitle = cutterState.lastCutEntity?.title
+                        ?.takeIf { cutterState.lastCutEntity.localAudioPath == toneSourcePath }
+                        ?: tagTitle.ifBlank { selectedItem.title }
+                    val toneArtist = tagArtist.trim().ifBlank { selectedItem.channelName }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onExportToSystemTone(
+                                    toneSourcePath,
+                                    toneTitle,
+                                    toneArtist,
+                                    SystemToneType.RINGTONE
+                                )
+                            },
+                            enabled = !cutterState.isExportingTone && !toneSourcePath.isNullOrBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("cutter_export_ringtone_button")
+                        ) {
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save to Ringtones", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onExportToSystemTone(
+                                    toneSourcePath,
+                                    toneTitle,
+                                    toneArtist,
+                                    SystemToneType.ALARM
+                                )
+                            },
+                            enabled = !cutterState.isExportingTone && !toneSourcePath.isNullOrBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("cutter_export_alarm_button")
+                        ) {
+                            Icon(Icons.Rounded.Alarm, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save to Alarms", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -730,20 +964,78 @@ fun Mp3CutterScreen(
                     .border(1.dp, extendedColors.offlineReady.copy(alpha = 0.5f), MaterialTheme.shapes.medium)
                     .testTag("cutter_saved_banner")
             ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = extendedColors.offlineReady)
-                    Text(
-                        text = summary,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    cutterState.lastCutEntity?.let { cutEntity ->
-                        FilledTonalButton(onClick = { onPlayOfflineAudio(cutEntity) }) {
-                            Text("Play")
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = extendedColors.offlineReady)
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        cutterState.lastCutEntity?.let { cutEntity ->
+                            FilledTonalButton(onClick = { onPlayOfflineAudio(cutEntity) }) {
+                                Text("Play")
+                            }
+                        }
+                    }
+                    if (cutterState.lastSavedToneType != null || cutterState.lastCutEntity != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            cutterState.lastCutEntity?.let { cutEntity ->
+                                if (cutterState.lastSavedToneType != SystemToneType.RINGTONE) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onExportToSystemTone(
+                                                cutEntity.localAudioPath,
+                                                cutEntity.title,
+                                                cutEntity.channelName,
+                                                SystemToneType.RINGTONE
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Ringtone")
+                                    }
+                                }
+                                if (cutterState.lastSavedToneType != SystemToneType.ALARM) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onExportToSystemTone(
+                                                cutEntity.localAudioPath,
+                                                cutEntity.title,
+                                                cutEntity.channelName,
+                                                SystemToneType.ALARM
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Alarm")
+                                    }
+                                }
+                            }
+                            if (cutterState.lastSavedToneType != null) {
+                                OutlinedButton(
+                                    onClick = onOpenSoundSettings,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("cutter_sound_settings_button")
+                                ) {
+                                    Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Sound Settings")
+                                }
+                            }
                         }
                     }
                 }
@@ -759,6 +1051,7 @@ fun Mp3CutterScreen(
                 modifier = Modifier.padding(top = 4.dp)
             )
             recentCuts.forEach { cutItem ->
+                var cutMenuExpanded by remember { mutableStateOf(false) }
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surface,
@@ -771,7 +1064,7 @@ fun Mp3CutterScreen(
                     Row(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
                             Icons.Rounded.AudioFile,
@@ -791,7 +1084,7 @@ fun Mp3CutterScreen(
                                 cutItem.localAudioPath
                             )
                             Text(
-                                text = "${formatBytes(cutItem.downloadedBytes)}${if (!loc.isNullOrBlank()) " • $loc" else ""}",
+                                text = "${cutItem.channelName} • ${formatBytes(cutItem.downloadedBytes)}${if (!loc.isNullOrBlank()) " • $loc" else ""}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = extendedColors.mutedText,
                                 maxLines = 2,
@@ -801,8 +1094,63 @@ fun Mp3CutterScreen(
                         IconButton(onClick = { onPlayOfflineAudio(cutItem) }) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Play cut MP3")
                         }
-                        IconButton(onClick = { onShareAudio(cutItem) }) {
-                            Icon(Icons.Rounded.Share, contentDescription = "Share cut MP3")
+                        Box {
+                            IconButton(
+                                onClick = { cutMenuExpanded = true },
+                                modifier = Modifier.testTag("recent_cut_menu_${cutItem.id}")
+                            ) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "Cut options")
+                            }
+                            DropdownMenu(
+                                expanded = cutMenuExpanded,
+                                onDismissRequest = { cutMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Edit ID3 Tags") },
+                                    leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                                    onClick = {
+                                        cutMenuExpanded = false
+                                        uiScope.launch {
+                                            editingTagsInitial = onLoadId3TagsForItem(cutItem)
+                                            editingTagsItem = cutItem
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Save to Ringtones") },
+                                    leadingIcon = { Icon(Icons.Rounded.NotificationsActive, null) },
+                                    onClick = {
+                                        cutMenuExpanded = false
+                                        onExportToSystemTone(
+                                            cutItem.localAudioPath,
+                                            cutItem.title,
+                                            cutItem.channelName,
+                                            SystemToneType.RINGTONE
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Save to Alarms") },
+                                    leadingIcon = { Icon(Icons.Rounded.Alarm, null) },
+                                    onClick = {
+                                        cutMenuExpanded = false
+                                        onExportToSystemTone(
+                                            cutItem.localAudioPath,
+                                            cutItem.title,
+                                            cutItem.channelName,
+                                            SystemToneType.ALARM
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share MP3") },
+                                    leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                                    onClick = {
+                                        cutMenuExpanded = false
+                                        onShareAudio(cutItem)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -810,6 +1158,32 @@ fun Mp3CutterScreen(
         }
 
         Spacer(Modifier.height(72.dp))
+    }
+
+    val tagDialogItem = editingTagsItem
+    val tagDialogInitial = editingTagsInitial
+    if (tagDialogItem != null && tagDialogInitial != null) {
+        EditId3TagsDialog(
+            initialTitle = tagDialogInitial.title,
+            initialArtist = tagDialogInitial.artist,
+            initialAlbum = tagDialogInitial.album,
+            isSaving = cutterState.isSavingTags,
+            onDismiss = {
+                editingTagsItem = null
+                editingTagsInitial = null
+            },
+            onSave = { newTitle, newArtist, newAlbum ->
+                onSaveId3Tags(
+                    tagDialogItem.id,
+                    tagDialogItem.localAudioPath,
+                    newTitle,
+                    newArtist,
+                    newAlbum
+                )
+                editingTagsItem = null
+                editingTagsInitial = null
+            }
+        )
     }
 
     if (showSourcePickerSheet) {

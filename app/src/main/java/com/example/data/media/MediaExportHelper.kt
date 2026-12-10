@@ -1,16 +1,33 @@
 package com.example.data.media
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
+
+enum class SystemToneType(
+    val label: String,
+    val folderName: String
+) {
+    RINGTONE("Ringtone", "Ringtones/OfflineVideoTube"),
+    ALARM("Alarm", "Alarms/OfflineVideoTube");
+
+    fun resolveAndroidDirectory(): String = when (this) {
+        RINGTONE -> Environment.DIRECTORY_RINGTONES
+        ALARM -> Environment.DIRECTORY_ALARMS
+    }
+}
 
 internal fun resolveMediaShareMimeType(filePath: String, isAudio: Boolean): String {
     val ext = filePath.substringAfterLast('.', "").lowercase()
@@ -114,6 +131,26 @@ fun resolveStreamMediaExtension(
         }
     }
     return if (isAudioHint) "mp3" else "mp4"
+}
+
+data class DiscoveredOfflineMedia(
+    val displayName: String,
+    val extension: String,
+    val isAudio: Boolean,
+    val sizeBytes: Long,
+    val locationLabel: String,
+    val contentUri: Uri? = null,
+    val localFilePath: String? = null
+)
+
+fun normalizeMediaMatchKey(rawNameOrTitle: String): String {
+    val withoutExt = rawNameOrTitle.substringBeforeLast('.', rawNameOrTitle)
+    val withoutCutSuffix = withoutExt
+        .replace(Regex("_[0-9a-fA-F]{4}$"), "")
+        .replace(Regex("_\\d{1,4}$"), "")
+    return withoutCutSuffix
+        .lowercase()
+        .replace(Regex("[^a-z0-9]+"), "")
 }
 
 object MediaExportHelper {
@@ -375,5 +412,284 @@ object MediaExportHelper {
             } ?: error("Failed to open target URI output stream")
             Unit
         }
+    }
+
+    suspend fun copyContentUriToAppStorage(
+        context: Context,
+        uri: Uri,
+        targetFile: File
+    ): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            targetFile.parentFile?.mkdirs()
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(targetFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: error("Unable to open input stream")
+            targetFile.exists() && targetFile.length() > 0L
+        }.getOrDefault(false)
+    }
+
+    suspend fun scanPublicOfflineFoldersForMedia(
+        context: Context
+    ): List<DiscoveredOfflineMedia> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<DiscoveredOfflineMedia>()
+        val seenKeys = mutableSetOf<String>()
+
+        fun addLocalDir(dir: File, isAudioDir: Boolean, labelPrefix: String) {
+            if (!dir.exists() || !dir.isDirectory) return
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile && file.length() > 0L) {
+                    val ext = file.extension.lowercase()
+                    val validExt = ext in KNOWN_AUDIO_EXTENSIONS || ext in KNOWN_VIDEO_EXTENSIONS
+                    if (!validExt) return@forEach
+                    val isAudio = isAudioDir || isAudioMediaExtension(ext)
+                    val dedupKey = "file:${file.absolutePath}"
+                    if (seenKeys.add(dedupKey)) {
+                        results.add(
+                            DiscoveredOfflineMedia(
+                                displayName = file.name,
+                                extension = ext,
+                                isAudio = isAudio,
+                                sizeBytes = file.length(),
+                                locationLabel = "$labelPrefix/${file.name}",
+                                localFilePath = file.absolutePath
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        addLocalDir(File(context.filesDir, "offline_videos"), false, "App Offline Storage (offline_videos")
+        addLocalDir(File(context.filesDir, "offline_audio"), true, "App Offline Storage (offline_audio")
+        addLocalDir(File(context.filesDir, "offline_audio/mp3Cut"), true, "App Offline Storage (offline_audio/mp3Cut")
+
+        val resolver = context.contentResolver
+
+        fun queryCollection(
+            collectionUri: Uri,
+            defaultIsAudio: Boolean,
+            folderFallback: String
+        ) {
+            runCatching {
+                val projection = buildList {
+                    add(MediaStore.MediaColumns._ID)
+                    add(MediaStore.MediaColumns.DISPLAY_NAME)
+                    add(MediaStore.MediaColumns.SIZE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(MediaStore.MediaColumns.RELATIVE_PATH)
+                    }
+                }.toTypedArray()
+
+                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                } else {
+                    null
+                }
+                val selectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    arrayOf("%OfflineVideoTube%")
+                } else {
+                    null
+                }
+
+                resolver.query(collectionUri, projection, selection, selectionArgs, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val relCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    } else -1
+
+                    while (cursor.moveToNext()) {
+                        val id = if (idCol >= 0) cursor.getLong(idCol) else continue
+                        val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else continue
+                        if (displayName.isBlank()) continue
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        val relPath = if (relCol >= 0) cursor.getString(relCol).orEmpty() else folderFallback
+                        if (!relPath.contains("OfflineVideoTube", ignoreCase = true) && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                            continue
+                        }
+                        val ext = displayName.substringAfterLast('.', "").lowercase()
+                        val validExt = ext in KNOWN_AUDIO_EXTENSIONS || ext in KNOWN_VIDEO_EXTENSIONS
+                        if (!validExt) continue
+                        val isAudio = defaultIsAudio || isAudioMediaExtension(ext)
+                        val contentUri = ContentUris.withAppendedId(collectionUri, id)
+                        val cleanRel = relPath.trimEnd('/')
+                        val dedupKey = "uri:$contentUri"
+                        if (seenKeys.add(dedupKey)) {
+                            results.add(
+                                DiscoveredOfflineMedia(
+                                    displayName = displayName,
+                                    extension = ext,
+                                    isAudio = isAudio,
+                                    sizeBytes = size,
+                                    locationLabel = "$cleanRel/$displayName",
+                                    contentUri = contentUri
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val videoCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val audioCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+        queryCollection(videoCollection, defaultIsAudio = false, folderFallback = "Movies/OfflineVideoTube")
+        queryCollection(audioCollection, defaultIsAudio = true, folderFallback = "Music/OfflineVideoTube")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            queryCollection(
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                defaultIsAudio = false,
+                folderFallback = "Downloads/OfflineVideoTube"
+            )
+        }
+
+        results
+    }
+
+    suspend fun scanTreeUriForMedia(
+        context: Context,
+        treeUri: Uri
+    ): List<DiscoveredOfflineMedia> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<DiscoveredOfflineMedia>()
+        val resolver = context.contentResolver
+
+        fun walkFolder(docId: String, pathPrefix: String, depth: Int) {
+            if (depth > 3) return
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            runCatching {
+                resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+
+                    while (cursor.moveToNext()) {
+                        val childId = if (idCol >= 0) cursor.getString(idCol) else continue
+                        val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else continue
+                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            walkFolder(childId, "$pathPrefix/$name", depth + 1)
+                        } else {
+                            val ext = name.substringAfterLast('.', "").lowercase()
+                            val validExt = ext in KNOWN_AUDIO_EXTENSIONS || ext in KNOWN_VIDEO_EXTENSIONS
+                            if (validExt) {
+                                val isAudio = mime.startsWith("audio/") || isAudioMediaExtension(ext)
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                                results.add(
+                                    DiscoveredOfflineMedia(
+                                        displayName = name,
+                                        extension = ext,
+                                        isAudio = isAudio,
+                                        sizeBytes = size,
+                                        locationLabel = "$pathPrefix/$name",
+                                        contentUri = docUri
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (!rootDocId.isNullOrBlank()) {
+            val rootName = rootDocId.substringAfterLast(':').ifBlank { "Selected Folder" }
+            walkFolder(rootDocId, rootName, 0)
+        }
+        results
+    }
+
+    suspend fun exportAudioToSystemTones(
+        context: Context,
+        sourceAudioPath: String,
+        displayTitle: String,
+        artist: String = "",
+        toneType: SystemToneType
+    ): Result<Pair<Uri, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourceAudioPath)
+            require(source.exists() && source.length() > 0L) { "MP3 audio file not found" }
+            val ext = source.extension.lowercase().ifBlank { "mp3" }
+            val mimeType = resolveMediaShareMimeType(sourceAudioPath, isAudio = true)
+            val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Custom_${toneType.label}")
+            val cleanArtist = artist.trim().take(120)
+            val resolver = context.contentResolver
+
+            val relativeFolder = "${toneType.resolveAndroidDirectory()}/OfflineVideoTube"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    if (cleanArtist.isNotEmpty()) {
+                        put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                    }
+                    put(MediaStore.Audio.Media.ALBUM, "Offline Video Tube")
+                    put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, relativeFolder)
+                    put(MediaStore.Audio.Media.IS_RINGTONE, if (toneType == SystemToneType.RINGTONE) 1 else 0)
+                    put(MediaStore.Audio.Media.IS_ALARM, if (toneType == SystemToneType.ALARM) 1 else 0)
+                    put(MediaStore.Audio.Media.IS_NOTIFICATION, 0)
+                    put(MediaStore.Audio.Media.IS_MUSIC, 0)
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+                val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val itemUri = resolver.insert(collection, values)
+                    ?: error("Could not save to ${toneType.folderName}")
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Failed to write ${toneType.label} audio")
+                values.clear()
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+                itemUri to "${toneType.folderName}/$cleanTitle.$ext"
+            } else {
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    if (cleanArtist.isNotEmpty()) {
+                        put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                    }
+                    put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Audio.Media.IS_RINGTONE, if (toneType == SystemToneType.RINGTONE) 1 else 0)
+                    put(MediaStore.Audio.Media.IS_ALARM, if (toneType == SystemToneType.ALARM) 1 else 0)
+                    put(MediaStore.Audio.Media.IS_MUSIC, 0)
+                }
+                val itemUri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Could not save to ${toneType.label} library")
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Failed to write ${toneType.label} audio")
+                itemUri to "${toneType.folderName}/$cleanTitle.$ext"
+            }
+        }
+    }
+
+    fun openSystemSoundSettings(context: Context): Boolean {
+        return runCatching {
+            val intent = Intent(Settings.ACTION_SOUND_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.isSuccess
     }
 }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -41,18 +42,22 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueuePlayNext
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -70,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,6 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.formatSavedLocationSummary
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.FolderWithContent
@@ -89,6 +96,7 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.ui.LibraryFilter
 import com.example.ui.components.AddClipsToContainerSheet
+import com.example.ui.components.EditId3TagsDialog
 import com.example.ui.components.FolderDialog
 import com.example.ui.components.MovePlaylistToFolderDialog
 import com.example.ui.components.MoveTrackPositionDialog
@@ -96,6 +104,7 @@ import com.example.ui.components.PlaylistNameDialog
 import com.example.ui.components.folderIconForKey
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatBytes
+import kotlinx.coroutines.launch
 
 @Composable
 fun LibraryScreen(
@@ -146,8 +155,19 @@ fun LibraryScreen(
     onShowPlaylistPickerForSingle: (String) -> Unit,
     onImportLocalMedia: () -> Unit,
     onOpenInMp3Cutter: (MediaItemEntity) -> Unit = {},
+    onLoadId3TagsForItem: suspend (MediaItemEntity) -> Mp3Id3Tags = {
+        Mp3Id3Tags(title = it.title, artist = it.channelName, album = "Offline Video Tube")
+    },
+    onSaveId3Tags: (itemId: String?, mp3FilePath: String?, title: String, artist: String, album: String) -> Unit = { _, _, _, _, _ -> },
+    onPlayNext: (MediaItemEntity) -> Unit = {},
+    onAddToQueue: (MediaItemEntity) -> Unit = {},
+    onScanDeviceFolders: () -> Unit = {},
+    isScanningFolders: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val uiScope = rememberCoroutineScope()
+    var editingId3Item by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var editingId3Initial by remember { mutableStateOf<Mp3Id3Tags?>(null) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var editingFolder by remember { mutableStateOf<FolderWithContent?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
@@ -277,7 +297,18 @@ fun LibraryScreen(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onScanDeviceFolders,
+                        enabled = !isScanningFolders,
+                        modifier = Modifier.testTag("library_scan_folders_button")
+                    ) {
+                        if (isScanningFolders) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Scan OfflineVideoTube folders")
+                        }
+                    }
                     FilledTonalButton(
                         onClick = onImportLocalMedia,
                         contentPadding = PaddingValues(horizontal = 12.dp),
@@ -565,6 +596,14 @@ fun LibraryScreen(
                                 onShareItem = { audioOnly -> onShareItem(item, audioOnly) },
                                 onAddToPlaylist = { onShowPlaylistPickerForSingle(item.id) },
                                 onCutMp3 = { onOpenInMp3Cutter(item) },
+                                onEditId3Tags = {
+                                    uiScope.launch {
+                                        editingId3Initial = onLoadId3TagsForItem(item)
+                                        editingId3Item = item
+                                    }
+                                },
+                                onPlayNext = { onPlayNext(item) },
+                                onAddToQueue = { onAddToQueue(item) },
                                 onDelete = { onDeleteItem(item.id) }
                             )
                         }
@@ -680,6 +719,31 @@ fun LibraryScreen(
             showAddClipsToPlaylistId = null
         }
     }
+
+    val tagItem = editingId3Item
+    val tagInitial = editingId3Initial
+    if (tagItem != null && tagInitial != null) {
+        EditId3TagsDialog(
+            initialTitle = tagInitial.title,
+            initialArtist = tagInitial.artist,
+            initialAlbum = tagInitial.album,
+            onDismiss = {
+                editingId3Item = null
+                editingId3Initial = null
+            },
+            onSave = { newTitle, newArtist, newAlbum ->
+                onSaveId3Tags(
+                    tagItem.id,
+                    tagItem.localAudioPath,
+                    newTitle,
+                    newArtist,
+                    newAlbum
+                )
+                editingId3Item = null
+                editingId3Initial = null
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -697,6 +761,9 @@ private fun LibraryMediaCard(
     onShareItem: (Boolean) -> Unit,
     onAddToPlaylist: () -> Unit,
     onCutMp3: () -> Unit,
+    onEditId3Tags: () -> Unit = {},
+    onPlayNext: () -> Unit = {},
+    onAddToQueue: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -862,6 +929,22 @@ private fun LibraryMediaCard(
                                     onPlayAudio()
                                 }
                             )
+                            DropdownMenuItem(
+                                text = { Text("Play Next") },
+                                leadingIcon = { Icon(Icons.Rounded.QueuePlayNext, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPlayNext()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Add to Queue") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAddToQueue()
+                                }
+                            )
                         }
                         val needsMp3 = !item.isOfflineAudioAvailable ||
                             !item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)
@@ -918,6 +1001,16 @@ private fun LibraryMediaCard(
                                 onClick = {
                                     menuExpanded = false
                                     onCutMp3()
+                                }
+                            )
+                        }
+                        if (item.isOfflineAudioAvailable && item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)) {
+                            DropdownMenuItem(
+                                text = { Text("Edit MP3 ID3 Tags") },
+                                leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEditId3Tags()
                                 }
                             )
                         }

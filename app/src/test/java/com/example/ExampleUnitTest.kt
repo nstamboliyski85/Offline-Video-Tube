@@ -35,8 +35,11 @@ import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.clampCutRangeMs
 import com.example.data.media.computeFadeGain
+import com.example.data.media.computeCrossfadeGain
 import com.example.data.media.computeWaveformBuckets
 import com.example.data.media.formatSavedLocationSummary
+import com.example.data.media.normalizeMediaMatchKey
+import com.example.data.media.reorderQueueList
 import com.example.data.media.resolveUniqueCutFile
 import com.example.ui.AppSettingsBackup
 import com.example.ui.FolderBackup
@@ -44,7 +47,9 @@ import com.example.ui.MediaClipBackup
 import com.example.ui.PlaylistBackup
 import com.example.ui.components.AudioVisualizerStyle
 import com.example.ui.components.VinylTurntableTheme
+import com.example.ui.components.computeSeekSwipeTargetMs
 import com.example.ui.components.computeSpectrumBarAmplitude
+import com.example.ui.components.computeVerticalGestureFraction
 import com.example.ui.components.sliceSuggestedClipsPage
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
@@ -766,5 +771,152 @@ class ExampleUnitTest {
         assertEquals("Road Trip", decoded.playlists[0].name)
         assertEquals("Favorites", decoded.playlists[0].folderName)
         assertEquals(listOf("yt_abc"), decoded.playlists[0].mediaIds)
+        assertEquals(0, decoded.crossfadeSeconds)
+        assertFalse(decoded.loudnessNormalizationEnabled)
+    }
+
+    @Test
+    fun computeCrossfadeGain_appliesFadeInFadeOutAndRespectsOffMode() {
+        assertEquals(1f, computeCrossfadeGain(1000L, 60_000L, 0, true, 100L, true), 0.001f)
+        // Fade-in near track start
+        val earlyFadeIn = computeCrossfadeGain(200L, 60_000L, 4, true, 0L, true)
+        assertEquals(0.15f, earlyFadeIn, 0.01f)
+        // Steady middle playback
+        val steady = computeCrossfadeGain(30_000L, 60_000L, 4, true, 10_000L, false)
+        assertEquals(1f, steady, 0.001f)
+        // Fade-out 2s before end of 4s window -> ~0.525f
+        val lateFadeOut = computeCrossfadeGain(58_000L, 60_000L, 4, true, 20_000L, false)
+        assertTrue(lateFadeOut in 0.45f..0.60f)
+        // No fade-out if no next track
+        assertEquals(1f, computeCrossfadeGain(59_000L, 60_000L, 4, false, 20_000L, false), 0.001f)
+    }
+
+    @Test
+    fun reorderQueueList_movesItemsSafelyAndHandlesOutOfBounds() {
+        val items = listOf("A", "B", "C", "D")
+        assertEquals(listOf("B", "C", "A", "D"), reorderQueueList(items, 0, 2))
+        assertEquals(listOf("A", "D", "B", "C"), reorderQueueList(items, 3, 1))
+        assertEquals(items, reorderQueueList(items, -1, 2))
+        assertEquals(items, reorderQueueList(items, 1, 9))
+        assertEquals(items, reorderQueueList(items, 2, 2))
+    }
+
+    @Test
+    fun normalizeMediaMatchKey_normalizesTitlesExtensionsAndSuffixes() {
+        assertEquals(
+            normalizeMediaMatchKey("Papi Hans - Умирам да живея (Official Video)"),
+            normalizeMediaMatchKey("Papi Hans - Умирам да живея (Official Video)_a1B2.mp4")
+        )
+        assertEquals(
+            normalizeMediaMatchKey("Lo-Fi Beats: Study Mix"),
+            normalizeMediaMatchKey("Lo-Fi Beats Study Mix.mp3")
+        )
+    }
+
+    @Test
+    fun playerGestureMath_computesSeekTargetsAndVerticalFractions() {
+        // Horizontal drag halfway right across 90s cap -> +45s
+        assertEquals(
+            65_000L,
+            computeSeekSwipeTargetMs(
+                startPositionMs = 20_000L,
+                dragDeltaPx = 500f,
+                surfaceWidthPx = 1000f,
+                durationMs = 180_000L
+            )
+        )
+        // Clamped at 0 and durationMs
+        assertEquals(0L, computeSeekSwipeTargetMs(5_000L, -500f, 1000f, 120_000L))
+        assertEquals(50_000L, computeSeekSwipeTargetMs(40_000L, 900f, 1000f, 50_000L))
+
+        // Dragging up (negative deltaY) increases brightness/volume fraction
+        val raised = computeVerticalGestureFraction(0.5f, dragDeltaY = -200f, surfaceHeightPx = 1000f)
+        assertEquals(0.75f, raised, 0.01f)
+        val lowered = computeVerticalGestureFraction(0.5f, dragDeltaY = 200f, surfaceHeightPx = 1000f)
+        assertEquals(0.25f, lowered, 0.01f)
+        assertEquals(1f, computeVerticalGestureFraction(0.9f, -500f, 1000f), 0.001f)
+    }
+
+    @Test
+    fun appSettingsBackup_preservesCrossfadeAndLoudnessNorm() {
+        val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val backup = AppSettingsBackup(
+            themePreference = "SYSTEM",
+            wifiOnlyDownload = false,
+            chargingOnlyOvernight = false,
+            overnightEnabled = false,
+            overnightHour = 2,
+            overnightMinute = 0,
+            audioQualityKbps = 320,
+            autoExtractAudioOnDownload = true,
+            audioAnimationMode = "ANIMATED",
+            backgroundPlaybackEnabled = true,
+            audioVisualizerStyle = "Vinyl Video",
+            crossfadeSeconds = 4,
+            loudnessNormalizationEnabled = true,
+            recentSearches = emptyList(),
+            youtubeCookieHeader = null
+        )
+        val encoded = jsonCodec.encodeToString(backup)
+        val decoded = jsonCodec.decodeFromString<AppSettingsBackup>(encoded)
+        assertEquals(4, decoded.crossfadeSeconds)
+        assertTrue(decoded.loudnessNormalizationEnabled)
+    }
+
+    @Test
+    fun mp3Id3TagHelper_writesReadsAndUpdatesUnicodeTagsWithoutCorruptingAudioFrames() {
+        val fakeAudioPayload = byteArrayOf(
+            0xFF.toByte(), 0xFB.toByte(), 0xE0.toByte(), 0x00.toByte(),
+            0x12, 0x34, 0x56, 0x78
+        )
+        val tagged = com.example.data.media.Mp3Id3TagHelper.patchMp3BytesWithId3Tags(
+            mp3Bytes = fakeAudioPayload,
+            title = "Умирам да живея (Live)",
+            artist = "Papi Hans",
+            album = "Offline Video Tube"
+        )
+        assertTrue(tagged.size > fakeAudioPayload.size + 128)
+        assertEquals('I'.code.toByte(), tagged[0])
+        assertEquals('D'.code.toByte(), tagged[1])
+        assertEquals('3'.code.toByte(), tagged[2])
+
+        val readFirst = com.example.data.media.Mp3Id3TagHelper.readMp3Id3TagsFromBytes(tagged)
+        assertEquals("Умирам да живея (Live)", readFirst.title)
+        assertEquals("Papi Hans", readFirst.artist)
+        assertEquals("Offline Video Tube", readFirst.album)
+
+        // Verify audio frame bytes remain intact between ID3v2 header and ID3v1 footer
+        val v2Size = com.example.data.media.Mp3Id3TagHelper.computeId3v2TotalTagBytes(
+            tagged.copyOfRange(0, 10),
+            tagged.size.toLong()
+        ).toInt()
+        val extractedPayload = tagged.copyOfRange(v2Size, tagged.size - 128)
+        assertTrue(fakeAudioPayload.contentEquals(extractedPayload))
+
+        // Re-patch with updated Title & Artist and ensure old tag is cleanly replaced
+        val updated = com.example.data.media.Mp3Id3TagHelper.patchMp3BytesWithId3Tags(
+            mp3Bytes = tagged,
+            title = "Кекс (Ringtone Cut)",
+            artist = "Папи Ханс",
+            album = "My Mix"
+        )
+        val readUpdated = com.example.data.media.Mp3Id3TagHelper.readMp3Id3TagsFromBytes(updated)
+        assertEquals("Кекс (Ringtone Cut)", readUpdated.title)
+        assertEquals("Папи Ханс", readUpdated.artist)
+        assertEquals("My Mix", readUpdated.album)
+
+        val updatedV2Size = com.example.data.media.Mp3Id3TagHelper.computeId3v2TotalTagBytes(
+            updated.copyOfRange(0, 10),
+            updated.size.toLong()
+        ).toInt()
+        assertTrue(fakeAudioPayload.contentEquals(updated.copyOfRange(updatedV2Size, updated.size - 128)))
+    }
+
+    @Test
+    fun systemToneType_and_mp3CutDestination_exposeRingtoneAndAlarmFolders() {
+        assertEquals("Ringtones/OfflineVideoTube", com.example.data.media.SystemToneType.RINGTONE.folderName)
+        assertEquals("Alarms/OfflineVideoTube", com.example.data.media.SystemToneType.ALARM.folderName)
+        assertTrue(com.example.ui.Mp3CutDestination.entries.contains(com.example.ui.Mp3CutDestination.RINGTONES))
+        assertTrue(com.example.ui.Mp3CutDestination.entries.contains(com.example.ui.Mp3CutDestination.ALARMS))
     }
 }

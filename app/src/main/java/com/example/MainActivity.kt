@@ -1,7 +1,11 @@
 package com.example
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -92,6 +96,7 @@ import com.example.ui.components.PasteExternalUrlSheet
 import com.example.data.media.AppCache
 import com.example.data.media.sanitizeMediaFileName
 import com.example.ui.Mp3CutDestination
+import com.example.ui.components.QueueSheet
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.SleepTimerSheet
 import com.example.ui.components.StorageLocationSheet
@@ -105,6 +110,7 @@ import com.example.ui.screens.Mp3CutterScreen
 import com.example.ui.screens.WatchScreen
 import com.example.ui.theme.OfflineVideoTubeTheme
 import com.example.ui.theme.ThemePreference
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -128,6 +134,7 @@ data object CachedRoute
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val isInPipModeFlow = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -136,9 +143,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by viewModel.userSettings.collectAsStateWithLifecycle()
+            val isInPipMode by isInPipModeFlow.collectAsStateWithLifecycle()
 
             OfflineVideoTubeTheme(themePreference = settings.themePreference) {
-                OfflineYouTubeApp(viewModel = viewModel)
+                OfflineYouTubeApp(
+                    viewModel = viewModel,
+                    isInPipMode = isInPipMode,
+                    onEnterPipMode = ::enterVideoPipMode
+                )
             }
         }
     }
@@ -146,6 +158,43 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingShareIntent(intent)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (canEnterVideoPip()) {
+            enterVideoPipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeFlow.value = isInPictureInPictureMode
+    }
+
+    private fun canEnterVideoPip(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val pState = viewModel.playerState.value
+        return pState.isFullPlayerOpen &&
+            pState.currentItem?.isOfflineVideoAvailable == true &&
+            !pState.isAudioOnlyMode &&
+            pState.isPlaying
+    }
+
+    private fun enterVideoPipMode() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val pState = viewModel.playerState.value
+        if (pState.currentItem?.isOfflineVideoAvailable == true && !pState.isAudioOnlyMode) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
     }
 
     override fun onStop() {
@@ -175,12 +224,17 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OfflineYouTubeApp(viewModel: MainViewModel) {
+fun OfflineYouTubeApp(
+    viewModel: MainViewModel,
+    isInPipMode: Boolean = false,
+    onEnterPipMode: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showEqualizerSheet by remember { mutableStateOf(false) }
+    var showQueueSheet by remember { mutableStateOf(false) }
     var showYouTubeSignInDialog by remember { mutableStateOf(false) }
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
@@ -210,9 +264,17 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val activePlayer by viewModel.playbackController.activePlayer.collectAsStateWithLifecycle()
     val mp3CutterState by viewModel.mp3CutterState.collectAsStateWithLifecycle()
     val offlineSuggestionsState by viewModel.offlineSuggestionsState.collectAsStateWithLifecycle()
+    val isScanningFolders by viewModel.isScanningDeviceFolders.collectAsStateWithLifecycle()
+    val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
     val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
+
+    val pickScanFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        treeUri?.let { viewModel.scanDeviceFoldersForOfflineMedia(it) }
+    }
 
     // Zero-permission SAF media importer (supports video & audio)
     val importMediaLauncher = rememberLauncherForActivityResult(
@@ -240,6 +302,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 startMs = req.startMs,
                 endMs = req.endMs,
                 outputTitle = req.outputTitle,
+                artist = req.artist,
+                album = req.album,
                 destination = Mp3CutDestination.CUSTOM_PICKER,
                 customTargetUri = uri,
                 fadeInMs = req.fadeInMs,
@@ -747,7 +811,19 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onOpenInMp3Cutter = { item ->
                                         viewModel.selectMediaForMp3Cutter(item)
                                         navigateTab(Mp3CutterRoute)
-                                    }
+                                    },
+                                    onLoadId3TagsForItem = viewModel::loadMp3Id3TagsForItem,
+                                    onSaveId3Tags = viewModel::saveMp3Id3Tags,
+                                    onPlayNext = { item ->
+                                        viewModel.playNextInQueue(item, audioOnly = !item.isOfflineVideoAvailable)
+                                    },
+                                    onAddToQueue = { item ->
+                                        viewModel.addItemToQueue(item, audioOnly = !item.isOfflineVideoAvailable)
+                                    },
+                                    onScanDeviceFolders = {
+                                        viewModel.scanDeviceFoldersForOfflineMedia(treeUri = null)
+                                    },
+                                    isScanningFolders = isScanningFolders
                                 )
                             }
 
@@ -759,27 +835,35 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onImportDeviceFile = {
                                         importCutterMediaLauncher.launch(arrayOf("audio/*", "video/*"))
                                     },
-                                    onCutAndSave = { startMs, endMs, outputTitle, dest, fadeInMs, fadeOutMs ->
+                                    onCutAndSave = { startMs, endMs, outputTitle, artist, album, dest, fadeInMs, fadeOutMs ->
                                         viewModel.cutAndSaveMp3(
                                             startMs = startMs,
                                             endMs = endMs,
                                             outputTitle = outputTitle,
+                                            artist = artist,
+                                            album = album,
                                             destination = dest,
                                             fadeInMs = fadeInMs,
                                             fadeOutMs = fadeOutMs
                                         )
                                     },
-                                    onRequestCustomSaveLocation = { startMs, endMs, outputTitle, fadeInMs, fadeOutMs ->
+                                    onRequestCustomSaveLocation = { startMs, endMs, outputTitle, artist, album, fadeInMs, fadeOutMs ->
                                         pendingCustomCutParams = PendingCutSaveRequest(
                                             startMs = startMs,
                                             endMs = endMs,
                                             outputTitle = outputTitle,
+                                            artist = artist,
+                                            album = album,
                                             fadeInMs = fadeInMs,
                                             fadeOutMs = fadeOutMs
                                         )
                                         val suggested = "${sanitizeMediaFileName(outputTitle.ifBlank { "Audio_Cut" }, "mp3_cut")}.mp3"
                                         createCutMp3Launcher.launch(suggested)
                                     },
+                                    onSaveId3Tags = viewModel::saveMp3Id3Tags,
+                                    onLoadId3TagsForItem = viewModel::loadMp3Id3TagsForItem,
+                                    onExportToSystemTone = viewModel::exportMp3ToSystemTone,
+                                    onOpenSoundSettings = viewModel::openSystemSoundSettings,
                                     onPlayOfflineAudio = { item ->
                                         viewModel.playbackController.playItem(item, audioOnly = true)
                                     },
@@ -814,7 +898,13 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onCancelCacheJob = viewModel::cancelCacheJob,
                                     onCancelAllCacheJobs = viewModel::cancelAllCacheJobs,
                                     onShareOffline = viewModel::shareMediaItem,
-                                    onExportVideoToMovies = viewModel::exportVideoToDeviceMovies
+                                    onExportVideoToMovies = viewModel::exportVideoToDeviceMovies,
+                                    onPlayNext = { item ->
+                                        viewModel.playNextInQueue(item, audioOnly = !item.isOfflineVideoAvailable)
+                                    },
+                                    onAddToQueue = { item ->
+                                        viewModel.addItemToQueue(item, audioOnly = !item.isOfflineVideoAvailable)
+                                    }
                                 )
                             }
                         }
@@ -860,6 +950,10 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                     viewModel.playbackController.setPlaybackSpeed(next)
                 },
                 onToggleRepeat = { viewModel.playbackController.toggleRepeat() },
+                onToggleShuffle = { viewModel.playbackController.toggleShuffle() },
+                onOpenQueue = { showQueueSheet = true },
+                isInPipMode = isInPipMode,
+                onEnterPipMode = onEnterPipMode,
                 onExportAudio = viewModel::exportAudioToDeviceMusic,
                 onExportVideo = viewModel::exportVideoToDeviceMovies,
                 onShareItem = viewModel::shareMediaItem,
@@ -974,6 +1068,11 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 showSettingsSheet = false
                 showEqualizerSheet = true
             },
+            onCrossfadeSecondsSelect = viewModel::setCrossfadeSeconds,
+            onLoudnessNormalizationChange = viewModel::setLoudnessNormalizationEnabled,
+            onScanDeviceFolders = { viewModel.scanDeviceFoldersForOfflineMedia(treeUri = null) },
+            onPickFolderToScan = { pickScanFolderLauncher.launch(null) },
+            isScanningFolders = isScanningFolders,
             onExportBackupToFile = {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
                 exportBackupLauncher.launch("OfflineVideoTube_Backup_$stamp.json")
@@ -1009,7 +1108,48 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             onBandChange = viewModel::setEqualizerBandLevel,
             onBassBoostChange = viewModel::setBassBoostStrength,
             onVirtualizerChange = viewModel::setVirtualizerStrength,
+            onToggleLoudnessNormalization = viewModel::setLoudnessNormalizationEnabled,
             onDismiss = { showEqualizerSheet = false }
+        )
+    }
+
+    if (showQueueSheet) {
+        QueueSheet(
+            playerState = playerState,
+            onJumpToTrack = { idx -> viewModel.playbackController.jumpToQueueIndex(idx) },
+            onMoveQueueItem = { from, to -> viewModel.playbackController.moveQueueItem(from, to) },
+            onRemoveFromQueue = { idx -> viewModel.playbackController.removeFromQueue(idx) },
+            onToggleShuffle = { viewModel.playbackController.toggleShuffle() },
+            onToggleRepeat = { viewModel.playbackController.toggleRepeat() },
+            onDismiss = { showQueueSheet = false }
+        )
+    }
+
+    if (pendingRestoredClips.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPendingRestoredClips,
+            title = { Text("Re-download Restored Clips?") },
+            text = {
+                Text(
+                    "${pendingRestoredClips.size} restored clip${if (pendingRestoredClips.size == 1) "" else "s"} from your backup don't have local offline files on this device yet. Download them from cache now or keep links only?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::confirmDownloadPendingRestoredClips,
+                    modifier = Modifier.testTag("confirm_redownload_restored_button")
+                ) {
+                    Text("Download (${pendingRestoredClips.size})")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = viewModel::dismissPendingRestoredClips,
+                    modifier = Modifier.testTag("keep_links_only_restored_button")
+                ) {
+                    Text("Keep Links Only")
+                }
+            }
         )
     }
 
@@ -1135,6 +1275,8 @@ private data class PendingCutSaveRequest(
     val startMs: Long,
     val endMs: Long,
     val outputTitle: String,
+    val artist: String,
+    val album: String,
     val fadeInMs: Long,
     val fadeOutMs: Long
 )

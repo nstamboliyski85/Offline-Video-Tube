@@ -39,6 +39,8 @@ class PlaybackService : MediaSessionService() {
     @Volatile
     private var lastVirtualizer: Int = 0
     @Volatile
+    private var lastLoudnessNormalized: Boolean = false
+    @Volatile
     private var activeExoPlayer: ExoPlayer? = null
 
     override fun onCreate() {
@@ -93,7 +95,8 @@ class PlaybackService : MediaSessionService() {
                     enabled = lastEqEnabled,
                     bands = lastEqBands,
                     bassBoostStrength = lastBassBoost,
-                    virtualizerStrength = lastVirtualizer
+                    virtualizerStrength = lastVirtualizer,
+                    loudnessNormalized = lastLoudnessNormalized
                 )
             }
         })
@@ -105,6 +108,7 @@ class PlaybackService : MediaSessionService() {
                 lastEqBands = settings.equalizerBands
                 lastBassBoost = settings.bassBoostStrength
                 lastVirtualizer = settings.virtualizerStrength
+                lastLoudnessNormalized = settings.loudnessNormalizationEnabled
                 val sessionId = activeExoPlayer?.audioSessionId ?: 0
                 if (sessionId > 0) {
                     equalizerManager.attachSession(
@@ -112,7 +116,8 @@ class PlaybackService : MediaSessionService() {
                         enabled = settings.equalizerEnabled,
                         bands = settings.equalizerBands,
                         bassBoostStrength = settings.bassBoostStrength,
-                        virtualizerStrength = settings.virtualizerStrength
+                        virtualizerStrength = settings.virtualizerStrength,
+                        loudnessNormalized = settings.loudnessNormalizationEnabled
                     )
                 }
             }

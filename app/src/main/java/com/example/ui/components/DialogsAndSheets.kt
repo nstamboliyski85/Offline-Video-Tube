@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,10 +39,16 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Podcasts
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import android.content.ClipboardManager
@@ -103,6 +110,7 @@ import com.example.data.local.AudioAnimationMode
 import com.example.data.local.StorageDestination
 import com.example.data.local.UserSettings
 import com.example.data.media.EqualizerPresets
+import com.example.data.media.OfflinePlayerState
 import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
@@ -112,6 +120,7 @@ import com.example.ui.ExternalUrlSheetState
 import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.theme.ThemePreference
+import com.example.ui.util.formatDurationSeconds
 import kotlin.math.roundToInt
 
 val FOLDER_ICON_OPTIONS: List<Pair<String, String>> = listOf(
@@ -588,6 +597,11 @@ fun SettingsSheet(
     onAskStorageLocationBeforeDownloadChange: (Boolean) -> Unit = {},
     onOpenSleepTimer: () -> Unit = {},
     onOpenEqualizer: () -> Unit = {},
+    onCrossfadeSecondsSelect: (Int) -> Unit = {},
+    onLoudnessNormalizationChange: (Boolean) -> Unit = {},
+    onScanDeviceFolders: () -> Unit = {},
+    onPickFolderToScan: () -> Unit = {},
+    isScanningFolders: Boolean = false,
     onExportBackupToFile: () -> Unit = {},
     onImportBackupFromFile: () -> Unit = {},
     onExportBackupJsonDialog: () -> Unit = {},
@@ -813,6 +827,73 @@ fun SettingsSheet(
                 testTag = "settings_auto_extract"
             )
 
+            Spacer(Modifier.height(12.dp))
+            Text("Crossfade Transitions", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Smoothly fade volume between consecutive tracks in your playback queue",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0, 2, 4, 6).forEach { seconds ->
+                    FilterChip(
+                        selected = settings.crossfadeSeconds == seconds,
+                        onClick = { onCrossfadeSecondsSelect(seconds) },
+                        label = { Text(if (seconds == 0) "Off" else "${seconds}s") },
+                        modifier = Modifier.testTag("settings_crossfade_$seconds")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            SettingSwitchRow(
+                title = "Loudness Normalization",
+                subtitle = "Keep perceived volume steady across quiet and loud offline tracks",
+                checked = settings.loudnessNormalizationEnabled,
+                onCheckedChange = onLoudnessNormalizationChange,
+                testTag = "settings_loudness_normalization"
+            )
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+            Text("Device Storage Recovery", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Scan Movies, Music (including mp3Cut), and Downloads for existing OfflineVideoTube clips, or pick a folder after reinstalling.",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = onScanDeviceFolders,
+                    enabled = !isScanningFolders,
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .testTag("settings_scan_folders_button")
+                ) {
+                    if (isScanningFolders) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isScanningFolders) "Scanning..." else "Scan Folders", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onPickFolderToScan,
+                    enabled = !isScanningFolders,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_pick_folder_button")
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pick Folder", maxLines = 1)
+                }
+            }
+
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = extendedColors.subtleBorder)
             Spacer(Modifier.height(12.dp))
@@ -995,6 +1076,7 @@ fun EqualizerSheet(
     onBandChange: (bandIndex: Int, levelDb: Int) -> Unit,
     onBassBoostChange: (Int) -> Unit,
     onVirtualizerChange: (Int) -> Unit,
+    onToggleLoudnessNormalization: (Boolean) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -1119,6 +1201,15 @@ fun EqualizerSheet(
                 valueRange = 0f..1000f,
                 enabled = settings.equalizerEnabled,
                 modifier = Modifier.testTag("eq_virtualizer_slider")
+            )
+
+            Spacer(Modifier.height(10.dp))
+            SettingSwitchRow(
+                title = "Loudness Normalization",
+                subtitle = "Boost quiet tracks and even out playback volume across clips",
+                checked = settings.loudnessNormalizationEnabled,
+                onCheckedChange = onToggleLoudnessNormalization,
+                testTag = "eq_loudness_norm_switch"
             )
 
             Spacer(Modifier.height(20.dp))
@@ -2145,5 +2236,263 @@ fun MoveTrackPositionDialog(
         }
     )
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QueueSheet(
+    playerState: OfflinePlayerState,
+    onJumpToTrack: (Int) -> Unit,
+    onMoveQueueItem: (fromIndex: Int, toIndex: Int) -> Unit,
+    onRemoveFromQueue: (Int) -> Unit,
+    onToggleShuffle: () -> Unit,
+    onToggleRepeat: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Up Next Queue",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        text = buildString {
+                            append("${playerState.queue.size} track${if (playerState.queue.size == 1) "" else "s"}")
+                            if (!playerState.playlistTitle.isNullOrBlank()) {
+                                append(" • ${playerState.playlistTitle}")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = playerState.isShuffleEnabled,
+                        onClick = onToggleShuffle,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Shuffle") },
+                        modifier = Modifier.testTag("queue_sheet_shuffle")
+                    )
+                    FilterChip(
+                        selected = playerState.repeatAll,
+                        onClick = onToggleRepeat,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Repeat, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Repeat") },
+                        modifier = Modifier.testTag("queue_sheet_repeat")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            if (playerState.queue.isEmpty()) {
+                Text(
+                    text = "Your playback queue is empty. Play a clip or tap Add to Queue from your Library.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = extendedColors.mutedText,
+                    modifier = Modifier.padding(vertical = 24.dp)
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .testTag("queue_sheet_list"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(
+                        items = playerState.queue,
+                        key = { idx, item -> "${idx}_${item.id}" }
+                    ) { index, item ->
+                        val isCurrent = index == playerState.currentIndex
+                        Surface(
+                            onClick = { onJumpToTrack(index) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isCurrent) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (isCurrent) 1.5.dp else 1.dp,
+                                    color = if (isCurrent) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .testTag("queue_item_${index}_${item.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isCurrent) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GraphicEq,
+                                        contentDescription = "Now playing",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                } else {
+                                    Text(
+                                        text = "${index + 1}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = extendedColors.mutedText,
+                                        modifier = Modifier.width(20.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(item.channelName)
+                                            if (item.durationSeconds > 0L) {
+                                                append(" • ${formatDurationSeconds(item.durationSeconds)}")
+                                            }
+                                            if (item.isOfflineVideoAvailable) append(" • MP4")
+                                            else if (item.isOfflineAudioAvailable) append(" • MP3")
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (playerState.queue.size > 1) {
+                                    IconButton(
+                                        onClick = { onMoveQueueItem(index, index - 1) },
+                                        enabled = index > 0,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("queue_move_up_$index")
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up")
+                                    }
+                                    IconButton(
+                                        onClick = { onMoveQueueItem(index, index + 1) },
+                                        enabled = index < playerState.queue.lastIndex,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("queue_move_down_$index")
+                                    ) {
+                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down")
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemoveFromQueue(index) },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("queue_remove_$index")
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remove from queue")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+fun EditId3TagsDialog(
+    initialTitle: String,
+    initialArtist: String,
+    initialAlbum: String = "Offline Video Tube",
+    isSaving: Boolean = false,
+    onDismiss: () -> Unit,
+    onSave: (title: String, artist: String, album: String) -> Unit
+) {
+    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
+    var artist by remember(initialArtist) { mutableStateOf(initialArtist) }
+    var album by remember(initialAlbum) { mutableStateOf(initialAlbum) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit MP3 ID3 Tags") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Updates embedded ID3v2.3 & ID3v1 Title, Artist, and Album metadata directly inside the MP3 file.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Track Title (TIT2)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("id3_dialog_title_input")
+                )
+                OutlinedTextField(
+                    value = artist,
+                    onValueChange = { artist = it },
+                    label = { Text("Artist (TPE1)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("id3_dialog_artist_input")
+                )
+                OutlinedTextField(
+                    value = album,
+                    onValueChange = { album = it },
+                    label = { Text("Album (TALB)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("id3_dialog_album_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(title.trim(), artist.trim(), album.trim()) },
+                enabled = title.isNotBlank() && !isSaving,
+                modifier = Modifier.testTag("id3_dialog_save_button")
+            ) {
+                Text(if (isSaving) "Saving..." else "Save Tags")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
 
 

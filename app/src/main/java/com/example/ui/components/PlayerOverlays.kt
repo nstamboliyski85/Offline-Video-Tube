@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -7,6 +11,8 @@ import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cached
@@ -41,11 +48,13 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
@@ -67,10 +76,18 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -97,7 +114,10 @@ import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import com.example.ui.util.formatMillis
+import kotlinx.coroutines.delay
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 fun <T> sliceSuggestedClipsPage(
     items: List<T>,
@@ -107,6 +127,28 @@ fun <T> sliceSuggestedClipsPage(
     if (items.isEmpty() || pageSize <= 0) return emptyList()
     val safePage = currentPage.coerceAtLeast(1)
     return items.drop((safePage - 1) * pageSize).take(pageSize)
+}
+
+fun computeSeekSwipeTargetMs(
+    startPositionMs: Long,
+    dragDeltaPx: Float,
+    surfaceWidthPx: Float,
+    durationMs: Long,
+    maxSpanMs: Long = 90_000L
+): Long {
+    if (surfaceWidthPx <= 1f || durationMs <= 0L) return startPositionMs.coerceAtLeast(0L)
+    val span = minOf(durationMs, maxSpanMs).toFloat()
+    val deltaMs = ((dragDeltaPx / surfaceWidthPx) * span).toLong()
+    return (startPositionMs + deltaMs).coerceIn(0L, durationMs)
+}
+
+fun computeVerticalGestureFraction(
+    startFraction: Float,
+    dragDeltaY: Float,
+    surfaceHeightPx: Float
+): Float {
+    if (surfaceHeightPx <= 1f) return startFraction.coerceIn(0f, 1f)
+    return (startFraction - (dragDeltaY / (surfaceHeightPx * 0.8f))).coerceIn(0f, 1f)
 }
 
 @Composable
@@ -255,6 +297,10 @@ fun FullOfflinePlayerScreen(
     onToggleMode: (Boolean) -> Unit,
     onCycleSpeed: () -> Unit,
     onToggleRepeat: () -> Unit,
+    onToggleShuffle: () -> Unit = {},
+    onOpenQueue: () -> Unit = {},
+    isInPipMode: Boolean = false,
+    onEnterPipMode: () -> Unit = {},
     onExportAudio: (MediaItemEntity) -> Unit,
     onExportVideo: (MediaItemEntity) -> Unit = {},
     onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
@@ -305,6 +351,38 @@ fun FullOfflinePlayerScreen(
                 AppCache.getClipCacheStatus(context, liveItem.id, stream, liveItem.youtubeVideoId).isInCache
             } else false
         }
+    }
+
+    if (isInPipMode && !playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .testTag("pip_video_container")
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        player = exoPlayer
+                        useController = false
+                    }
+                },
+                update = { view ->
+                    if (view.player !== exoPlayer) {
+                        view.player = exoPlayer
+                    }
+                    if (view.useController) {
+                        view.useController = false
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        return
     }
 
     BackHandler(onBack = onCollapse)
@@ -361,6 +439,21 @@ fun FullOfflinePlayerScreen(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        !playerState.isAudioOnlyMode &&
+                        liveItem.isOfflineVideoAvailable
+                    ) {
+                        IconButton(
+                            onClick = onEnterPipMode,
+                            modifier = Modifier.testTag("full_player_pip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = "Picture in Picture",
+                                tint = extendedColors.mutedText
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onOpenEqualizer,
                         modifier = Modifier.testTag("full_player_equalizer")
@@ -398,14 +491,130 @@ fun FullOfflinePlayerScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            // Media Surface or Minimalist Audio Card
+            // Media Surface with Double-Tap Seek, Horizontal Scrub, Vertical Brightness & Volume Gestures
             if (!playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
+                var gestureHudText by remember { mutableStateOf<String?>(null) }
+                var hudClearNonce by remember { mutableIntStateOf(0) }
+                var activePlayerView by remember { mutableStateOf<PlayerView?>(null) }
+                val latestPosMs by rememberUpdatedState(playerState.positionMs)
+                val latestDurationMs by rememberUpdatedState(playerState.durationMs)
+
+                LaunchedEffect(hudClearNonce) {
+                    if (hudClearNonce > 0) {
+                        delay(900L)
+                        gestureHudText = null
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
                         .clip(MaterialTheme.shapes.large)
                         .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .pointerInput(liveItem.id) {
+                            detectTapGestures(
+                                onTap = {
+                                    activePlayerView?.let { pv ->
+                                        if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
+                                    }
+                                },
+                                onDoubleTap = { offset ->
+                                    val isLeftHalf = offset.x < size.width / 2f
+                                    onSeekBy(if (isLeftHalf) -10_000L else 10_000L)
+                                    gestureHudText = if (isLeftHalf) "Rewind -10s" else "Forward +10s"
+                                    hudClearNonce++
+                                }
+                            )
+                        }
+                        .pointerInput(liveItem.id) {
+                            var gestureAxis = 0 // 0=none, 1=horizontal seek, 2=left brightness, 3=right volume
+                            var startX = 0f
+                            var startPosMs = 0L
+                            var totalDragX = 0f
+                            var totalDragY = 0f
+                            var startFraction = 0.5f
+                            var pendingSeekMs: Long? = null
+
+                            val activity = context as? Activity
+                            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    gestureAxis = 0
+                                    startX = offset.x
+                                    startPosMs = latestPosMs
+                                    totalDragX = 0f
+                                    totalDragY = 0f
+                                    pendingSeekMs = null
+                                },
+                                onDragEnd = {
+                                    pendingSeekMs?.let { onSeekTo(it) }
+                                    pendingSeekMs = null
+                                    hudClearNonce++
+                                },
+                                onDragCancel = {
+                                    pendingSeekMs = null
+                                    hudClearNonce++
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    totalDragX += dragAmount.x
+                                    totalDragY += dragAmount.y
+                                    if (gestureAxis == 0 && (abs(totalDragX) > 14f || abs(totalDragY) > 14f)) {
+                                        if (abs(totalDragX) > abs(totalDragY)) {
+                                            gestureAxis = 1
+                                        } else if (startX < size.width / 2f) {
+                                            gestureAxis = 2
+                                            val currentBright = activity?.window?.attributes?.screenBrightness ?: -1f
+                                            startFraction = if (currentBright < 0f) 0.5f else currentBright.coerceIn(0.05f, 1f)
+                                        } else {
+                                            gestureAxis = 3
+                                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
+                                            startFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                                        }
+                                    }
+
+                                    when (gestureAxis) {
+                                        1 -> {
+                                            val target = computeSeekSwipeTargetMs(
+                                                startPositionMs = startPosMs,
+                                                dragDeltaPx = totalDragX,
+                                                surfaceWidthPx = size.width.toFloat(),
+                                                durationMs = latestDurationMs
+                                            )
+                                            pendingSeekMs = target
+                                            gestureHudText = "Seek ${formatMillis(target)}"
+                                        }
+                                        2 -> {
+                                            val next = computeVerticalGestureFraction(
+                                                startFraction = startFraction,
+                                                dragDeltaY = totalDragY,
+                                                surfaceHeightPx = size.height.toFloat()
+                                            ).coerceIn(0.05f, 1f)
+                                            activity?.window?.let { w ->
+                                                val lp = w.attributes
+                                                lp.screenBrightness = next
+                                                w.attributes = lp
+                                            }
+                                            gestureHudText = "Brightness ${(next * 100).roundToInt()}%"
+                                        }
+                                        3 -> {
+                                            val next = computeVerticalGestureFraction(
+                                                startFraction = startFraction,
+                                                dragDeltaY = totalDragY,
+                                                surfaceHeightPx = size.height.toFloat()
+                                            )
+                                            val targetVol = (next * maxVol).roundToInt().coerceIn(0, maxVol)
+                                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                            gestureHudText = "Volume ${(next * 100).roundToInt()}%"
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("full_player_video_surface")
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -418,17 +627,39 @@ fun FullOfflinePlayerScreen(
                                 useController = true
                                 setShowPreviousButton(false)
                                 setShowNextButton(false)
+                                activePlayerView = this
                             }
                         },
                         update = { view ->
+                            activePlayerView = view
                             if (view.player !== exoPlayer) {
                                 view.player = exoPlayer
+                            }
+                            if (!view.useController) {
+                                view.useController = true
                             }
                             view.setShowPreviousButton(false)
                             view.setShowNextButton(false)
                         },
                         modifier = Modifier.fillMaxSize()
                     )
+
+                    gestureHudText?.let { hudText ->
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.Black.copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .testTag("video_gesture_hud")
+                        ) {
+                            Text(
+                                text = hudText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                 }
             } else {
                 FullAudioVisualizerStage(
@@ -566,10 +797,12 @@ fun FullOfflinePlayerScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            // Utility Row: Speed, Repeat, Stop
+            // Utility Row: Speed, Shuffle, Repeat, Queue, Stop
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilledTonalButton(
@@ -580,6 +813,23 @@ fun FullOfflinePlayerScreen(
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = "${playerState.playbackSpeed}x",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onToggleShuffle,
+                    modifier = Modifier.testTag("full_player_shuffle")
+                ) {
+                    Icon(
+                        Icons.Rounded.Shuffle,
+                        contentDescription = null,
+                        tint = if (playerState.isShuffleEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (playerState.isShuffleEnabled) "Shuffle On" else "Shuffle",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
@@ -596,7 +846,19 @@ fun FullOfflinePlayerScreen(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (playerState.repeatAll) "Repeat On" else "Repeat Off",
+                        text = if (playerState.repeatAll) "Repeat" else "Repeat Off",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onOpenQueue,
+                    modifier = Modifier.testTag("full_player_queue_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "Queue (${playerState.queue.size})",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }

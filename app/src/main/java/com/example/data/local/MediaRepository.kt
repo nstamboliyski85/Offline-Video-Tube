@@ -3,6 +3,12 @@ package com.example.data.local
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.data.media.DiscoveredOfflineMedia
+import com.example.data.media.MediaExportHelper
+import com.example.data.media.Mp3Id3TagHelper
+import com.example.data.media.normalizeMediaMatchKey
+import com.example.data.media.resolveUniqueLocalFile
+import com.example.data.media.sanitizeMediaFileName
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
@@ -344,6 +350,9 @@ class MediaRepository(
         dao.deletePlaylist(playlistId)
     }
 
+    suspend fun getPlaylistMediaIds(playlistId: Long): Set<String> =
+        dao.getPlaylistCrossRefs(playlistId).map { it.mediaId }.toSet()
+
     suspend fun addMediaToPlaylist(playlistId: Long, mediaId: String) {
         val nextSortOrder = dao.getMaxPlaylistSortOrder(playlistId) + 1
         dao.addMediaToPlaylist(
@@ -479,5 +488,184 @@ class MediaRepository(
         }
 
         Triple(clipsRestored, foldersRestored, playlistsRestored)
+    }
+
+    suspend fun relinkOrImportDiscoveredMedia(
+        discovered: List<DiscoveredOfflineMedia>
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        if (discovered.isEmpty()) return@withContext 0 to 0
+
+        val currentEntities = dao.getAllMediaSnapshot().toMutableList()
+        val existingVideoPaths = currentEntities.mapNotNull { path ->
+            path.localVideoPath?.takeIf { File(it).exists() }?.let { File(it).absolutePath }
+        }.toMutableSet()
+        val existingAudioPaths = currentEntities.mapNotNull { path ->
+            path.localAudioPath?.takeIf { File(it).exists() }?.let { File(it).absolutePath }
+        }.toMutableSet()
+
+        val byNormKey = linkedMapOf<String, MutableList<MediaItemEntity>>()
+        fun indexEntity(entity: MediaItemEntity) {
+            val keys = buildSet {
+                add(normalizeMediaMatchKey(entity.title))
+                add(normalizeMediaMatchKey(sanitizeMediaFileName(entity.title, entity.id)))
+            }
+            keys.filter { it.isNotBlank() }.forEach { key ->
+                byNormKey.getOrPut(key) { mutableListOf() }.add(entity)
+            }
+        }
+        currentEntities.forEach(::indexEntity)
+
+        var relinkedCount = 0
+        var importedCount = 0
+
+        for (item in discovered) {
+            val directLocal = item.localFilePath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+            if (directLocal != null) {
+                val abs = directLocal.absolutePath
+                if ((!item.isAudio && abs in existingVideoPaths) || (item.isAudio && abs in existingAudioPaths)) {
+                    continue
+                }
+            }
+
+            val matchKey = normalizeMediaMatchKey(item.displayName)
+            val candidateList = if (matchKey.isNotBlank()) byNormKey[matchKey].orEmpty() else emptyList()
+
+            val matchedEntity = candidateList.firstOrNull { candidate ->
+                if (item.isAudio) {
+                    candidate.localAudioPath.isNullOrBlank() || !File(candidate.localAudioPath).exists()
+                } else {
+                    candidate.localVideoPath.isNullOrBlank() || !File(candidate.localVideoPath).exists()
+                }
+            }
+
+            // Skip standalone re-import if an active offline entity with the exact same normalized title & format already exists
+            val alreadyHasSameFormatEntity = candidateList.any { candidate ->
+                if (item.isAudio) {
+                    !candidate.localAudioPath.isNullOrBlank() && File(candidate.localAudioPath).exists()
+                } else {
+                    !candidate.localVideoPath.isNullOrBlank() && File(candidate.localVideoPath).exists()
+                }
+            }
+            if (matchedEntity == null && alreadyHasSameFormatEntity) {
+                continue
+            }
+
+            val targetId = matchedEntity?.id ?: "local_${UUID.randomUUID().toString().take(8)}"
+            val resolvedFile: File? = if (directLocal != null) {
+                directLocal
+            } else if (item.contentUri != null) {
+                val subDirName = when {
+                    item.isAudio && item.locationLabel.contains("mp3Cut", ignoreCase = true) -> "offline_audio/mp3Cut"
+                    item.isAudio -> "offline_audio"
+                    else -> "offline_videos"
+                }
+                val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
+                val baseTitle = item.displayName.substringBeforeLast('.').ifBlank { targetId }
+                val outFile = resolveUniqueLocalFile(targetDir, baseTitle, item.extension, targetId)
+                val copied = MediaExportHelper.copyContentUriToAppStorage(context, item.contentUri, outFile)
+                if (copied) outFile else null
+            } else {
+                null
+            }
+
+            if (resolvedFile == null || !resolvedFile.exists() || resolvedFile.length() <= 0L) {
+                continue
+            }
+
+            if (matchedEntity != null) {
+                val updated = if (item.isAudio) {
+                    matchedEntity.copy(
+                        localAudioPath = resolvedFile.absolutePath,
+                        downloadStatus = DownloadStatus.COMPLETED,
+                        downloadProgress = 100,
+                        downloadedBytes = maxOf(matchedEntity.downloadedBytes, resolvedFile.length()),
+                        totalBytes = maxOf(matchedEntity.totalBytes, resolvedFile.length()),
+                        audioExtractionStatus = ExtractionStatus.COMPLETED,
+                        audioExtractionProgress = 100,
+                        savedLocationLabel = item.locationLabel
+                    )
+                } else {
+                    matchedEntity.copy(
+                        localVideoPath = resolvedFile.absolutePath,
+                        downloadStatus = DownloadStatus.COMPLETED,
+                        downloadType = DownloadMediaType.VIDEO,
+                        downloadProgress = 100,
+                        downloadedBytes = maxOf(matchedEntity.downloadedBytes, resolvedFile.length()),
+                        totalBytes = maxOf(matchedEntity.totalBytes, resolvedFile.length()),
+                        savedLocationLabel = item.locationLabel
+                    )
+                }
+                dao.upsertMedia(updated)
+                val idx = currentEntities.indexOfFirst { it.id == updated.id }
+                if (idx >= 0) currentEntities[idx] = updated
+                if (item.isAudio) existingAudioPaths.add(resolvedFile.absolutePath)
+                else existingVideoPaths.add(resolvedFile.absolutePath)
+                relinkedCount++
+            } else {
+                val cleanTitle = item.displayName.substringBeforeLast('.').ifBlank { item.displayName }
+                val newEntity = MediaItemEntity(
+                    id = targetId,
+                    title = cleanTitle,
+                    channelName = if (item.locationLabel.contains("mp3Cut", ignoreCase = true)) {
+                        "Restored MP3 Cut"
+                    } else {
+                        "Device OfflineVideoTube"
+                    },
+                    sourceUrl = item.contentUri?.toString() ?: resolvedFile.toURI().toString(),
+                    platformName = if (item.isAudio) "Device Audio" else "Device Video",
+                    watchedAt = System.currentTimeMillis(),
+                    downloadStatus = DownloadStatus.COMPLETED,
+                    downloadType = if (item.isAudio) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
+                    downloadProgress = 100,
+                    downloadedBytes = resolvedFile.length(),
+                    totalBytes = resolvedFile.length(),
+                    localVideoPath = if (!item.isAudio) resolvedFile.absolutePath else null,
+                    localAudioPath = if (item.isAudio) resolvedFile.absolutePath else null,
+                    audioExtractionStatus = if (item.isAudio) ExtractionStatus.COMPLETED else ExtractionStatus.NONE,
+                    audioExtractionProgress = if (item.isAudio) 100 else 0,
+                    savedLocationLabel = item.locationLabel
+                )
+                dao.upsertMedia(newEntity)
+                currentEntities.add(newEntity)
+                indexEntity(newEntity)
+                if (item.isAudio) existingAudioPaths.add(resolvedFile.absolutePath)
+                else existingVideoPaths.add(resolvedFile.absolutePath)
+                importedCount++
+            }
+        }
+
+        relinkedCount to importedCount
+    }
+
+    suspend fun updateMp3Id3Metadata(
+        itemId: String?,
+        mp3FilePath: String?,
+        title: String,
+        artist: String,
+        album: String
+    ): Result<MediaItemEntity?> {
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
+        val cleanAlbum = album.trim().ifBlank { "Offline Video Tube" }
+        require(cleanTitle.isNotEmpty()) { "Title cannot be empty" }
+
+        val targetPath = mp3FilePath?.takeIf { it.isNotBlank() }
+            ?: itemId?.let { dao.getMediaById(it)?.localAudioPath }
+        if (!targetPath.isNullOrBlank() && File(targetPath).let { it.exists() && it.extension.equals("mp3", ignoreCase = true) }) {
+            Mp3Id3TagHelper.writeMp3Id3Tags(
+                filePath = targetPath,
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum
+            ).getOrElse { return Result.failure(it) }
+        }
+
+        if (!itemId.isNullOrBlank()) {
+            val existing = dao.getMediaById(itemId)
+            val resolvedArtist = cleanArtist.ifBlank { existing?.channelName ?: "Offline Media" }
+            dao.updateTitleAndArtist(itemId, cleanTitle, resolvedArtist)
+            return Result.success(dao.getMediaById(itemId))
+        }
+        return Result.success(null)
     }
 }

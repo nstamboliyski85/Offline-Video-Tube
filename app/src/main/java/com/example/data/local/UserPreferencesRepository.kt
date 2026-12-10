@@ -85,6 +85,8 @@ data class UserSettings(
     val equalizerBands: List<Int> = listOf(0, 0, 0, 0, 0),
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
+    val crossfadeSeconds: Int = 0,
+    val loudnessNormalizationEnabled: Boolean = false,
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -113,6 +115,8 @@ class UserPreferencesRepository(private val context: Context) {
         val EQUALIZER_BANDS = stringPreferencesKey("equalizer_bands_json")
         val BASS_BOOST = intPreferencesKey("bass_boost_strength")
         val VIRTUALIZER = intPreferencesKey("virtualizer_strength")
+        val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
+        val LOUDNESS_NORMALIZATION = booleanPreferencesKey("loudness_normalization_enabled")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -162,6 +166,8 @@ class UserPreferencesRepository(private val context: Context) {
             equalizerBands = eqBands,
             bassBoostStrength = prefs[Keys.BASS_BOOST] ?: 0,
             virtualizerStrength = prefs[Keys.VIRTUALIZER] ?: 0,
+            crossfadeSeconds = (prefs[Keys.CROSSFADE_SECONDS] ?: 0).coerceIn(0, 8),
+            loudnessNormalizationEnabled = prefs[Keys.LOUDNESS_NORMALIZATION] ?: false,
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -245,6 +251,14 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setVirtualizerStrength(strength: Int) {
         context.dataStore.edit { it[Keys.VIRTUALIZER] = strength.coerceIn(0, 1000) }
+    }
+
+    suspend fun setCrossfadeSeconds(seconds: Int) {
+        context.dataStore.edit { it[Keys.CROSSFADE_SECONDS] = seconds.coerceIn(0, 8) }
+    }
+
+    suspend fun setLoudnessNormalizationEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LOUDNESS_NORMALIZATION] = enabled }
     }
 
     suspend fun addRecentSearch(query: String) {

@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -29,13 +30,17 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,6 +91,8 @@ fun CachedScreen(
     onCancelAllCacheJobs: () -> Unit,
     onShareOffline: (MediaItemEntity, Boolean) -> Unit,
     onExportVideoToMovies: (MediaItemEntity) -> Unit,
+    onPlayNext: (MediaItemEntity) -> Unit = {},
+    onAddToQueue: (MediaItemEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -268,6 +275,12 @@ fun CachedScreen(
                         },
                         onExportVideoToMovies = {
                             item.savedEntity?.let(onExportVideoToMovies)
+                        },
+                        onPlayNext = {
+                            item.savedEntity?.let(onPlayNext)
+                        },
+                        onAddToQueue = {
+                            item.savedEntity?.let(onAddToQueue)
                         }
                     )
                 }
@@ -316,9 +329,12 @@ private fun CachedClipCard(
     onRetryCache: () -> Unit,
     onCancelJob: () -> Unit,
     onShareOffline: (Boolean) -> Unit,
-    onExportVideoToMovies: () -> Unit
+    onExportVideoToMovies: () -> Unit,
+    onPlayNext: () -> Unit = {},
+    onAddToQueue: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
+    var queueMenuExpanded by remember { mutableStateOf(false) }
     val clip = item.clip
     val saved = item.savedEntity
     val status = item.cacheStatus
@@ -610,15 +626,46 @@ private fun CachedClipCard(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
-                        IconButton(
-                            onClick = onExportVideoToMovies,
-                            modifier = Modifier.testTag("cached_export_movies_${clip.id}")
-                        ) {
-                            Icon(
-                                Icons.Rounded.FileDownload,
-                                contentDescription = "Save to Movies folder",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { queueMenuExpanded = true },
+                                modifier = Modifier.testTag("cached_queue_menu_${clip.id}")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.MoreVert,
+                                    contentDescription = "Queue & Export options",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = queueMenuExpanded,
+                                onDismissRequest = { queueMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Play Next") },
+                                    leadingIcon = { Icon(Icons.Rounded.QueuePlayNext, null) },
+                                    onClick = {
+                                        queueMenuExpanded = false
+                                        onPlayNext()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Add to Queue") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, null) },
+                                    onClick = {
+                                        queueMenuExpanded = false
+                                        onAddToQueue()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Save to Movies Folder") },
+                                    leadingIcon = { Icon(Icons.Rounded.FileDownload, null) },
+                                    onClick = {
+                                        queueMenuExpanded = false
+                                        onExportVideoToMovies()
+                                    }
+                                )
+                            }
                         }
                     }
                     status.isFullyCached -> {

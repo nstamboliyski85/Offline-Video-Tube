@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -36,6 +37,48 @@ internal fun resolveInitialStartPositionMs(savedPositionMs: Long, durationSecond
     return if (safePos >= (durationMs - 2500L).coerceAtLeast(0L)) 0L else safePos
 }
 
+internal fun computeCrossfadeGain(
+    positionMs: Long,
+    durationMs: Long,
+    crossfadeSeconds: Int,
+    hasNextTrack: Boolean,
+    elapsedSinceTrackStartMs: Long,
+    fadeInAfterTransition: Boolean
+): Float {
+    if (crossfadeSeconds <= 0) return 1f
+    val fadeOutWindowMs = crossfadeSeconds * 1000L
+    val fadeInWindowMs = (fadeOutWindowMs * 0.65f).toLong().coerceAtLeast(800L)
+
+    val fadeInGain = if (fadeInAfterTransition && elapsedSinceTrackStartMs in 0 until fadeInWindowMs) {
+        val ratio = elapsedSinceTrackStartMs.toFloat() / fadeInWindowMs.toFloat()
+        (0.15f + 0.85f * ratio).coerceIn(0.15f, 1f)
+    } else {
+        1f
+    }
+
+    val fadeOutGain = if (hasNextTrack && durationMs > (fadeOutWindowMs * 2L + 1000L)) {
+        val remainingMs = (durationMs - positionMs).coerceAtLeast(0L)
+        if (remainingMs in 0L..fadeOutWindowMs) {
+            val ratio = remainingMs.toFloat() / fadeOutWindowMs.toFloat()
+            (0.05f + 0.95f * ratio).coerceIn(0.05f, 1f)
+        } else {
+            1f
+        }
+    } else {
+        1f
+    }
+
+    return minOf(fadeInGain, fadeOutGain).coerceIn(0.05f, 1f)
+}
+
+internal fun <T> reorderQueueList(list: List<T>, fromIndex: Int, toIndex: Int): List<T> {
+    if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return list
+    val mutable = list.toMutableList()
+    val item = mutable.removeAt(fromIndex)
+    mutable.add(toIndex, item)
+    return mutable
+}
+
 data class OfflinePlayerState(
     val currentItem: MediaItemEntity? = null,
     val queue: List<MediaItemEntity> = emptyList(),
@@ -46,6 +89,7 @@ data class OfflinePlayerState(
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
     val repeatAll: Boolean = false,
+    val isShuffleEnabled: Boolean = false,
     val isFullPlayerOpen: Boolean = false,
     val playlistTitle: String? = null
 )
@@ -85,6 +129,11 @@ class OfflinePlaybackController(
 
     private var positionJob: Job? = null
     private var pendingPlayback: PendingQueuePlayback? = null
+    private var crossfadeSeconds: Int = 0
+    private var sleepVolumeMultiplier: Float = 1f
+    private var crossfadeVolumeMultiplier: Float = 1f
+    private var fadeInAfterTransition: Boolean = false
+    private var trackTransitionStartRealtimeMs: Long = 0L
 
     private fun requestPauseExternalPlayers() {
         _pauseExternalPlayersNonce.update { it + 1L }
@@ -104,12 +153,30 @@ class OfflinePlaybackController(
             }
         }
 
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            _state.update { it.copy(isShuffleEnabled = shuffleModeEnabled) }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _state.update { it.copy(repeatAll = repeatMode == Player.REPEAT_MODE_ALL) }
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val player = _activePlayer.value ?: return
             val idx = player.currentMediaItemIndex
             val queue = _state.value.queue
             val nextItem = queue.getOrNull(idx) ?: mediaItem?.let(::mediaItemToFallbackEntity)
             val extras = mediaItem?.mediaMetadata?.extras
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && crossfadeSeconds > 0) {
+                fadeInAfterTransition = true
+                trackTransitionStartRealtimeMs = SystemClock.elapsedRealtime()
+                crossfadeVolumeMultiplier = 0.2f
+                applyEffectivePlayerVolume()
+            } else {
+                fadeInAfterTransition = false
+                crossfadeVolumeMultiplier = 1f
+                applyEffectivePlayerVolume()
+            }
             _state.update {
                 val nextAudioOnly = if (extras?.containsKey(EXTRA_IS_AUDIO_ONLY) == true) {
                     extras.getBoolean(EXTRA_IS_AUDIO_ONLY, it.isAudioOnlyMode)
@@ -221,7 +288,8 @@ class OfflinePlaybackController(
                     durationMs = player.duration.coerceAtLeast(0L),
                     positionMs = player.currentPosition.coerceAtLeast(0L),
                     playbackSpeed = player.playbackParameters.speed,
-                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL
+                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL,
+                    isShuffleEnabled = player.shuffleModeEnabled
                 )
             }
             if (player.isPlaying) {
@@ -255,7 +323,8 @@ class OfflinePlaybackController(
                     durationMs = player.duration.coerceAtLeast(0L),
                     positionMs = player.currentPosition.coerceAtLeast(0L),
                     playbackSpeed = player.playbackParameters.speed,
-                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL
+                    repeatAll = player.repeatMode == Player.REPEAT_MODE_ALL,
+                    isShuffleEnabled = player.shuffleModeEnabled
                 )
             }
             if (player.isPlaying) {
@@ -302,6 +371,57 @@ class OfflinePlaybackController(
         )
     }
 
+    private fun buildMediaItemForEntity(
+        entity: MediaItemEntity,
+        audioOnly: Boolean,
+        playlistTitle: String?
+    ): MediaItem? {
+        val localVideo = entity.localVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val localAudio = entity.localAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+
+        val streamUrl = if (localVideo == null && localAudio == null) {
+            entity.directStreamUrl?.takeIf { it.isNotBlank() }
+                ?: AppCache.getRegisteredStreamUrl(appContext, entity.id)
+        } else null
+
+        val cacheStatus = if (streamUrl != null) {
+            AppCache.getClipCacheStatus(appContext, entity.id, streamUrl, entity.youtubeVideoId)
+        } else null
+
+        val mediaUri = when {
+            localVideo != null -> Uri.fromFile(localVideo)
+            localAudio != null -> Uri.fromFile(localAudio)
+            cacheStatus?.isInCache == true && streamUrl != null -> Uri.parse(streamUrl)
+            else -> return null
+        }
+
+        val hasVideo = localVideo != null || (cacheStatus?.isInCache == true && streamUrl != null)
+        val itemIsAudioOnly = audioOnly || !hasVideo
+        val extras = Bundle().apply {
+            putBoolean(EXTRA_IS_AUDIO_ONLY, itemIsAudioOnly)
+            if (!playlistTitle.isNullOrBlank()) {
+                putString(EXTRA_PLAYLIST_TITLE, playlistTitle)
+            }
+        }
+
+        return MediaItem.Builder()
+            .setUri(mediaUri)
+            .setMediaId(entity.id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(entity.title)
+                    .setArtist(entity.channelName)
+                    .apply {
+                        entity.thumbnailUrl?.takeIf { it.isNotBlank() }?.let {
+                            setArtworkUri(Uri.parse(it))
+                        }
+                    }
+                    .setExtras(extras)
+                    .build()
+            )
+            .build()
+    }
+
     fun playQueue(
         items: List<MediaItemEntity>,
         audioOnly: Boolean,
@@ -311,50 +431,7 @@ class OfflinePlaybackController(
     ): Boolean {
         val targetItemId = items.getOrNull(startIndex)?.id
         val pairs = items.mapNotNull { entity ->
-            val localVideo = entity.localVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-            val localAudio = entity.localAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-
-            val streamUrl = if (localVideo == null && localAudio == null) {
-                entity.directStreamUrl?.takeIf { it.isNotBlank() }
-                    ?: AppCache.getRegisteredStreamUrl(appContext, entity.id)
-            } else null
-
-            val cacheStatus = if (streamUrl != null) {
-                AppCache.getClipCacheStatus(appContext, entity.id, streamUrl, entity.youtubeVideoId)
-            } else null
-
-            val mediaUri = when {
-                localVideo != null -> Uri.fromFile(localVideo)
-                localAudio != null -> Uri.fromFile(localAudio)
-                cacheStatus?.isInCache == true && streamUrl != null -> Uri.parse(streamUrl)
-                else -> return@mapNotNull null
-            }
-
-            val hasVideo = localVideo != null || (cacheStatus?.isInCache == true && streamUrl != null)
-            val itemIsAudioOnly = audioOnly || !hasVideo
-            val extras = Bundle().apply {
-                putBoolean(EXTRA_IS_AUDIO_ONLY, itemIsAudioOnly)
-                if (!playlistTitle.isNullOrBlank()) {
-                    putString(EXTRA_PLAYLIST_TITLE, playlistTitle)
-                }
-            }
-
-            val mediaItem = MediaItem.Builder()
-                .setUri(mediaUri)
-                .setMediaId(entity.id)
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(entity.title)
-                        .setArtist(entity.channelName)
-                        .apply {
-                            entity.thumbnailUrl?.takeIf { it.isNotBlank() }?.let {
-                                setArtworkUri(Uri.parse(it))
-                            }
-                        }
-                        .setExtras(extras)
-                        .build()
-                )
-                .build()
+            val mediaItem = buildMediaItemForEntity(entity, audioOnly, playlistTitle) ?: return@mapNotNull null
             entity to mediaItem
         }
 
@@ -497,6 +574,105 @@ class OfflinePlaybackController(
         _state.update { it.copy(repeatAll = nextRepeat) }
     }
 
+    fun toggleShuffle() {
+        val nextShuffle = !_state.value.isShuffleEnabled
+        _activePlayer.value?.shuffleModeEnabled = nextShuffle
+        _state.update { it.copy(isShuffleEnabled = nextShuffle) }
+    }
+
+    fun playNext(item: MediaItemEntity, audioOnly: Boolean = _state.value.isAudioOnlyMode): Boolean {
+        val player = _activePlayer.value
+        if (player == null || _state.value.queue.isEmpty() || player.mediaItemCount == 0) {
+            return playItem(item, audioOnly = audioOnly, openFullPlayer = false)
+        }
+        val mediaItem = buildMediaItemForEntity(item, audioOnly, _state.value.playlistTitle) ?: run {
+            onPlaybackError("Offline media file was not found on device.")
+            return false
+        }
+        val insertIndex = (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
+        player.addMediaItem(insertIndex, mediaItem)
+        _state.update { current ->
+            val nextQueue = current.queue.toMutableList().apply {
+                add(insertIndex.coerceIn(0, size), item)
+            }
+            current.copy(queue = nextQueue)
+        }
+        return true
+    }
+
+    fun addToQueue(item: MediaItemEntity, audioOnly: Boolean = _state.value.isAudioOnlyMode): Boolean {
+        val player = _activePlayer.value
+        if (player == null || _state.value.queue.isEmpty() || player.mediaItemCount == 0) {
+            return playItem(item, audioOnly = audioOnly, openFullPlayer = false)
+        }
+        val mediaItem = buildMediaItemForEntity(item, audioOnly, _state.value.playlistTitle) ?: run {
+            onPlaybackError("Offline media file was not found on device.")
+            return false
+        }
+        player.addMediaItem(mediaItem)
+        _state.update { current ->
+            current.copy(queue = current.queue + item)
+        }
+        return true
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val currentQueue = _state.value.queue
+        if (fromIndex !in currentQueue.indices || toIndex !in currentQueue.indices || fromIndex == toIndex) return
+        val player = _activePlayer.value ?: return
+        if (fromIndex < player.mediaItemCount && toIndex < player.mediaItemCount) {
+            player.moveMediaItem(fromIndex, toIndex)
+        }
+        val reordered = reorderQueueList(currentQueue, fromIndex, toIndex)
+        val newActiveIndex = player.currentMediaItemIndex.coerceIn(0, reordered.lastIndex)
+        _state.update {
+            it.copy(
+                queue = reordered,
+                currentIndex = newActiveIndex,
+                currentItem = reordered.getOrNull(newActiveIndex) ?: it.currentItem
+            )
+        }
+    }
+
+    fun removeFromQueue(index: Int) {
+        val currentQueue = _state.value.queue
+        if (index !in currentQueue.indices) return
+        if (currentQueue.size <= 1) {
+            stopAndClear()
+            return
+        }
+        val player = _activePlayer.value ?: return
+        if (index < player.mediaItemCount) {
+            player.removeMediaItem(index)
+        }
+        val updatedQueue = currentQueue.toMutableList().apply { removeAt(index) }
+        val newActiveIndex = player.currentMediaItemIndex.coerceIn(0, updatedQueue.lastIndex)
+        _state.update {
+            it.copy(
+                queue = updatedQueue,
+                currentIndex = newActiveIndex,
+                currentItem = updatedQueue.getOrNull(newActiveIndex) ?: it.currentItem
+            )
+        }
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val currentQueue = _state.value.queue
+        if (index !in currentQueue.indices) return
+        val player = _activePlayer.value ?: return
+        fadeInAfterTransition = false
+        crossfadeVolumeMultiplier = 1f
+        applyEffectivePlayerVolume()
+        player.seekToDefaultPosition(index)
+        player.play()
+        _state.update {
+            it.copy(
+                currentIndex = index,
+                currentItem = currentQueue[index]
+            )
+        }
+    }
+
     fun setFullPlayerOpen(open: Boolean) {
         _state.update { it.copy(isFullPlayerOpen = open) }
     }
@@ -526,11 +702,26 @@ class OfflinePlaybackController(
         persistCurrentPosition()
         positionJob?.cancel()
         pendingPlayback = null
+        fadeInAfterTransition = false
+        crossfadeVolumeMultiplier = 1f
         _activePlayer.value?.run {
+            volume = sleepVolumeMultiplier
             stop()
             clearMediaItems()
         }
         _state.value = OfflinePlayerState()
+    }
+
+    fun setCrossfadeSeconds(seconds: Int) {
+        val safe = seconds.coerceIn(0, 8)
+        crossfadeSeconds = safe
+        if (safe == 0) {
+            fadeInAfterTransition = false
+            crossfadeVolumeMultiplier = 1f
+            applyEffectivePlayerVolume()
+        } else if (_state.value.isPlaying) {
+            startPositionPolling()
+        }
     }
 
     private fun startPositionPolling() {
@@ -542,15 +733,40 @@ class OfflinePlaybackController(
                 if (player == null || !player.isPlaying) break
                 val pos = player.currentPosition.coerceAtLeast(0L)
                 val dur = player.duration.coerceAtLeast(0L)
+                val pollStepMs = if (crossfadeSeconds > 0) 150L else 500L
+
+                if (crossfadeSeconds > 0) {
+                    val elapsedSinceTransition = if (fadeInAfterTransition) {
+                        (SystemClock.elapsedRealtime() - trackTransitionStartRealtimeMs).coerceAtLeast(0L)
+                    } else 0L
+                    val gain = computeCrossfadeGain(
+                        positionMs = pos,
+                        durationMs = dur,
+                        crossfadeSeconds = crossfadeSeconds,
+                        hasNextTrack = player.hasNextMediaItem() || _state.value.repeatAll,
+                        elapsedSinceTrackStartMs = elapsedSinceTransition,
+                        fadeInAfterTransition = fadeInAfterTransition
+                    )
+                    if (gain >= 0.99f && elapsedSinceTransition > crossfadeSeconds * 1000L) {
+                        fadeInAfterTransition = false
+                    }
+                    crossfadeVolumeMultiplier = gain
+                    applyEffectivePlayerVolume()
+                } else if (crossfadeVolumeMultiplier != 1f) {
+                    crossfadeVolumeMultiplier = 1f
+                    applyEffectivePlayerVolume()
+                }
+
                 _state.update { it.copy(positionMs = pos, durationMs = dur) }
                 tick++
-                if (tick % 6 == 0) {
+                val persistEveryTicks = if (crossfadeSeconds > 0) 20 else 6
+                if (tick % persistEveryTicks == 0) {
                     val itemId = _state.value.currentItem?.id
                     if (itemId != null) {
                         scope.launch(Dispatchers.IO) { onPersistPosition(itemId, pos) }
                     }
                 }
-                delay(500L)
+                delay(pollStepMs)
             }
         }
     }
@@ -562,8 +778,13 @@ class OfflinePlaybackController(
     }
 
     fun setPlayerVolume(volume: Float) {
-        val safeVol = volume.coerceIn(0f, 1f)
-        _activePlayer.value?.volume = safeVol
+        sleepVolumeMultiplier = volume.coerceIn(0f, 1f)
+        applyEffectivePlayerVolume()
+    }
+
+    private fun applyEffectivePlayerVolume() {
+        val combined = (sleepVolumeMultiplier * crossfadeVolumeMultiplier).coerceIn(0f, 1f)
+        _activePlayer.value?.volume = combined
     }
 
     fun release() {

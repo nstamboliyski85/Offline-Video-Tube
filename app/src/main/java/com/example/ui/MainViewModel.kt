@@ -21,8 +21,11 @@ import com.example.data.media.EqualizerPresets
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.Mp3CutResult
 import com.example.data.media.Mp3CutterEngine
+import com.example.data.media.Mp3Id3TagHelper
+import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
+import com.example.data.media.SystemToneType
 import com.example.data.media.isAudioMediaExtension
 import com.example.data.media.resolveStreamMediaExtension
 import com.example.data.media.resolveUniqueLocalFile
@@ -133,6 +136,8 @@ enum class Mp3CutDestination(val label: String, val subtitle: String) {
     MUSIC_MP3_CUT("OfflineVideoTube/mp3Cut", "Music/OfflineVideoTube/mp3Cut"),
     DOWNLOADS_MP3_CUT("Downloads/mp3Cut", "Downloads/OfflineVideoTube/mp3Cut"),
     APP_MP3_CUT("App Storage", "App Offline Storage (offline_audio/mp3Cut)"),
+    RINGTONES("Ringtones", "Ringtones/OfflineVideoTube (System Ringtone)"),
+    ALARMS("Alarms", "Alarms/OfflineVideoTube (System Alarm)"),
     CUSTOM_PICKER("Choose Folder", "Pick custom save location")
 }
 
@@ -146,8 +151,14 @@ data class Mp3CutterUiState(
     val prepareStatus: String = "",
     val isCutting: Boolean = false,
     val cutProgress: Int = 0,
+    val isSavingTags: Boolean = false,
+    val isExportingTone: Boolean = false,
+    val tagTitle: String = "",
+    val tagArtist: String = "",
+    val tagAlbum: String = "Offline Video Tube",
     val errorMessage: String? = null,
     val lastSavedSummary: String? = null,
+    val lastSavedToneType: SystemToneType? = null,
     val lastCutEntity: MediaItemEntity? = null
 )
 
@@ -343,6 +354,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _offlineSuggestionsState = MutableStateFlow(OfflineSuggestionsState())
     val offlineSuggestionsState: StateFlow<OfflineSuggestionsState> = _offlineSuggestionsState.asStateFlow()
 
+    private val _isScanningDeviceFolders = MutableStateFlow(false)
+    val isScanningDeviceFolders: StateFlow<Boolean> = _isScanningDeviceFolders.asStateFlow()
+
+    private val _pendingRestoredClipsToDownload = MutableStateFlow<List<YouTubeFeedClip>>(emptyList())
+    val pendingRestoredClipsToDownload: StateFlow<List<YouTubeFeedClip>> = _pendingRestoredClipsToDownload.asStateFlow()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -386,6 +403,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             userSettings.collect { settings ->
+                playbackController.setCrossfadeSeconds(settings.crossfadeSeconds)
                 _watchState.update { it.copy(recentSearches = settings.recentSearches) }
                 if (_watchState.value.activeClip == null) {
                     val defaultClip = resolveDefaultActiveClip(settings.lastSearchedClip)
@@ -1513,6 +1531,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun playNextInQueue(item: MediaItemEntity, audioOnly: Boolean) {
+        val added = playbackController.playNext(item, audioOnly)
+        if (added) {
+            _snackbarEvents.tryEmit("Playing next: \"${item.title}\"")
+        }
+    }
+
+    fun addItemToQueue(item: MediaItemEntity, audioOnly: Boolean) {
+        val added = playbackController.addToQueue(item, audioOnly)
+        if (added) {
+            _snackbarEvents.tryEmit("Added \"${item.title}\" to Up Next queue")
+        }
+    }
+
+    fun scanDeviceFoldersForOfflineMedia(treeUri: Uri? = null) {
+        if (_isScanningDeviceFolders.value) return
+        viewModelScope.launch {
+            _isScanningDeviceFolders.value = true
+            runCatching {
+                val appContext = getApplication<Application>()
+                val discovered = if (treeUri != null) {
+                    MediaExportHelper.scanTreeUriForMedia(appContext, treeUri)
+                } else {
+                    MediaExportHelper.scanPublicOfflineFoldersForMedia(appContext)
+                }
+                repository.relinkOrImportDiscoveredMedia(discovered) to discovered.size
+            }.onSuccess { (counts, totalFound) ->
+                val (relinked, imported) = counts
+                val message = when {
+                    relinked > 0 || imported > 0 -> buildString {
+                        append("Folder scan: ")
+                        val parts = buildList {
+                            if (relinked > 0) add("$relinked relinked")
+                            if (imported > 0) add("$imported imported")
+                        }
+                        append(parts.joinToString(", "))
+                    }
+                    totalFound == 0 && treeUri == null ->
+                        "No OfflineVideoTube files found automatically. After reinstall, use Pick Folder to grant access to Movies/Music/OfflineVideoTube."
+                    else ->
+                        "All $totalFound discovered files are already in your Library"
+                }
+                _snackbarEvents.tryEmit(message)
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit("Folder scan failed: ${err.localizedMessage}")
+            }
+            _isScanningDeviceFolders.value = false
+        }
+    }
+
+    fun confirmDownloadPendingRestoredClips() {
+        val clips = _pendingRestoredClipsToDownload.value
+        _pendingRestoredClipsToDownload.value = emptyList()
+        if (clips.isEmpty()) return
+        val started = batchCacheManager.enqueueClips(
+            clips = clips,
+            autoSaveToStorage = true,
+            autoExtractAudio = userSettings.value.autoExtractAudioOnDownload
+        )
+        if (started > 0) {
+            _snackbarEvents.tryEmit("Started caching & downloading $started restored clips")
+        } else {
+            _snackbarEvents.tryEmit("Restored clips are already queued")
+        }
+    }
+
+    fun dismissPendingRestoredClips() {
+        _pendingRestoredClipsToDownload.value = emptyList()
+    }
+
     // Library Filter & Batch Selection
     fun setLibraryFilter(filter: LibraryFilter) {
         _libraryFilter.value = filter
@@ -1692,12 +1780,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun assignMediaToPlaylist(playlistId: Long, mediaIds: List<String>) {
         if (mediaIds.isEmpty()) return
         viewModelScope.launch {
-            mediaIds.forEach { repository.addMediaToPlaylist(playlistId, it) }
+            val existingIds = repository.getPlaylistMediaIds(playlistId)
+            val distinctIds = mediaIds.distinct()
+            val toAdd = distinctIds.filter { it !in existingIds }
+            val duplicateCount = distinctIds.size - toAdd.size
+            toAdd.forEach { repository.addMediaToPlaylist(playlistId, it) }
             _playlistPickerMediaIds.value = null
             clearBatchSelection()
-            _snackbarEvents.tryEmit(
-                if (mediaIds.size == 1) "Added to playlist" else "Added ${mediaIds.size} clips to playlist"
-            )
+            val message = when {
+                toAdd.isEmpty() -> "Already in playlist"
+                duplicateCount > 0 -> "Added ${toAdd.size} (${duplicateCount} already in playlist)"
+                toAdd.size == 1 -> "Added to playlist"
+                else -> "Added ${toAdd.size} clips to playlist"
+            }
+            _snackbarEvents.tryEmit(message)
         }
     }
 
@@ -1707,6 +1803,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cachedClipsToAdd: List<YouTubeFeedClip> = emptyList()
     ) {
         viewModelScope.launch {
+            val existingIds = repository.getPlaylistMediaIds(playlistId)
             val allIds = mediaIds.toMutableList()
             for (clip in cachedClipsToAdd) {
                 repository.saveOrMarkWatched(clip)
@@ -1714,12 +1811,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     allIds.add(clip.id)
                 }
             }
-            allIds.forEach { repository.addMediaToPlaylist(playlistId, it) }
+            val distinctIds = allIds.distinct()
+            val toAdd = distinctIds.filter { it !in existingIds }
+            val duplicateCount = distinctIds.size - toAdd.size
+            toAdd.forEach { repository.addMediaToPlaylist(playlistId, it) }
             _playlistPickerMediaIds.value = null
             clearBatchSelection()
-            _snackbarEvents.tryEmit(
-                if (allIds.size == 1) "Added to playlist" else "Added ${allIds.size} clips to playlist"
-            )
+            val message = when {
+                toAdd.isEmpty() -> "Already in playlist"
+                duplicateCount > 0 -> "Added ${toAdd.size} (${duplicateCount} already in playlist)"
+                toAdd.size == 1 -> "Added to playlist"
+                else -> "Added ${toAdd.size} clips to playlist"
+            }
+            _snackbarEvents.tryEmit(message)
         }
     }
 
@@ -1866,6 +1970,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .takeIf { it > 0L }
                 ?: (latest.durationSeconds * 1000L).coerceAtLeast(1000L)
             val peaks = mp3CutterEngine.extractWaveformPeaks(resolvedPath, bucketCount = 72)
+            val embeddedTags = Mp3Id3TagHelper.readMp3Id3Tags(resolvedPath)
 
             val refreshedItem = repository.getMediaById(latest.id) ?: latest
             _mp3CutterState.value = Mp3CutterUiState(
@@ -1875,7 +1980,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 waveformPeaks = peaks,
                 isPreparingMp3 = false,
                 prepareProgress = 100,
-                prepareStatus = "Ready to cut"
+                prepareStatus = "Ready to cut",
+                tagTitle = embeddedTags.title.ifBlank { refreshedItem.title },
+                tagArtist = embeddedTags.artist.ifBlank { refreshedItem.channelName },
+                tagAlbum = embeddedTags.album.ifBlank { "Offline Video Tube" }
             )
         }
     }
@@ -1893,10 +2001,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun loadMp3Id3TagsForItem(item: MediaItemEntity): Mp3Id3Tags {
+        val path = item.localAudioPath
+        val tags = if (!path.isNullOrBlank() && File(path).exists()) {
+            Mp3Id3TagHelper.readMp3Id3Tags(path)
+        } else {
+            Mp3Id3Tags()
+        }
+        return Mp3Id3Tags(
+            title = tags.title.ifBlank { item.title },
+            artist = tags.artist.ifBlank { item.channelName },
+            album = tags.album.ifBlank { "Offline Video Tube" }
+        )
+    }
+
+    fun saveMp3Id3Tags(
+        itemId: String?,
+        mp3FilePath: String?,
+        title: String,
+        artist: String,
+        album: String
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            _snackbarEvents.tryEmit("Track title cannot be empty")
+            return
+        }
+        val cleanArtist = artist.trim()
+        val cleanAlbum = album.trim().ifBlank { "Offline Video Tube" }
+
+        viewModelScope.launch {
+            _mp3CutterState.update { it.copy(isSavingTags = true, errorMessage = null) }
+            repository.updateMp3Id3Metadata(
+                itemId = itemId,
+                mp3FilePath = mp3FilePath,
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = cleanAlbum
+            ).onSuccess { updatedEntity ->
+                if (updatedEntity != null) {
+                    playbackController.updateMediaItemSnapshot(updatedEntity)
+                }
+                _mp3CutterState.update { state ->
+                    val matchesSelected = state.selectedItem?.id == itemId || state.mp3FilePath == mp3FilePath
+                    val matchesLastCut = state.lastCutEntity?.id == itemId
+                    state.copy(
+                        isSavingTags = false,
+                        selectedItem = if (matchesSelected && updatedEntity != null) updatedEntity else state.selectedItem,
+                        lastCutEntity = if (matchesLastCut && updatedEntity != null) updatedEntity else state.lastCutEntity,
+                        tagTitle = if (matchesSelected) cleanTitle else state.tagTitle,
+                        tagArtist = if (matchesSelected) cleanArtist else state.tagArtist,
+                        tagAlbum = if (matchesSelected) cleanAlbum else state.tagAlbum
+                    )
+                }
+                _snackbarEvents.tryEmit("Updated ID3 tags for \"$cleanTitle\"")
+            }.onFailure { err ->
+                _mp3CutterState.update { it.copy(isSavingTags = false) }
+                _snackbarEvents.tryEmit("Failed to update ID3 tags: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun exportMp3ToSystemTone(
+        mp3FilePath: String?,
+        title: String,
+        artist: String,
+        toneType: SystemToneType
+    ) {
+        val path = mp3FilePath?.takeIf { it.isNotBlank() && File(it).exists() }
+        if (path == null) {
+            _snackbarEvents.tryEmit("Load or cut an MP3 first before saving as ${toneType.label}.")
+            return
+        }
+        val cleanTitle = title.trim().ifBlank { File(path).nameWithoutExtension }
+        val cleanArtist = artist.trim()
+        viewModelScope.launch {
+            _mp3CutterState.update { it.copy(isExportingTone = true, errorMessage = null) }
+            MediaExportHelper.exportAudioToSystemTones(
+                context = getApplication(),
+                sourceAudioPath = path,
+                displayTitle = cleanTitle,
+                artist = cleanArtist,
+                toneType = toneType
+            ).onSuccess { (_, pathLabel) ->
+                _mp3CutterState.update {
+                    it.copy(
+                        isExportingTone = false,
+                        lastSavedSummary = "Saved \"$cleanTitle\" to $pathLabel — available in Android Sound settings",
+                        lastSavedToneType = toneType
+                    )
+                }
+                _snackbarEvents.tryEmit("Saved ${toneType.label.lowercase()}: $pathLabel")
+            }.onFailure { err ->
+                _mp3CutterState.update { it.copy(isExportingTone = false) }
+                _snackbarEvents.tryEmit("Could not save ${toneType.label.lowercase()}: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun openSystemSoundSettings() {
+        val opened = MediaExportHelper.openSystemSoundSettings(getApplication())
+        if (!opened) {
+            _snackbarEvents.tryEmit("Open Android Settings > Sound & vibration to select your ringtone or alarm.")
+        }
+    }
+
     fun cutAndSaveMp3(
         startMs: Long,
         endMs: Long,
         outputTitle: String,
+        artist: String = "",
+        album: String = "Offline Video Tube",
         destination: Mp3CutDestination,
         customTargetUri: Uri? = null,
         fadeInMs: Long = 0L,
@@ -1908,6 +2123,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (current.isCutting) return
 
         val cleanTitle = outputTitle.trim().ifBlank { "${sourceItem.title} (Cut)" }
+        val cleanArtist = artist.trim().ifBlank { sourceItem.channelName }
+        val cleanAlbum = album.trim().ifBlank { "Offline Video Tube" }
         val bitrate = userSettings.value.audioQualityKbps
 
         viewModelScope.launch {
@@ -1916,7 +2133,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isCutting = true,
                     cutProgress = 5,
                     errorMessage = null,
-                    lastSavedSummary = null
+                    lastSavedSummary = null,
+                    lastSavedToneType = null
                 )
             }
 
@@ -1927,7 +2145,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     endMs = endMs,
                     outputTitle = cleanTitle,
                     bitrateKbps = bitrate,
-                    artist = sourceItem.channelName,
+                    artist = cleanArtist,
+                    album = cleanAlbum,
                     fadeInMs = fadeInMs,
                     fadeOutMs = fadeOutMs,
                     onProgress = { pct ->
@@ -1948,6 +2167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val appContext = getApplication<Application>()
                     val cutFile = File(cutRes.outputPath)
                     var savedLabel = "App Offline Storage (offline_audio/mp3Cut/${cutFile.name})"
+                    var savedTone: SystemToneType? = null
 
                     when (destination) {
                         Mp3CutDestination.MUSIC_MP3_CUT -> {
@@ -1977,6 +2197,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         Mp3CutDestination.APP_MP3_CUT -> {
                             // Already stored safely in filesDir/offline_audio/mp3Cut
                         }
+                        Mp3CutDestination.RINGTONES -> {
+                            MediaExportHelper.exportAudioToSystemTones(
+                                context = appContext,
+                                sourceAudioPath = cutRes.outputPath,
+                                displayTitle = cleanTitle,
+                                artist = cleanArtist,
+                                toneType = SystemToneType.RINGTONE
+                            ).onSuccess { (_, pathLabel) ->
+                                savedLabel = pathLabel
+                                savedTone = SystemToneType.RINGTONE
+                            }.onFailure { err ->
+                                _snackbarEvents.tryEmit("Saved in App mp3Cut; Ringtone export notice: ${err.localizedMessage}")
+                            }
+                        }
+                        Mp3CutDestination.ALARMS -> {
+                            MediaExportHelper.exportAudioToSystemTones(
+                                context = appContext,
+                                sourceAudioPath = cutRes.outputPath,
+                                displayTitle = cleanTitle,
+                                artist = cleanArtist,
+                                toneType = SystemToneType.ALARM
+                            ).onSuccess { (_, pathLabel) ->
+                                savedLabel = pathLabel
+                                savedTone = SystemToneType.ALARM
+                            }.onFailure { err ->
+                                _snackbarEvents.tryEmit("Saved in App mp3Cut; Alarm export notice: ${err.localizedMessage}")
+                            }
+                        }
                         Mp3CutDestination.CUSTOM_PICKER -> {
                             if (customTargetUri != null) {
                                 MediaExportHelper.exportMediaToUri(appContext, cutRes.outputPath, customTargetUri)
@@ -1994,7 +2242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val cutEntity = MediaItemEntity(
                         id = "cut_${java.util.UUID.randomUUID().toString().take(8)}",
                         title = cleanTitle,
-                        channelName = "${sourceItem.channelName} (MP3 Cut)",
+                        channelName = cleanArtist,
                         sourceUrl = sourceItem.sourceUrl,
                         platformName = "MP3 Cut",
                         youtubeVideoId = sourceItem.youtubeVideoId,
@@ -2019,7 +2267,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             isCutting = false,
                             cutProgress = 100,
-                            lastSavedSummary = "Saved \"$cleanTitle\" to $savedLabel (original kept intact)",
+                            lastSavedSummary = if (savedTone != null) {
+                                "Saved \"$cleanTitle\" to $savedLabel — ready in Android Sound settings"
+                            } else {
+                                "Saved \"$cleanTitle\" to $savedLabel (original kept intact)"
+                            },
+                            lastSavedToneType = savedTone,
                             lastCutEntity = cutEntity
                         )
                     }
@@ -2030,7 +2283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearMp3CutterMessages() {
-        _mp3CutterState.update { it.copy(errorMessage = null, lastSavedSummary = null) }
+        _mp3CutterState.update { it.copy(errorMessage = null, lastSavedSummary = null, lastSavedToneType = null) }
     }
 
     // ==================== Offline Watch Suggested Songs (5-Item Pagination) ====================
@@ -2170,6 +2423,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAskStorageLocationBeforeDownload(ask: Boolean) {
         viewModelScope.launch { prefsRepository.setAskStorageLocationBeforeDownload(ask) }
+    }
+
+    fun setCrossfadeSeconds(seconds: Int) {
+        viewModelScope.launch { prefsRepository.setCrossfadeSeconds(seconds) }
+    }
+
+    fun setLoudnessNormalizationEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setLoudnessNormalizationEnabled(enabled) }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
@@ -2386,6 +2647,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             equalizerBands = settings.equalizerBands,
             bassBoostStrength = settings.bassBoostStrength,
             virtualizerStrength = settings.virtualizerStrength,
+            crossfadeSeconds = settings.crossfadeSeconds,
+            loudnessNormalizationEnabled = settings.loudnessNormalizationEnabled,
             recentSearches = settings.recentSearches,
             youtubeCookieHeader = cookieHeader,
             clips = clips,
@@ -2452,6 +2715,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefsRepository.setEqualizerBands(backup.equalizerBands)
                 prefsRepository.setBassBoostStrength(backup.bassBoostStrength)
                 prefsRepository.setVirtualizerStrength(backup.virtualizerStrength)
+                setCrossfadeSeconds(backup.crossfadeSeconds)
+                setLoudnessNormalizationEnabled(backup.loudnessNormalizationEnabled)
                 backup.recentSearches.reversed().forEach { prefsRepository.addRecentSearch(it) }
 
                 if (!backup.youtubeCookieHeader.isNullOrBlank()) {
@@ -2498,15 +2763,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Triple(0, 0, 0)
                 }
 
+                // Auto-scan device OfflineVideoTube folders to relink any surviving local files
+                val discovered = MediaExportHelper.scanPublicOfflineFoldersForMedia(getApplication())
+                val (relinkedCount, importedCount) = repository.relinkOrImportDiscoveredMedia(discovered)
+
+                // Check which restored remote clips still lack offline files to optionally offer batch download
+                if (backup.clips.isNotEmpty()) {
+                    val restoredIds = backup.clips.map { it.id }.distinct()
+                    val latestEntities = repository.getMediaByIds(restoredIds).associateBy { it.id }
+                    val missingDownloadableClips = backup.clips.mapNotNull { clip ->
+                        if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) return@mapNotNull null
+                        val current = latestEntities[clip.id]
+                        val hasVideo = current?.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+                        val hasAudio = current?.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+                        if (hasVideo || hasAudio) return@mapNotNull null
+                        if (clip.sourceUrl.isBlank()) return@mapNotNull null
+                        YouTubeFeedClip(
+                            id = clip.id,
+                            title = clip.title,
+                            channelName = clip.channelName,
+                            sourceUrl = clip.sourceUrl,
+                            directStreamUrl = if (clip.youtubeVideoId.isNullOrBlank()) clip.directStreamUrl else null,
+                            embedUrl = clip.embedUrl,
+                            platformName = clip.platformName,
+                            youtubeVideoId = clip.youtubeVideoId,
+                            thumbnailUrl = clip.thumbnailUrl,
+                            durationSeconds = clip.durationSeconds,
+                            isDirectDownloadable = !clip.directStreamUrl.isNullOrBlank()
+                        )
+                    }
+                    if (missingDownloadableClips.isNotEmpty()) {
+                        _pendingRestoredClipsToDownload.value = missingDownloadableClips
+                    }
+                }
+
                 if (emitSuccessSnackbar) {
                     val (clipsAdded, foldersAdded, playlistsAdded) = restoredStats
                     val summary = buildList {
                         if (clipsAdded > 0) add("$clipsAdded clip URLs")
                         if (playlistsAdded > 0) add("$playlistsAdded playlists")
                         if (foldersAdded > 0) add("$foldersAdded folders")
+                        if (relinkedCount > 0) add("$relinkedCount files relinked")
+                        if (importedCount > 0) add("$importedCount files imported")
                     }
                     if (summary.isNotEmpty()) {
-                        _snackbarEvents.tryEmit("Restored settings & ${summary.joinToString(", ")}")
+                        _snackbarEvents.tryEmit("Restored ${summary.joinToString(", ")}")
                     } else {
                         _snackbarEvents.tryEmit("Restored settings & profile from backup file")
                     }
@@ -2628,6 +2929,8 @@ data class AppSettingsBackup(
     val equalizerBands: List<Int> = listOf(0, 0, 0, 0, 0),
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
+    val crossfadeSeconds: Int = 0,
+    val loudnessNormalizationEnabled: Boolean = false,
     val recentSearches: List<String>,
     val youtubeCookieHeader: String?,
     val clips: List<MediaClipBackup> = emptyList(),

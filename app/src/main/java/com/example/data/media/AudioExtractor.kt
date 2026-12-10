@@ -305,6 +305,15 @@ class AudioExtractor(private val context: Context) {
                 return@withContext AudioExtractionResult.Failure("Failed to finalize MP3 output.")
             }
 
+            if (!title.isNullOrBlank() || !artist.isNullOrBlank()) {
+                Mp3Id3TagHelper.writeMp3Id3Tags(
+                    filePath = outputFile.absolutePath,
+                    title = title?.trim().orEmpty().ifBlank { outputFile.nameWithoutExtension },
+                    artist = artist?.trim().orEmpty(),
+                    album = "Offline Video Tube"
+                )
+            }
+
             onProgress(100)
             AudioExtractionResult.Success(
                 outputPath = outputFile.absolutePath,
