@@ -38,6 +38,10 @@ import com.example.data.media.computeFadeGain
 import com.example.data.media.computeWaveformBuckets
 import com.example.data.media.formatSavedLocationSummary
 import com.example.data.media.resolveUniqueCutFile
+import com.example.ui.AppSettingsBackup
+import com.example.ui.FolderBackup
+import com.example.ui.MediaClipBackup
+import com.example.ui.PlaylistBackup
 import com.example.ui.components.AudioVisualizerStyle
 import com.example.ui.components.VinylTurntableTheme
 import com.example.ui.components.computeSpectrumBarAmplitude
@@ -714,5 +718,53 @@ class ExampleUnitTest {
         assertEquals(listOf("clip_6", "clip_7", "clip_8", "clip_9", "clip_10"), sliceSuggestedClipsPage(clips, 2, 5))
         assertEquals(listOf("clip_11", "clip_12"), sliceSuggestedClipsPage(clips, 3, 5))
         assertTrue(sliceSuggestedClipsPage(clips, 4, 5).isEmpty())
+    }
+
+    @Test
+    fun appSettingsBackup_serializesClipsFoldersAndPlaylists() {
+        val jsonCodec = kotlinx.serialization.json.Json {
+            prettyPrint = true
+            ignoreUnknownKeys = true
+        }
+        val backup = AppSettingsBackup(
+            themePreference = "DARK",
+            wifiOnlyDownload = true,
+            chargingOnlyOvernight = true,
+            overnightEnabled = false,
+            overnightHour = 2,
+            overnightMinute = 0,
+            audioQualityKbps = 320,
+            autoExtractAudioOnDownload = false,
+            audioAnimationMode = "ANIMATED",
+            backgroundPlaybackEnabled = true,
+            audioVisualizerStyle = "Vinyl Video",
+            recentSearches = listOf("chill beats"),
+            youtubeCookieHeader = null,
+            clips = listOf(
+                MediaClipBackup(
+                    id = "yt_abc",
+                    title = "Track One",
+                    channelName = "Artist A",
+                    sourceUrl = "https://www.youtube.com/watch?v=abc",
+                    youtubeVideoId = "abc"
+                )
+            ),
+            folders = listOf(
+                FolderBackup(name = "Favorites", iconKey = "music", mediaIds = listOf("yt_abc"))
+            ),
+            playlists = listOf(
+                PlaylistBackup(name = "Road Trip", folderName = "Favorites", mediaIds = listOf("yt_abc"))
+            )
+        )
+        val encoded = jsonCodec.encodeToString(backup)
+        val decoded = jsonCodec.decodeFromString<AppSettingsBackup>(encoded)
+        assertEquals(1, decoded.clips.size)
+        assertEquals("https://www.youtube.com/watch?v=abc", decoded.clips[0].sourceUrl)
+        assertEquals(1, decoded.folders.size)
+        assertEquals("Favorites", decoded.folders[0].name)
+        assertEquals(1, decoded.playlists.size)
+        assertEquals("Road Trip", decoded.playlists[0].name)
+        assertEquals("Favorites", decoded.playlists[0].folderName)
+        assertEquals(listOf("yt_abc"), decoded.playlists[0].mediaIds)
     }
 }

@@ -3,9 +3,11 @@ package com.example.ui.components
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +23,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
 import androidx.compose.material.icons.automirrored.rounded.NavigateNext
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -44,8 +48,10 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
@@ -74,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
@@ -81,11 +88,13 @@ import com.example.data.media.AppCache
 import com.example.data.media.ClipCacheJob
 import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
+import com.example.data.model.ExtractionStatus
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.OfflineSuggestionsState
 import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
+import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import com.example.ui.util.formatMillis
 import java.io.File
@@ -232,6 +241,7 @@ fun MiniPlayerBar(
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun FullOfflinePlayerScreen(
     playerState: OfflinePlayerState,
@@ -248,6 +258,8 @@ fun FullOfflinePlayerScreen(
     onExportAudio: (MediaItemEntity) -> Unit,
     onExportVideo: (MediaItemEntity) -> Unit = {},
     onShareItem: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
+    onConvertToMp3: (MediaItemEntity) -> Unit = {},
+    audioQualityKbps: Int = 192,
     onStop: () -> Unit = {},
     audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
     onAudioAnimationModeChange: (AudioAnimationMode) -> Unit = {},
@@ -270,17 +282,27 @@ fun FullOfflinePlayerScreen(
     onCacheSuggestedClip: (YouTubeFeedClip) -> Unit = {},
     onDownloadSuggestedClip: (YouTubeFeedClip) -> Unit = {}
 ) {
-    val item = playerState.currentItem ?: return
+    val baseItem = playerState.currentItem ?: return
+    val liveItem = allMediaMap[baseItem.id] ?: baseItem
     val extendedColors = LocalExtendedColors.current
     val context = LocalContext.current
 
-    val isVideoAvailable = remember(item.id, item.localVideoPath, item.directStreamUrl) {
-        val fileExists = item.localVideoPath?.let { File(it).exists() && File(it).length() > 0L } == true
-        if (fileExists) true
+    val localVideoFile = remember(liveItem.id, liveItem.localVideoPath) {
+        liveItem.localVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val localAudioFile = remember(liveItem.id, liveItem.localAudioPath) {
+        liveItem.localAudioPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val hasMp4Video = liveItem.isOfflineVideoAvailable && localVideoFile != null
+    val hasMp3Audio = liveItem.isOfflineAudioAvailable && localAudioFile != null
+    val isConvertingMp3 = liveItem.audioExtractionStatus == ExtractionStatus.EXTRACTING
+
+    val isVideoAvailable = remember(liveItem.id, liveItem.localVideoPath, liveItem.directStreamUrl) {
+        if (localVideoFile != null) true
         else {
-            val stream = item.directStreamUrl ?: AppCache.getRegisteredStreamUrl(context, item.id)
+            val stream = liveItem.directStreamUrl ?: AppCache.getRegisteredStreamUrl(context, liveItem.id)
             if (!stream.isNullOrBlank()) {
-                AppCache.getClipCacheStatus(context, item.id, stream, item.youtubeVideoId).isInCache
+                AppCache.getClipCacheStatus(context, liveItem.id, stream, liveItem.youtubeVideoId).isInCache
             } else false
         }
     }
@@ -360,7 +382,7 @@ fun FullOfflinePlayerScreen(
                         )
                     }
                     // Switch between Video & Audio-only if video exists
-                    if (item.isOfflineVideoAvailable) {
+                    if (liveItem.isOfflineVideoAvailable) {
                         IconButton(
                             onClick = { onToggleMode(!playerState.isAudioOnlyMode) },
                             modifier = Modifier.testTag("full_player_mode_toggle")
@@ -377,7 +399,7 @@ fun FullOfflinePlayerScreen(
             Spacer(Modifier.height(16.dp))
 
             // Media Surface or Minimalist Audio Card
-            if (!playerState.isAudioOnlyMode && item.isOfflineVideoAvailable) {
+            if (!playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -394,21 +416,25 @@ fun FullOfflinePlayerScreen(
                                 )
                                 player = exoPlayer
                                 useController = true
+                                setShowPreviousButton(false)
+                                setShowNextButton(false)
                             }
                         },
                         update = { view ->
                             if (view.player !== exoPlayer) {
                                 view.player = exoPlayer
                             }
+                            view.setShowPreviousButton(false)
+                            view.setShowNextButton(false)
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
             } else {
                 FullAudioVisualizerStage(
-                    title = item.title,
-                    thumbnailUrl = item.thumbnailUrl,
-                    bitrateKbps = item.audioBitrateKbps,
+                    title = liveItem.title,
+                    thumbnailUrl = liveItem.thumbnailUrl,
+                    bitrateKbps = liveItem.audioBitrateKbps,
                     isPlaying = playerState.isPlaying,
                     playbackSpeed = playerState.playbackSpeed,
                     onTogglePlayPause = onTogglePlayPause,
@@ -416,6 +442,12 @@ fun FullOfflinePlayerScreen(
                     onAnimationModeChange = onAudioAnimationModeChange,
                     exoPlayer = exoPlayer,
                     isVideoAvailable = isVideoAvailable,
+                    isAudioExtracted = hasMp3Audio,
+                    onRequestConvertToMp3 = if (hasMp4Video && !hasMp3Audio && !isConvertingMp3) {
+                        { onConvertToMp3(liveItem) }
+                    } else {
+                        null
+                    },
                     initialStyle = audioVisualizerStyle,
                     onStyleChange = onAudioVisualizerStyleChange,
                     turntableThemeId = turntableThemeId,
@@ -423,10 +455,10 @@ fun FullOfflinePlayerScreen(
                 )
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
 
             Text(
-                text = item.title,
+                text = liveItem.title,
                 style = MaterialTheme.typography.headlineSmall,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
@@ -435,7 +467,14 @@ fun FullOfflinePlayerScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "${item.channelName} • ${item.audioBitrateKbps} kbps HQ",
+                text = buildString {
+                    append(liveItem.channelName)
+                    if (hasMp3Audio) {
+                        append(" • MP3 ${liveItem.audioBitrateKbps} kbps")
+                    } else if (hasMp4Video) {
+                        append(" • MP4 Video")
+                    }
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = extendedColors.mutedText
             )
@@ -472,13 +511,23 @@ fun FullOfflinePlayerScreen(
             Spacer(Modifier.height(16.dp))
 
             // Primary Playback Controls
+            val canGoPrevious = playerState.queue.size > 1 || playerState.positionMs > 1500L
+            val canGoNext = playerState.queue.size > 1
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onPrevious) {
-                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(30.dp))
+                IconButton(
+                    onClick = onPrevious,
+                    enabled = canGoPrevious
+                ) {
+                    Icon(
+                        Icons.Rounded.SkipPrevious,
+                        contentDescription = if (playerState.queue.size > 1) "Previous" else "Restart track",
+                        modifier = Modifier.size(30.dp),
+                        tint = if (canGoPrevious) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
+                    )
                 }
                 IconButton(onClick = { onSeekBy(-10_000L) }) {
                     Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10 seconds", modifier = Modifier.size(30.dp))
@@ -502,37 +551,53 @@ fun FullOfflinePlayerScreen(
                 IconButton(onClick = { onSeekBy(10_000L) }) {
                     Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10 seconds", modifier = Modifier.size(30.dp))
                 }
-                IconButton(onClick = onNext) {
-                    Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(30.dp))
+                IconButton(
+                    onClick = onNext,
+                    enabled = canGoNext
+                ) {
+                    Icon(
+                        Icons.Rounded.SkipNext,
+                        contentDescription = "Next",
+                        modifier = Modifier.size(30.dp),
+                        tint = if (canGoNext) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
+                    )
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
 
-            // Utility Row: Speed, Repeat, Share, Export
+            // Utility Row: Speed, Repeat, Stop
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilledTonalButton(
                     onClick = onCycleSpeed,
                     modifier = Modifier.testTag("full_player_speed")
                 ) {
+                    Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
                         text = "${playerState.playbackSpeed}x",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
 
-                IconButton(
+                FilledTonalButton(
                     onClick = onToggleRepeat,
                     modifier = Modifier.testTag("full_player_repeat")
                 ) {
                     Icon(
                         Icons.Rounded.Repeat,
-                        contentDescription = "Toggle repeat",
-                        tint = if (playerState.repeatAll) MaterialTheme.colorScheme.primary else extendedColors.mutedText
+                        contentDescription = null,
+                        tint = if (playerState.repeatAll) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (playerState.repeatAll) "Repeat On" else "Repeat Off",
+                        style = MaterialTheme.typography.labelMedium
                     )
                 }
 
@@ -546,37 +611,186 @@ fun FullOfflinePlayerScreen(
                         tint = MaterialTheme.colorScheme.error
                     )
                 }
+            }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val canShareAudio = playerState.isAudioOnlyMode && item.isOfflineAudioAvailable
-                    val canShareVideo = !playerState.isAudioOnlyMode && item.isOfflineVideoAvailable
-                    if (canShareAudio || canShareVideo) {
-                        FilledTonalButton(
-                            onClick = { onShareItem(item, canShareAudio) },
-                            modifier = Modifier.testTag("full_player_share")
+            Spacer(Modifier.height(14.dp))
+
+            // Offline Format Availability, MP3 Conversion & Share Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                    .testTag("full_player_formats_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Offline Files & Sharing",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    // Availability status chips for MP4 Video & MP3 Audio
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val mp4Color = if (hasMp4Video) extendedColors.offlineReady else extendedColors.mutedText
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = mp4Color.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .border(1.dp, mp4Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                .testTag("full_player_mp4_status_badge")
                         ) {
-                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Share")
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (hasMp4Video) Icons.Rounded.CheckCircle else Icons.Rounded.Videocam,
+                                    contentDescription = null,
+                                    tint = mp4Color,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = if (hasMp4Video && localVideoFile != null) {
+                                        "MP4 Ready (${formatBytes(localVideoFile.length())})"
+                                    } else {
+                                        "No MP4 Video"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = mp4Color
+                                )
+                            }
+                        }
+
+                        val mp3Color = when {
+                            hasMp3Audio -> extendedColors.offlineReady
+                            isConvertingMp3 -> extendedColors.scheduledAmber
+                            else -> extendedColors.scheduledAmber
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = mp3Color.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .border(1.dp, mp3Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                .testTag("full_player_mp3_status_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (hasMp3Audio) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
+                                    contentDescription = null,
+                                    tint = mp3Color,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        hasMp3Audio && localAudioFile != null ->
+                                            "MP3 Ready (${liveItem.audioBitrateKbps} kbps • ${formatBytes(localAudioFile.length())})"
+                                        isConvertingMp3 ->
+                                            "Converting MP3 (${liveItem.audioExtractionProgress}%)..."
+                                        else ->
+                                            "MP3 Not Converted"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = mp3Color
+                                )
+                            }
                         }
                     }
-                    if (playerState.isAudioOnlyMode && item.isOfflineAudioAvailable) {
-                        FilledTonalButton(
-                            onClick = { onExportAudio(item) },
-                            modifier = Modifier.testTag("full_player_export_audio")
-                        ) {
-                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Music")
+
+                    // Convert Video to MP3 action if video is offline and MP3 hasn't been extracted yet
+                    if (hasMp4Video && !hasMp3Audio) {
+                        if (isConvertingMp3) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LinearProgressIndicator(
+                                    progress = { (liveItem.audioExtractionProgress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                )
+                                Text(
+                                    text = "Converting MP4 video to ${audioQualityKbps} kbps MP3 (${liveItem.audioExtractionProgress}%)...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extendedColors.scheduledAmber
+                                )
+                            }
+                        } else {
+                            Button(
+                                onClick = { onConvertToMp3(liveItem) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("full_player_convert_mp3")
+                            ) {
+                                Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Convert Video to MP3 ($audioQualityKbps kbps)")
+                            }
                         }
-                    } else if (!playerState.isAudioOnlyMode && item.isOfflineVideoAvailable) {
-                        FilledTonalButton(
-                            onClick = { onExportVideo(item) },
-                            modifier = Modifier.testTag("full_player_export_video")
-                        ) {
-                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Movies")
+                    }
+
+                    // Explicit Share & Export Buttons showing MP4 / MP3 choices
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (hasMp4Video) {
+                            FilledTonalButton(
+                                onClick = { onShareItem(liveItem, false) },
+                                modifier = Modifier.testTag("full_player_share_mp4")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share MP4")
+                            }
+                        }
+                        if (hasMp3Audio) {
+                            FilledTonalButton(
+                                onClick = { onShareItem(liveItem, true) },
+                                modifier = Modifier.testTag("full_player_share_mp3")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share MP3")
+                            }
+                        }
+                        if (hasMp4Video) {
+                            OutlinedButton(
+                                onClick = { onExportVideo(liveItem) },
+                                modifier = Modifier.testTag("full_player_export_video")
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Movies")
+                            }
+                        }
+                        if (hasMp3Audio) {
+                            OutlinedButton(
+                                onClick = { onExportAudio(liveItem) },
+                                modifier = Modifier.testTag("full_player_export_audio")
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Music")
+                            }
                         }
                     }
                 }
@@ -587,8 +801,8 @@ fun FullOfflinePlayerScreen(
             Spacer(Modifier.height(14.dp))
 
             OfflineSuggestedClipsSection(
-                currentTitle = item.title,
-                artistName = item.channelName,
+                currentTitle = liveItem.title,
+                artistName = liveItem.channelName,
                 suggestionsState = suggestionsState,
                 cacheJobs = cacheJobs,
                 allMediaMap = allMediaMap,

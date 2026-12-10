@@ -30,8 +30,10 @@ import com.example.data.media.sanitizeMediaFileName
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
+import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
+import com.example.data.model.PlaylistEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
 import com.example.data.remote.WebViewStreamExtractor
@@ -364,6 +366,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _offlineSuggestionsState.value.sourceMediaId != current.id
                 ) {
                     loadOfflinePlayerSuggestions(current, _offlineSuggestionsState.value.sameArtistOnly)
+                }
+            }
+        }
+        viewModelScope.launch {
+            allMedia.collect { list ->
+                val activeIds = buildSet {
+                    playbackController.state.value.currentItem?.id?.let(::add)
+                    playbackController.state.value.queue.forEach { add(it.id) }
+                }
+                if (activeIds.isNotEmpty()) {
+                    list.forEach { entity ->
+                        if (entity.id in activeIds) {
+                            playbackController.updateMediaItemSnapshot(entity)
+                        }
+                    }
                 }
             }
         }
@@ -2266,6 +2283,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportAppSettingsJson(): String {
+        val mediaById = linkedMapOf<String, MediaClipBackup>()
+        allMedia.value.forEach { entity ->
+            if (entity.sourceUrl.isNotBlank()) {
+                mediaById[entity.id] = entity.toBackupRecord()
+            }
+        }
+        cachedClips.value.forEach { cached ->
+            if (cached.clip.sourceUrl.isNotBlank() && cached.clip.id !in mediaById) {
+                mediaById[cached.clip.id] = cached.clip.toBackupRecord()
+            }
+        }
+        val folderNameById = foldersWithContent.value.associate { it.folder.id to it.folder.name }
+        val folderBackups = foldersWithContent.value.map { entry ->
+            FolderBackup(
+                name = entry.folder.name,
+                description = entry.folder.description,
+                iconKey = entry.folder.iconKey,
+                mediaIds = entry.items.map { it.id }
+            )
+        }
+        val playlistBackups = playlistsWithItems.value.map { entry ->
+            PlaylistBackup(
+                name = entry.playlist.name,
+                description = entry.playlist.description,
+                folderName = entry.playlist.folderId?.let { folderNameById[it] },
+                mediaIds = entry.items.map { it.id }
+            )
+        }
+        return encodeBackupObject(
+            clips = mediaById.values.toList(),
+            folders = folderBackups,
+            playlists = playlistBackups
+        )
+    }
+
+    private suspend fun buildFullBackupJsonFromDatabase(): String {
+        val mediaById = linkedMapOf<String, MediaClipBackup>()
+        repository.getAllMediaSnapshot().forEach { entity ->
+            if (entity.sourceUrl.isNotBlank()) {
+                mediaById[entity.id] = entity.toBackupRecord()
+            }
+        }
+        cachedClips.value.forEach { cached ->
+            if (cached.clip.sourceUrl.isNotBlank() && cached.clip.id !in mediaById) {
+                mediaById[cached.clip.id] = cached.clip.toBackupRecord()
+            }
+        }
+        val allFolders = repository.getAllFoldersSnapshot()
+        val folderNameById = allFolders.associate { it.id to it.name }
+        val folderBackups = allFolders.map { folder ->
+            val refs = repository.getFolderCrossRefs(folder.id)
+            FolderBackup(
+                name = folder.name,
+                description = folder.description,
+                iconKey = folder.iconKey,
+                mediaIds = refs.map { it.mediaId }
+            )
+        }
+        val playlistBackups = repository.getAllPlaylistsSnapshot().map { playlist ->
+            val refs = repository.getPlaylistCrossRefs(playlist.id)
+            PlaylistBackup(
+                name = playlist.name,
+                description = playlist.description,
+                folderName = playlist.folderId?.let { folderNameById[it] },
+                mediaIds = refs.map { it.mediaId }
+            )
+        }
+        return encodeBackupObject(
+            clips = mediaById.values.toList(),
+            folders = folderBackups,
+            playlists = playlistBackups
+        )
+    }
+
+    private fun encodeBackupObject(
+        clips: List<MediaClipBackup>,
+        folders: List<FolderBackup>,
+        playlists: List<PlaylistBackup>
+    ): String {
         val settings = userSettings.value
         val cookieHeader = feedService.getYouTubeCookieHeader()
         val backup = AppSettingsBackup(
@@ -2291,7 +2387,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             bassBoostStrength = settings.bassBoostStrength,
             virtualizerStrength = settings.virtualizerStrength,
             recentSearches = settings.recentSearches,
-            youtubeCookieHeader = cookieHeader
+            youtubeCookieHeader = cookieHeader,
+            clips = clips,
+            folders = folders,
+            playlists = playlists
         )
         return kotlinx.serialization.json.Json { prettyPrint = true }.encodeToString(backup)
     }
@@ -2299,12 +2398,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveAppSettingsBackupToUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val json = exportAppSettingsJson()
+                val json = buildFullBackupJsonFromDatabase()
                 getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                 } ?: error("Unable to open backup file for writing")
             }.onSuccess {
-                _snackbarEvents.tryEmit("Settings & profile backup saved to file")
+                _snackbarEvents.tryEmit("Saved full backup (settings, clip URLs & playlists) to file")
             }.onFailure { err ->
                 _snackbarEvents.tryEmit("Failed to save backup file: ${err.localizedMessage}")
             }
@@ -2322,16 +2421,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _snackbarEvents.tryEmit("Selected backup file is empty or unreadable")
                 return@launch
             }
-            val ok = importAppSettingsJson(content)
-            if (ok) {
-                _snackbarEvents.tryEmit("Restored settings & profile from backup file")
-            } else {
+            val ok = importAppSettingsJson(content, emitSuccessSnackbar = true)
+            if (!ok) {
                 _snackbarEvents.tryEmit("Invalid backup file format")
             }
         }
     }
 
-    fun importAppSettingsJson(jsonString: String): Boolean {
+    fun importAppSettingsJson(jsonString: String, emitSuccessSnackbar: Boolean = false): Boolean {
         val backup = runCatching {
             kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
                 .decodeFromString<AppSettingsBackup>(jsonString)
@@ -2368,6 +2465,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     manager.flush()
                     refreshYouTubeSignInStatus()
                 }
+
+                val restoredStats = if (
+                    backup.clips.isNotEmpty() ||
+                    backup.folders.isNotEmpty() ||
+                    backup.playlists.isNotEmpty()
+                ) {
+                    val clipEntities = backup.clips.map { it.toEntity() }
+                    val folderSpecs = backup.folders.map { folder ->
+                        Triple(
+                            FolderEntity(
+                                name = folder.name,
+                                description = folder.description,
+                                iconKey = folder.iconKey
+                            ),
+                            folder.mediaIds,
+                            Unit
+                        )
+                    }
+                    val playlistSpecs = backup.playlists.map { playlist ->
+                        Triple(
+                            PlaylistEntity(
+                                name = playlist.name,
+                                description = playlist.description
+                            ),
+                            playlist.folderName,
+                            playlist.mediaIds
+                        )
+                    }
+                    repository.restoreLibraryFromBackup(clipEntities, folderSpecs, playlistSpecs)
+                } else {
+                    Triple(0, 0, 0)
+                }
+
+                if (emitSuccessSnackbar) {
+                    val (clipsAdded, foldersAdded, playlistsAdded) = restoredStats
+                    val summary = buildList {
+                        if (clipsAdded > 0) add("$clipsAdded clip URLs")
+                        if (playlistsAdded > 0) add("$playlistsAdded playlists")
+                        if (foldersAdded > 0) add("$foldersAdded folders")
+                    }
+                    if (summary.isNotEmpty()) {
+                        _snackbarEvents.tryEmit("Restored settings & ${summary.joinToString(", ")}")
+                    } else {
+                        _snackbarEvents.tryEmit("Restored settings & profile from backup file")
+                    }
+                }
             }
         }
         return true
@@ -2379,6 +2522,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playbackController.release()
     }
 }
+
+private fun MediaItemEntity.toBackupRecord(): MediaClipBackup = MediaClipBackup(
+    id = id,
+    title = title,
+    channelName = channelName,
+    sourceUrl = sourceUrl,
+    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
+    embedUrl = embedUrl,
+    platformName = platformName,
+    youtubeVideoId = youtubeVideoId,
+    thumbnailUrl = thumbnailUrl,
+    durationSeconds = durationSeconds,
+    watchedAt = watchedAt,
+    createdAt = createdAt,
+    lastPlaybackPositionMs = lastPlaybackPositionMs,
+    isBookmarkedForDownload = isBookmarkedForDownload
+)
+
+private fun YouTubeFeedClip.toBackupRecord(): MediaClipBackup = MediaClipBackup(
+    id = id,
+    title = title,
+    channelName = channelName,
+    sourceUrl = sourceUrl,
+    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
+    embedUrl = embedUrl,
+    platformName = platformName,
+    youtubeVideoId = youtubeVideoId,
+    thumbnailUrl = thumbnailUrl,
+    durationSeconds = durationSeconds
+)
+
+private fun MediaClipBackup.toEntity(): MediaItemEntity = MediaItemEntity(
+    id = id,
+    title = title,
+    channelName = channelName,
+    sourceUrl = sourceUrl,
+    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
+    embedUrl = embedUrl,
+    platformName = platformName,
+    youtubeVideoId = youtubeVideoId,
+    thumbnailUrl = thumbnailUrl,
+    durationSeconds = durationSeconds,
+    watchedAt = if (watchedAt > 0L) watchedAt else System.currentTimeMillis(),
+    lastPlaybackPositionMs = lastPlaybackPositionMs,
+    isBookmarkedForDownload = isBookmarkedForDownload,
+    downloadStatus = DownloadStatus.NONE,
+    createdAt = if (createdAt > 0L) createdAt else System.currentTimeMillis()
+)
+
+@kotlinx.serialization.Serializable
+data class MediaClipBackup(
+    val id: String,
+    val title: String,
+    val channelName: String = "",
+    val sourceUrl: String,
+    val directStreamUrl: String? = null,
+    val embedUrl: String? = null,
+    val platformName: String = "YouTube",
+    val youtubeVideoId: String? = null,
+    val thumbnailUrl: String? = null,
+    val durationSeconds: Long = 0L,
+    val watchedAt: Long = 0L,
+    val createdAt: Long = 0L,
+    val lastPlaybackPositionMs: Long = 0L,
+    val isBookmarkedForDownload: Boolean = false
+)
+
+@kotlinx.serialization.Serializable
+data class FolderBackup(
+    val name: String,
+    val description: String = "",
+    val iconKey: String = "folder",
+    val mediaIds: List<String> = emptyList()
+)
+
+@kotlinx.serialization.Serializable
+data class PlaylistBackup(
+    val name: String,
+    val description: String = "",
+    val folderName: String? = null,
+    val mediaIds: List<String> = emptyList()
+)
 
 @kotlinx.serialization.Serializable
 data class AppSettingsBackup(
@@ -2404,5 +2629,8 @@ data class AppSettingsBackup(
     val bassBoostStrength: Int = 0,
     val virtualizerStrength: Int = 0,
     val recentSearches: List<String>,
-    val youtubeCookieHeader: String?
+    val youtubeCookieHeader: String?,
+    val clips: List<MediaClipBackup> = emptyList(),
+    val folders: List<FolderBackup> = emptyList(),
+    val playlists: List<PlaylistBackup> = emptyList()
 )

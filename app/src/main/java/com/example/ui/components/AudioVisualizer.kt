@@ -177,6 +177,8 @@ fun FullAudioVisualizerStage(
     onAnimationModeChange: (AudioAnimationMode) -> Unit = {},
     exoPlayer: Player? = null,
     isVideoAvailable: Boolean = false,
+    isAudioExtracted: Boolean = true,
+    onRequestConvertToMp3: (() -> Unit)? = null,
     initialStyle: String = AudioVisualizerStyle.VINYL_VIDEO.label,
     onStyleChange: (String) -> Unit = {},
     turntableThemeId: String = "classic_obsidian",
@@ -641,11 +643,11 @@ fun FullAudioVisualizerStage(
                                     .testTag("vinyl_video_surface")
                             )
 
-                            // Clean edge ring overlay only (no button or darkening inside the circle)
+                            // Clean edge ring overlay tinted with the active turntable theme accent
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .border(2.dp, primary.copy(alpha = 0.5f), CircleShape)
+                                    .border(3.dp, currentTheme.accentGlow.copy(alpha = 0.85f), CircleShape)
                             )
                         } else {
                             // Static cover art / thumbnail fallback
@@ -710,10 +712,19 @@ fun FullAudioVisualizerStage(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val canConvertFromBadge = !isAudioExtracted && onRequestConvertToMp3 != null
                 Surface(
+                    onClick = { onRequestConvertToMp3?.invoke() },
+                    enabled = canConvertFromBadge,
                     shape = RoundedCornerShape(999.dp),
                     color = surfaceColor.copy(alpha = 0.78f),
-                    modifier = Modifier.border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(999.dp))
+                    modifier = Modifier
+                        .border(
+                            1.dp,
+                            if (canConvertFromBadge) primary.copy(alpha = 0.55f) else extendedColors.subtleBorder,
+                            RoundedCornerShape(999.dp)
+                        )
+                        .testTag("audio_visualizer_format_badge")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -724,13 +735,22 @@ fun FullAudioVisualizerStage(
                                 .size(8.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isPlaying) extendedColors.offlineReady else extendedColors.scheduledAmber
+                                    when {
+                                        !isAudioExtracted -> extendedColors.scheduledAmber
+                                        isPlaying -> extendedColors.offlineReady
+                                        else -> extendedColors.scheduledAmber
+                                    }
                                 )
                                 .scale(if (isActivelyAnimating) 0.9f + 0.25f * sin(phase * 3f) else 1f)
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (isPlaying) "MP3 • $bitrateKbps kbps" else "PAUSED • $bitrateKbps kbps",
+                            text = when {
+                                isAudioExtracted && isPlaying -> "MP3 • $bitrateKbps kbps"
+                                isAudioExtracted -> "PAUSED • MP3 $bitrateKbps kbps"
+                                canConvertFromBadge -> "VIDEO AUDIO • Convert MP3"
+                                else -> "VIDEO AUDIO • NO MP3"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = onSurface
@@ -876,38 +896,40 @@ fun FullAudioVisualizerStage(
                     }
                 }
 
-                // Bottom Start: Turntable Theme switcher
-                Surface(
-                    onClick = {
-                        val allThemes = VinylTurntableTheme.entries
-                        val currentIndex = allThemes.indexOf(currentTheme).coerceAtLeast(0)
-                        val nextTheme = allThemes[(currentIndex + 1) % allThemes.size]
-                        onTurntableThemeChange(nextTheme.id)
-                    },
-                    shape = RoundedCornerShape(999.dp),
-                    color = surfaceColor.copy(alpha = 0.82f),
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(12.dp)
-                        .border(1.dp, currentTheme.accentGlow.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
-                        .testTag("audio_visualizer_turntable_theme_toggle")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                // Bottom Start: Turntable Theme switcher (only shown in Vinyl modes where a turntable is rendered)
+                if (isVinylMode) {
+                    Surface(
+                        onClick = {
+                            val allThemes = VinylTurntableTheme.entries
+                            val currentIndex = allThemes.indexOf(currentTheme).coerceAtLeast(0)
+                            val nextTheme = allThemes[(currentIndex + 1) % allThemes.size]
+                            onTurntableThemeChange(nextTheme.id)
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = surfaceColor.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(12.dp)
+                            .border(1.dp, currentTheme.accentGlow.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                            .testTag("audio_visualizer_turntable_theme_toggle")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Palette,
-                            contentDescription = "Switch vinyl turntable theme",
-                            tint = currentTheme.accentGlow,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = currentTheme.displayName,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = onSurface
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Palette,
+                                contentDescription = "Switch vinyl turntable theme",
+                                tint = currentTheme.accentGlow,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Vinyl: ${currentTheme.displayName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = onSurface
+                            )
+                        }
                     }
                 }
             }

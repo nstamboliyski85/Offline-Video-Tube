@@ -384,4 +384,100 @@ class MediaRepository(
             dao.updatePlaylistItemSortOrder(playlistId, ref.mediaId, idx)
         }
     }
+
+    suspend fun getAllFoldersSnapshot(): List<FolderEntity> = dao.getAllFoldersSnapshot()
+
+    suspend fun getFolderCrossRefs(folderId: Long): List<FolderMediaCrossRef> = dao.getFolderCrossRefs(folderId)
+
+    suspend fun getAllPlaylistsSnapshot(): List<PlaylistEntity> = dao.getAllPlaylistsSnapshot()
+
+    suspend fun getPlaylistCrossRefs(playlistId: Long): List<PlaylistMediaCrossRef> = dao.getPlaylistCrossRefs(playlistId)
+
+    suspend fun restoreLibraryFromBackup(
+        clips: List<MediaItemEntity>,
+        folders: List<Triple<FolderEntity, List<String>, Unit>>,
+        playlists: List<Triple<PlaylistEntity, String?, List<String>>>
+    ): Triple<Int, Int, Int> = withContext(Dispatchers.IO) {
+        var clipsRestored = 0
+        clips.forEach { clip ->
+            if (clip.id.isNotBlank() && clip.sourceUrl.isNotBlank()) {
+                val existing = dao.getMediaById(clip.id)
+                if (existing == null) {
+                    dao.insertMediaIfMissing(clip)
+                    clipsRestored++
+                }
+            }
+        }
+
+        val folderByName = dao.getAllFoldersSnapshot()
+            .associateBy { it.name.trim().lowercase() }
+            .toMutableMap()
+        var foldersRestored = 0
+        folders.forEach { (folderMeta, orderedMediaIds, _) ->
+            val key = folderMeta.name.trim().lowercase()
+            if (key.isBlank()) return@forEach
+            val targetFolder = folderByName[key] ?: run {
+                val newId = dao.insertFolder(
+                    FolderEntity(
+                        name = folderMeta.name.trim(),
+                        description = folderMeta.description.trim(),
+                        iconKey = folderMeta.iconKey.ifBlank { "folder" }
+                    )
+                )
+                val created = FolderEntity(
+                    id = newId,
+                    name = folderMeta.name.trim(),
+                    description = folderMeta.description.trim(),
+                    iconKey = folderMeta.iconKey.ifBlank { "folder" }
+                )
+                folderByName[key] = created
+                foldersRestored++
+                created
+            }
+            orderedMediaIds.forEach { mediaId ->
+                if (dao.getMediaById(mediaId) != null) {
+                    addMediaToFolder(targetFolder.id, mediaId)
+                }
+            }
+        }
+
+        val playlistByName = dao.getAllPlaylistsSnapshot()
+            .associateBy { it.name.trim().lowercase() }
+            .toMutableMap()
+        var playlistsRestored = 0
+        playlists.forEach { (playlistMeta, parentFolderName, orderedMediaIds) ->
+            val key = playlistMeta.name.trim().lowercase()
+            if (key.isBlank()) return@forEach
+            val resolvedFolderId = parentFolderName
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { folderByName[it]?.id }
+            val targetPlaylist = playlistByName[key] ?: run {
+                val newId = dao.insertPlaylist(
+                    PlaylistEntity(
+                        name = playlistMeta.name.trim(),
+                        description = playlistMeta.description.trim(),
+                        folderId = resolvedFolderId
+                    )
+                )
+                val created = PlaylistEntity(
+                    id = newId,
+                    name = playlistMeta.name.trim(),
+                    description = playlistMeta.description.trim(),
+                    folderId = resolvedFolderId
+                )
+                playlistByName[key] = created
+                playlistsRestored++
+                created
+            }
+            orderedMediaIds.forEach { mediaId ->
+                if (dao.getMediaById(mediaId) != null) {
+                    addMediaToPlaylist(targetPlaylist.id, mediaId)
+                }
+            }
+        }
+
+        Triple(clipsRestored, foldersRestored, playlistsRestored)
+    }
 }

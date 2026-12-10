@@ -816,9 +816,9 @@ fun SettingsSheet(
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = extendedColors.subtleBorder)
             Spacer(Modifier.height(12.dp))
-            Text("Backup & Restore (Settings & Profile)", style = MaterialTheme.typography.titleSmall)
+            Text("Backup & Restore (Settings, Clips & Playlists)", style = MaterialTheme.typography.titleSmall)
             Text(
-                text = "Save your app settings, equalizer presets, search history, and account sign-in profile into a .json file to restore after reinstalling.",
+                text = "Save your settings, equalizer presets, search history, sign-in profile, cached/saved clip URLs, folders, and playlists into a .json file to restore after reinstalling.",
                 style = MaterialTheme.typography.bodySmall,
                 color = extendedColors.mutedText
             )

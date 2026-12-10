@@ -144,6 +144,9 @@ interface MediaDao {
     @Query("SELECT * FROM folders ORDER BY createdAt DESC")
     fun observeFoldersWithContent(): Flow<List<FolderWithContent>>
 
+    @Query("SELECT * FROM folders ORDER BY createdAt DESC")
+    suspend fun getAllFoldersSnapshot(): List<FolderEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFolder(folder: FolderEntity): Long
 
@@ -182,6 +185,9 @@ interface MediaDao {
     @Transaction
     @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
     fun observePlaylistsWithItems(): Flow<List<PlaylistWithItems>>
+
+    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    suspend fun getAllPlaylistsSnapshot(): List<PlaylistEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlaylist(playlist: PlaylistEntity): Long

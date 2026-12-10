@@ -453,6 +453,8 @@ fun WatchPlayerCard(
                                     )
                                     player = inlinePlayer
                                     useController = true
+                                    setShowPreviousButton(false)
+                                    setShowNextButton(false)
                                     keepScreenOn = keepScreenAwake
                                     setFullscreenButtonClickListener {
                                         isFullscreenOnlinePlayer = true
@@ -463,6 +465,8 @@ fun WatchPlayerCard(
                                 if (view.player !== inlinePlayer) {
                                     view.player = inlinePlayer
                                 }
+                                view.setShowPreviousButton(false)
+                                view.setShowNextButton(false)
                                 view.keepScreenOn = keepScreenAwake
                                 view.setFullscreenButtonClickListener {
                                     isFullscreenOnlinePlayer = true
@@ -495,6 +499,8 @@ fun WatchPlayerCard(
                                                     )
                                                     player = inlinePlayer
                                                     useController = true
+                                                    setShowPreviousButton(false)
+                                                    setShowNextButton(false)
                                                     keepScreenOn = keepScreenAwake
                                                     setFullscreenButtonClickListener {
                                                         isFullscreenOnlinePlayer = false
@@ -505,6 +511,8 @@ fun WatchPlayerCard(
                                                 if (view.player !== inlinePlayer) {
                                                     view.player = inlinePlayer
                                                 }
+                                                view.setShowPreviousButton(false)
+                                                view.setShowNextButton(false)
                                                 view.keepScreenOn = keepScreenAwake
                                                 view.setFullscreenButtonClickListener {
                                                     isFullscreenOnlinePlayer = false

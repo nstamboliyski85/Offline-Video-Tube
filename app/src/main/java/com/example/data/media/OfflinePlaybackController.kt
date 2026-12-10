@@ -505,6 +505,23 @@ class OfflinePlaybackController(
         _state.update { it.copy(isAudioOnlyMode = audioOnly) }
     }
 
+    fun updateMediaItemSnapshot(updated: MediaItemEntity) {
+        _state.update { current ->
+            val nextCurrent = if (current.currentItem?.id == updated.id) updated else current.currentItem
+            val nextQueue = current.queue.map { existing ->
+                if (existing.id == updated.id) updated else existing
+            }
+            if (nextCurrent === current.currentItem && nextQueue == current.queue) {
+                current
+            } else {
+                current.copy(
+                    currentItem = nextCurrent,
+                    queue = nextQueue
+                )
+            }
+        }
+    }
+
     fun stopAndClear() {
         persistCurrentPosition()
         positionJob?.cancel()

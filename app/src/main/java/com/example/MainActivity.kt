@@ -863,6 +863,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 onExportAudio = viewModel::exportAudioToDeviceMusic,
                 onExportVideo = viewModel::exportVideoToDeviceMovies,
                 onShareItem = viewModel::shareMediaItem,
+                onConvertToMp3 = viewModel::extractAudioFromItem,
+                audioQualityKbps = settings.audioQualityKbps,
                 onStop = { viewModel.playbackController.stopAndClear() },
                 audioAnimationMode = settings.audioAnimationMode,
                 onAudioAnimationModeChange = viewModel::setAudioAnimationMode,
@@ -1082,7 +1084,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.importAppSettingsJson(importBackupJsonInput)
+                        viewModel.importAppSettingsJson(importBackupJsonInput, emitSuccessSnackbar = true)
                         showImportBackupDialog = false
                         importBackupJsonInput = ""
                     },
