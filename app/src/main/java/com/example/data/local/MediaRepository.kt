@@ -173,6 +173,10 @@ class MediaRepository(
         dao.updatePlaybackPosition(id, positionMs)
     }
 
+    suspend fun updateSavedLocationLabel(id: String, locationLabel: String?) {
+        dao.updateSavedLocationLabel(id, locationLabel)
+    }
+
     suspend fun getMediaById(id: String): MediaItemEntity? = dao.getMediaById(id)
 
     suspend fun getMediaByIds(ids: List<String>): List<MediaItemEntity> =
@@ -227,7 +231,8 @@ class MediaRepository(
             totalBytes = targetFile.length(),
             localVideoPath = if (!isAudio) targetFile.absolutePath else null,
             localAudioPath = if (isAudio) targetFile.absolutePath else null,
-            audioExtractionStatus = if (isAudio) ExtractionStatus.COMPLETED else ExtractionStatus.NONE
+            audioExtractionStatus = if (isAudio) ExtractionStatus.COMPLETED else ExtractionStatus.NONE,
+            savedLocationLabel = "App Offline Storage (${if (isAudio) "offline_audio" else "offline_videos"}/${targetFile.name})"
         )
         dao.upsertMedia(entity)
         entity
@@ -294,6 +299,19 @@ class MediaRepository(
         }
     }
 
+    suspend fun moveMediaToPositionInFolder(folderId: Long, mediaId: String, targetPositionOneBased: Int) {
+        val refs = dao.getFolderCrossRefs(folderId).toMutableList()
+        val currentIndex = refs.indexOfFirst { it.mediaId == mediaId }
+        if (currentIndex < 0 || refs.size <= 1) return
+        val targetIndex = (targetPositionOneBased - 1).coerceIn(0, refs.lastIndex)
+        if (targetIndex == currentIndex) return
+        val moved = refs.removeAt(currentIndex)
+        refs.add(targetIndex, moved)
+        refs.forEachIndexed { idx, ref ->
+            dao.updateFolderItemSortOrder(folderId, ref.mediaId, idx)
+        }
+    }
+
     // Playlists
     suspend fun createPlaylist(
         name: String,
@@ -348,6 +366,19 @@ class MediaRepository(
         val targetIndex = if (moveUp) index - 1 else index + 1
         if (targetIndex !in refs.indices) return
         val moved = refs.removeAt(index)
+        refs.add(targetIndex, moved)
+        refs.forEachIndexed { idx, ref ->
+            dao.updatePlaylistItemSortOrder(playlistId, ref.mediaId, idx)
+        }
+    }
+
+    suspend fun moveMediaToPositionInPlaylist(playlistId: Long, mediaId: String, targetPositionOneBased: Int) {
+        val refs = dao.getPlaylistCrossRefs(playlistId).toMutableList()
+        val currentIndex = refs.indexOfFirst { it.mediaId == mediaId }
+        if (currentIndex < 0 || refs.size <= 1) return
+        val targetIndex = (targetPositionOneBased - 1).coerceIn(0, refs.lastIndex)
+        if (targetIndex == currentIndex) return
+        val moved = refs.removeAt(currentIndex)
         refs.add(targetIndex, moved)
         refs.forEachIndexed { idx, ref ->
             dao.updatePlaylistItemSortOrder(playlistId, ref.mediaId, idx)

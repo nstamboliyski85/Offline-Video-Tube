@@ -30,10 +30,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cached
+import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Link
@@ -87,7 +89,9 @@ import com.example.ui.components.FullOfflinePlayerScreen
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.PasteExternalUrlSheet
+import com.example.data.media.AppCache
 import com.example.data.media.sanitizeMediaFileName
+import com.example.ui.Mp3CutDestination
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.SleepTimerSheet
 import com.example.ui.components.StorageLocationSheet
@@ -97,6 +101,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import com.example.ui.screens.PlaylistsScreen
 import com.example.ui.screens.CachedScreen
 import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.Mp3CutterScreen
 import com.example.ui.screens.WatchScreen
 import com.example.ui.theme.OfflineVideoTubeTheme
 import com.example.ui.theme.ThemePreference
@@ -113,6 +118,9 @@ data object PlaylistsRoute
 
 @Serializable
 data object LibraryRoute
+
+@Serializable
+data object Mp3CutterRoute
 
 @Serializable
 data object CachedRoute
@@ -200,6 +208,8 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
     val playlistPickerIds by viewModel.playlistPickerMediaIds.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val activePlayer by viewModel.playbackController.activePlayer.collectAsStateWithLifecycle()
+    val mp3CutterState by viewModel.mp3CutterState.collectAsStateWithLifecycle()
+    val offlineSuggestionsState by viewModel.offlineSuggestionsState.collectAsStateWithLifecycle()
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
     val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
@@ -209,6 +219,33 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let { viewModel.importLocalMedia(it) }
+    }
+
+    val importCutterMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { viewModel.importLocalFileForMp3Cutter(it) }
+    }
+
+    var pendingCustomCutParams by remember {
+        mutableStateOf<PendingCutSaveRequest?>(null)
+    }
+    val createCutMp3Launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/mpeg")
+    ) { uri ->
+        val req = pendingCustomCutParams
+        pendingCustomCutParams = null
+        if (uri != null && req != null) {
+            viewModel.cutAndSaveMp3(
+                startMs = req.startMs,
+                endMs = req.endMs,
+                outputTitle = req.outputTitle,
+                destination = Mp3CutDestination.CUSTOM_PICKER,
+                customTargetUri = uri,
+                fadeInMs = req.fadeInMs,
+                fadeOutMs = req.fadeOutMs
+            )
+        }
     }
 
     val storageLocationPromptClip by viewModel.storageLocationPromptClip.collectAsStateWithLifecycle()
@@ -366,6 +403,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                             val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
                             val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
                             val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
+                            val isCutter = currentDestination?.hasRoute<Mp3CutterRoute>() == true
                             val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
                             NavigationBarItem(
@@ -405,6 +443,18 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 modifier = Modifier.testTag("nav_library")
                             )
                             NavigationBarItem(
+                                selected = isCutter,
+                                onClick = { navigateTab(Mp3CutterRoute) },
+                                icon = {
+                                    Icon(
+                                        if (isCutter) Icons.Rounded.ContentCut else Icons.Outlined.ContentCut,
+                                        contentDescription = "MP3 Cutter"
+                                    )
+                                },
+                                label = { Text("Cutter") },
+                                modifier = Modifier.testTag("nav_cutter")
+                            )
+                            NavigationBarItem(
                                 selected = isCached,
                                 onClick = { navigateTab(CachedRoute) },
                                 icon = {
@@ -438,6 +488,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                     val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
                     val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
                     val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
+                    val isCutter = currentDestination?.hasRoute<Mp3CutterRoute>() == true
                     val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
                     NavigationRail(
@@ -476,6 +527,17 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                 )
                             },
                             label = { Text("Library") }
+                        )
+                        NavigationRailItem(
+                            selected = isCutter,
+                            onClick = { navigateTab(Mp3CutterRoute) },
+                            icon = {
+                                Icon(
+                                    if (isCutter) Icons.Rounded.ContentCut else Icons.Outlined.ContentCut,
+                                    contentDescription = "MP3 Cutter"
+                                )
+                            },
+                            label = { Text("Cutter") }
                         )
                         NavigationRailItem(
                             selected = isCached,
@@ -592,6 +654,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     },
                                     onRemoveFromPlaylist = viewModel::removeMediaFromPlaylist,
                                     onMoveTrackOrder = viewModel::movePlaylistTrackOrder,
+                                    onMoveTrackToPosition = viewModel::movePlaylistTrackToPosition,
                                     onPlayItemsQueue = { items, audioOnly, idx, title ->
                                         val started = viewModel.playbackController.playQueue(
                                             items = items,
@@ -663,6 +726,7 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onAssignMediaToFolder = viewModel::assignMediaToFolder,
                                     onRemoveFromFolder = viewModel::removeMediaFromFolder,
                                     onMoveFolderTrackOrder = viewModel::moveFolderTrackOrder,
+                                    onMoveFolderTrackToPosition = viewModel::moveFolderTrackToPosition,
                                     onOpenPlaylist = viewModel::openPlaylistDetail,
                                     onCreatePlaylist = { name, desc, folderId ->
                                         viewModel.createPlaylist(name, desc, folderId = folderId)
@@ -673,11 +737,57 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                                     onAssignMediaToPlaylist = viewModel::assignMediaToPlaylist,
                                     onRemoveFromPlaylist = viewModel::removeMediaFromPlaylist,
                                     onMovePlaylistTrackOrder = viewModel::movePlaylistTrackOrder,
+                                    onMovePlaylistTrackToPosition = viewModel::movePlaylistTrackToPosition,
                                     onShowPlaylistPickerForSingle = { id ->
                                         viewModel.showPlaylistPickerForIds(listOf(id))
                                     },
                                     onImportLocalMedia = {
                                         importMediaLauncher.launch(arrayOf("video/*", "audio/*"))
+                                    },
+                                    onOpenInMp3Cutter = { item ->
+                                        viewModel.selectMediaForMp3Cutter(item)
+                                        navigateTab(Mp3CutterRoute)
+                                    }
+                                )
+                            }
+
+                            composable<Mp3CutterRoute> {
+                                Mp3CutterScreen(
+                                    cutterState = mp3CutterState,
+                                    allMedia = allMedia,
+                                    onSelectSourceItem = viewModel::selectMediaForMp3Cutter,
+                                    onImportDeviceFile = {
+                                        importCutterMediaLauncher.launch(arrayOf("audio/*", "video/*"))
+                                    },
+                                    onCutAndSave = { startMs, endMs, outputTitle, dest, fadeInMs, fadeOutMs ->
+                                        viewModel.cutAndSaveMp3(
+                                            startMs = startMs,
+                                            endMs = endMs,
+                                            outputTitle = outputTitle,
+                                            destination = dest,
+                                            fadeInMs = fadeInMs,
+                                            fadeOutMs = fadeOutMs
+                                        )
+                                    },
+                                    onRequestCustomSaveLocation = { startMs, endMs, outputTitle, fadeInMs, fadeOutMs ->
+                                        pendingCustomCutParams = PendingCutSaveRequest(
+                                            startMs = startMs,
+                                            endMs = endMs,
+                                            outputTitle = outputTitle,
+                                            fadeInMs = fadeInMs,
+                                            fadeOutMs = fadeOutMs
+                                        )
+                                        val suggested = "${sanitizeMediaFileName(outputTitle.ifBlank { "Audio_Cut" }, "mp3_cut")}.mp3"
+                                        createCutMp3Launcher.launch(suggested)
+                                    },
+                                    onPlayOfflineAudio = { item ->
+                                        viewModel.playbackController.playItem(item, audioOnly = true)
+                                    },
+                                    onShareAudio = { item ->
+                                        viewModel.shareMediaItem(item, audioOnly = true)
+                                    },
+                                    onPauseMainPlayer = {
+                                        viewModel.playbackController.pauseIfPlaying()
                                     }
                                 )
                             }
@@ -763,7 +873,51 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
                 sleepTimerState = sleepTimerState,
                 equalizerEnabled = settings.equalizerEnabled,
                 onOpenSleepTimer = { showSleepTimerSheet = true },
-                onOpenEqualizer = { showEqualizerSheet = true }
+                onOpenEqualizer = { showEqualizerSheet = true },
+                suggestionsState = offlineSuggestionsState,
+                cacheJobs = cacheJobs,
+                allMediaMap = allMediaMap,
+                onToggleSuggestionsMode = { sameArtistOnly ->
+                    playerState.currentItem?.let { current ->
+                        viewModel.loadOfflinePlayerSuggestions(current, sameArtistOnly)
+                    }
+                },
+                onRefreshSuggestions = {
+                    playerState.currentItem?.let { current ->
+                        viewModel.loadOfflinePlayerSuggestions(current, offlineSuggestionsState.sameArtistOnly)
+                    }
+                },
+                onPrevSuggestionsPage = viewModel::prevOfflineSuggestionsPage,
+                onNextSuggestionsPage = viewModel::nextOfflineSuggestionsPage,
+                onWatchSuggestedClip = { clip ->
+                    viewModel.playbackController.setFullPlayerOpen(false)
+                    viewModel.watchClip(clip)
+                    navigateTab(WatchRoute)
+                },
+                onCacheSuggestedClip = { clip ->
+                    viewModel.cacheClip(
+                        clip = clip,
+                        autoSaveToStorage = false,
+                        autoExtractAudio = false
+                    )
+                },
+                onDownloadSuggestedClip = { clip ->
+                    val status = AppCache.getClipCacheStatus(
+                        context = view.context,
+                        clipId = clip.id,
+                        directStreamUrl = clip.directStreamUrl,
+                        youtubeVideoId = clip.youtubeVideoId
+                    )
+                    if (status.isFullyCached) {
+                        viewModel.requestSaveClipFromCache(clip)
+                    } else {
+                        viewModel.cacheClip(
+                            clip = clip,
+                            autoSaveToStorage = true,
+                            autoExtractAudio = settings.autoExtractAudioOnDownload
+                        )
+                    }
+                }
             )
         }
     }
@@ -974,3 +1128,12 @@ fun OfflineYouTubeApp(viewModel: MainViewModel) {
         )
     }
 }
+
+private data class PendingCutSaveRequest(
+    val startMs: Long,
+    val endMs: Long,
+    val outputTitle: String,
+    val fadeInMs: Long,
+    val fadeOutMs: Long
+)
+

@@ -56,6 +56,41 @@ fun resolveUniqueLocalFile(dir: File, baseName: String, extension: String, clipI
     return File(dir, "${clean}_${clipId.takeLast(4)}.$extension")
 }
 
+fun resolveUniqueCutFile(dir: File, baseName: String, extension: String = "mp3"): File {
+    dir.mkdirs()
+    val clean = sanitizeMediaFileName(baseName, "audio_cut")
+    val first = File(dir, "$clean.$extension")
+    if (!first.exists()) return first
+    var counter = 2
+    while (true) {
+        val numbered = File(dir, "${clean}_$counter.$extension")
+        if (!numbered.exists()) return numbered
+        counter++
+    }
+}
+
+fun formatSavedLocationSummary(
+    savedLocationLabel: String?,
+    localVideoPath: String?,
+    localAudioPath: String?
+): String? {
+    if (!savedLocationLabel.isNullOrBlank()) return savedLocationLabel
+    val videoFile = localVideoPath?.takeIf { it.isNotBlank() }?.let(::File)
+    val audioFile = localAudioPath?.takeIf { it.isNotBlank() }?.let(::File)
+    val parts = buildList {
+        if (videoFile != null) {
+            val folder = videoFile.parentFile?.name ?: "offline_videos"
+            add("App Storage ($folder/${videoFile.name})")
+        }
+        if (audioFile != null) {
+            val folder = audioFile.parentFile?.name ?: "offline_audio"
+            val prefix = if (folder == "mp3Cut") "App Storage (offline_audio/mp3Cut" else "App Storage ($folder"
+            add("$prefix/${audioFile.name})")
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+}
+
 private val KNOWN_VIDEO_EXTENSIONS = setOf("mp4", "webm", "mkv", "mov", "m4v")
 private val KNOWN_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "ogg", "opus", "wav", "aac", "flac")
 
@@ -248,6 +283,81 @@ object MediaExportHelper {
                     targetFile.outputStream().use { output -> input.copyTo(output) }
                 }
                 Uri.fromFile(targetFile)
+            }
+        }
+    }
+
+    suspend fun exportCutMp3ToDedicatedFolder(
+        context: Context,
+        sourceAudioPath: String,
+        displayTitle: String,
+        toDownloads: Boolean = false
+    ): Result<Pair<Uri, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourceAudioPath)
+            require(source.exists() && source.length() > 0L) { "Cut MP3 file not found" }
+            val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Audio_Cut")
+            val uniqueDisplayName = "${cleanTitle}_${System.currentTimeMillis() % 10_000}"
+            val resolver = context.contentResolver
+
+            if (toDownloads) {
+                val relativeFolder = "${Environment.DIRECTORY_DOWNLOADS}/OfflineVideoTube/mp3Cut"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, "$uniqueDisplayName.mp3")
+                        put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg")
+                        put(MediaStore.Downloads.RELATIVE_PATH, relativeFolder)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    val itemUri = resolver.insert(collection, values)
+                        ?: error("Could not create Downloads mp3Cut entry")
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        source.inputStream().use { input -> input.copyTo(out) }
+                    } ?: error("Failed to write cut MP3")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(itemUri, values, null, null)
+                    itemUri to "$relativeFolder/$uniqueDisplayName.mp3"
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "OfflineVideoTube/mp3Cut"
+                    ).apply { mkdirs() }
+                    val targetFile = resolveUniqueCutFile(dir, cleanTitle, "mp3")
+                    source.inputStream().use { input ->
+                        targetFile.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    Uri.fromFile(targetFile) to "Downloads/OfflineVideoTube/mp3Cut/${targetFile.name}"
+                }
+            } else {
+                val relativeFolder = "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube/mp3Cut"
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, "$uniqueDisplayName.mp3")
+                    put(MediaStore.Audio.Media.MIME_TYPE, "audio/mpeg")
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Audio.Media.RELATIVE_PATH, relativeFolder)
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                    }
+                }
+                val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                }
+                val itemUri = resolver.insert(collection, values)
+                    ?: error("Could not create Music/OfflineVideoTube/mp3Cut entry")
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Failed to write cut MP3")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                    resolver.update(itemUri, values, null, null)
+                }
+                itemUri to "$relativeFolder/$uniqueDisplayName.mp3"
             }
         }
     }

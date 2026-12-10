@@ -19,6 +19,8 @@ import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.MediaExportHelper
+import com.example.data.media.Mp3CutResult
+import com.example.data.media.Mp3CutterEngine
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
 import com.example.data.media.isAudioMediaExtension
@@ -125,10 +127,47 @@ data class SleepTimerState(
     val durationMinutes: Int = 0
 )
 
+enum class Mp3CutDestination(val label: String, val subtitle: String) {
+    MUSIC_MP3_CUT("OfflineVideoTube/mp3Cut", "Music/OfflineVideoTube/mp3Cut"),
+    DOWNLOADS_MP3_CUT("Downloads/mp3Cut", "Downloads/OfflineVideoTube/mp3Cut"),
+    APP_MP3_CUT("App Storage", "App Offline Storage (offline_audio/mp3Cut)"),
+    CUSTOM_PICKER("Choose Folder", "Pick custom save location")
+}
+
+data class Mp3CutterUiState(
+    val selectedItem: MediaItemEntity? = null,
+    val mp3FilePath: String? = null,
+    val durationMs: Long = 0L,
+    val waveformPeaks: List<Float> = emptyList(),
+    val isPreparingMp3: Boolean = false,
+    val prepareProgress: Int = 0,
+    val prepareStatus: String = "",
+    val isCutting: Boolean = false,
+    val cutProgress: Int = 0,
+    val errorMessage: String? = null,
+    val lastSavedSummary: String? = null,
+    val lastCutEntity: MediaItemEntity? = null
+)
+
+data class OfflineSuggestionsState(
+    val sourceMediaId: String? = null,
+    val sameArtistOnly: Boolean = false,
+    val items: List<YouTubeFeedClip> = emptyList(),
+    val currentPage: Int = 1,
+    val pageSize: Int = 5,
+    val continuationToken: String? = null,
+    val usesNextEndpoint: Boolean = false,
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val errorMessage: String? = null
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var streamResolveJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var mp3PrepareJob: Job? = null
+    private var suggestionsJob: Job? = null
 
     private val database = AppDatabase.getInstance(application)
     private val repository = MediaRepository(application, database.mediaDao())
@@ -136,6 +175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val feedService = YouTubeFeedService()
     private val webViewExtractor = WebViewStreamExtractor(application, feedService)
     private val audioExtractor = AudioExtractor(application)
+    private val mp3CutterEngine = Mp3CutterEngine(application)
 
     private val batchCacheManager = BatchCacheManager(
         context = application,
@@ -295,6 +335,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _sleepTimerState = MutableStateFlow(SleepTimerState())
     val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
 
+    private val _mp3CutterState = MutableStateFlow(Mp3CutterUiState())
+    val mp3CutterState: StateFlow<Mp3CutterUiState> = _mp3CutterState.asStateFlow()
+
+    private val _offlineSuggestionsState = MutableStateFlow(OfflineSuggestionsState())
+    val offlineSuggestionsState: StateFlow<OfflineSuggestionsState> = _offlineSuggestionsState.asStateFlow()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -308,6 +354,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             autoPlayRequestNonce = 0L
                         )
                     }
+                }
+            }
+        }
+        viewModelScope.launch {
+            playerState.collect { pState ->
+                val current = pState.currentItem
+                if (pState.isFullPlayerOpen && current != null &&
+                    _offlineSuggestionsState.value.sourceMediaId != current.id
+                ) {
+                    loadOfflinePlayerSuggestions(current, _offlineSuggestionsState.value.sameArtistOnly)
                 }
             }
         }
@@ -1146,6 +1202,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                var resolvedLocationLabel = "App Offline Storage (${if (isAudioOnly) "offline_audio" else "offline_videos"}/${outFile.name})"
                 when (destination) {
                     StorageDestination.APP_STORAGE -> {
                         _snackbarEvents.tryEmit("Downloaded to App Storage: \"${clip.title}\"")
@@ -1153,11 +1210,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     StorageDestination.DEVICE_MEDIA -> {
                         if (isAudioOnly) {
                             MediaExportHelper.exportAudioToDeviceMusic(context, outFile.absolutePath, clip.title)
-                                .onSuccess { _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube: \"${clip.title}\"") }
+                                .onSuccess {
+                                    resolvedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                                    _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube: \"${clip.title}\"")
+                                }
                                 .onFailure { _snackbarEvents.tryEmit("Export to Music folder failed: ${it.localizedMessage}") }
                         } else {
                             MediaExportHelper.exportVideoToDeviceMovies(context, outFile.absolutePath, clip.title)
-                                .onSuccess { _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube: \"${clip.title}\"") }
+                                .onSuccess {
+                                    resolvedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                                    _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube: \"${clip.title}\"")
+                                }
                                 .onFailure { _snackbarEvents.tryEmit("Export to Movies folder failed: ${it.localizedMessage}") }
                         }
                     }
@@ -1168,19 +1231,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             displayTitle = clip.title,
                             isAudio = isAudioOnly
                         )
-                            .onSuccess { _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube: \"${clip.title}\"") }
+                            .onSuccess {
+                                resolvedLocationLabel = "Downloads/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                                _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube: \"${clip.title}\"")
+                            }
                             .onFailure { _snackbarEvents.tryEmit("Export to Downloads failed: ${it.localizedMessage}") }
                     }
                     StorageDestination.CUSTOM_PICKER -> {
                         if (customUri != null) {
                             MediaExportHelper.exportMediaToUri(context, outFile.absolutePath, customUri)
-                                .onSuccess { _snackbarEvents.tryEmit("Saved to selected custom location: \"${clip.title}\"") }
+                                .onSuccess {
+                                    val pickedName = customUri.lastPathSegment?.substringAfterLast('/') ?: outFile.name
+                                    resolvedLocationLabel = "Custom Location ($pickedName)"
+                                    _snackbarEvents.tryEmit("Saved to selected custom location: \"${clip.title}\"")
+                                }
                                 .onFailure { _snackbarEvents.tryEmit("Saving to custom location failed: ${it.localizedMessage}") }
                         } else {
                             _snackbarEvents.tryEmit("Downloaded to App Storage: \"${clip.title}\"")
                         }
                     }
                 }
+                repository.updateSavedLocationLabel(entity.id, resolvedLocationLabel)
 
                 if (!isAudioOnly && (extractAudioAfter || userSettings.value.autoExtractAudioOnDownload)) {
                     val updated = repository.getMediaById(entity.id)
@@ -1323,6 +1394,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         localAudioPath = res.outputPath,
                         bitrateKbps = bitrate
                     )
+                    val mp3Name = File(res.outputPath).name
+                    val updatedLabel = if (item.savedLocationLabel.isNullOrBlank()) {
+                        "App Offline Storage (offline_audio/$mp3Name)"
+                    } else if (!item.savedLocationLabel.contains(mp3Name)) {
+                        "${item.savedLocationLabel} • MP3: offline_audio/$mp3Name"
+                    } else {
+                        item.savedLocationLabel
+                    }
+                    repository.updateSavedLocationLabel(item.id, updatedLabel)
                     _snackbarEvents.tryEmit("Extracted $bitrate kbps MP3 for \"${item.title}\"")
                 }
                 is AudioExtractionResult.Failure -> {
@@ -1345,6 +1425,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             audioExtractor.exportAudioToDeviceMusic(audioPath, item.title)
                 .onSuccess {
+                    val name = File(audioPath).name
+                    repository.updateSavedLocationLabel(item.id, "Music/OfflineVideoTube/$name")
                     _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube")
                 }
                 .onFailure { err ->
@@ -1358,6 +1440,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             MediaExportHelper.exportVideoToDeviceMovies(getApplication(), videoPath, item.title)
                 .onSuccess {
+                    val name = File(videoPath).name
+                    repository.updateSavedLocationLabel(item.id, "Movies/OfflineVideoTube/$name")
                     _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube")
                 }
                 .onFailure { err ->
@@ -1372,6 +1456,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             MediaExportHelper.exportMediaToDeviceDownloads(getApplication(), path, item.title, isAudio)
                 .onSuccess {
+                    val name = File(path).name
+                    repository.updateSavedLocationLabel(item.id, "Downloads/OfflineVideoTube/$name")
                     _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube")
                 }
                 .onFailure { err ->
@@ -1542,6 +1628,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun moveFolderTrackToPosition(folderId: Long, mediaId: String, targetPosition: Int) {
+        viewModelScope.launch {
+            repository.moveMediaToPositionInFolder(folderId, mediaId, targetPosition)
+            _snackbarEvents.tryEmit("Moved clip to position #$targetPosition")
+        }
+    }
+
     fun openPlaylistDetail(playlistId: Long?) {
         _openedPlaylistId.value = playlistId
     }
@@ -1649,6 +1742,360 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun movePlaylistTrackOrder(playlistId: Long, mediaId: String, moveUp: Boolean) {
         viewModelScope.launch {
             repository.moveMediaOrderInPlaylist(playlistId, mediaId, moveUp)
+        }
+    }
+
+    fun movePlaylistTrackToPosition(playlistId: Long, mediaId: String, targetPosition: Int) {
+        viewModelScope.launch {
+            repository.moveMediaToPositionInPlaylist(playlistId, mediaId, targetPosition)
+            _snackbarEvents.tryEmit("Moved track to position #$targetPosition")
+        }
+    }
+
+    // ==================== MP3 Cutter ====================
+
+    fun selectMediaForMp3Cutter(item: MediaItemEntity) {
+        mp3PrepareJob?.cancel()
+        mp3PrepareJob = viewModelScope.launch {
+            val latest = repository.getMediaById(item.id) ?: item
+            _mp3CutterState.value = Mp3CutterUiState(
+                selectedItem = latest,
+                isPreparingMp3 = true,
+                prepareProgress = 5,
+                prepareStatus = "Checking MP3 audio..."
+            )
+
+            val existingAudioFile = latest.localAudioPath?.let(::File)
+            var mp3Path: String? = if (
+                existingAudioFile != null &&
+                existingAudioFile.exists() &&
+                existingAudioFile.length() > 0L &&
+                existingAudioFile.extension.equals("mp3", ignoreCase = true)
+            ) {
+                existingAudioFile.absolutePath
+            } else {
+                null
+            }
+
+            if (mp3Path == null) {
+                val sourceForConvert = listOfNotNull(latest.localAudioPath, latest.localVideoPath)
+                    .map(::File)
+                    .firstOrNull { it.exists() && it.length() > 0L }
+
+                if (sourceForConvert == null) {
+                    _mp3CutterState.update {
+                        it.copy(
+                            isPreparingMp3 = false,
+                            errorMessage = "Download or save the clip offline first before cutting in MP3 Cutter."
+                        )
+                    }
+                    return@launch
+                }
+
+                val bitrate = userSettings.value.audioQualityKbps
+                _mp3CutterState.update {
+                    it.copy(
+                        prepareProgress = 10,
+                        prepareStatus = "Converting to $bitrate kbps MP3..."
+                    )
+                }
+                when (
+                    val res = audioExtractor.extractHighQualityAudio(
+                        inputVideoPath = sourceForConvert.absolutePath,
+                        outputFileName = sanitizeMediaFileName(latest.title, latest.id),
+                        bitrateKbps = bitrate,
+                        title = latest.title,
+                        artist = latest.channelName,
+                        onProgress = { pct ->
+                            _mp3CutterState.update { state ->
+                                state.copy(
+                                    prepareProgress = pct.coerceIn(10, 90),
+                                    prepareStatus = "Converting to MP3 ($pct%)..."
+                                )
+                            }
+                        }
+                    )
+                ) {
+                    is AudioExtractionResult.Success -> {
+                        mp3Path = res.outputPath
+                        repository.updateAudioExtraction(
+                            id = latest.id,
+                            status = ExtractionStatus.COMPLETED,
+                            progress = 100,
+                            localAudioPath = res.outputPath,
+                            bitrateKbps = bitrate
+                        )
+                    }
+                    is AudioExtractionResult.Failure -> {
+                        _mp3CutterState.update {
+                            it.copy(
+                                isPreparingMp3 = false,
+                                errorMessage = "MP3 conversion failed: ${res.reason}"
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            }
+
+            val resolvedPath = mp3Path ?: return@launch
+            _mp3CutterState.update {
+                it.copy(
+                    prepareProgress = 92,
+                    prepareStatus = "Analyzing waveform..."
+                )
+            }
+            val durationMs = mp3CutterEngine.readAudioDurationMs(resolvedPath)
+                .takeIf { it > 0L }
+                ?: (latest.durationSeconds * 1000L).coerceAtLeast(1000L)
+            val peaks = mp3CutterEngine.extractWaveformPeaks(resolvedPath, bucketCount = 72)
+
+            val refreshedItem = repository.getMediaById(latest.id) ?: latest
+            _mp3CutterState.value = Mp3CutterUiState(
+                selectedItem = refreshedItem,
+                mp3FilePath = resolvedPath,
+                durationMs = durationMs,
+                waveformPeaks = peaks,
+                isPreparingMp3 = false,
+                prepareProgress = 100,
+                prepareStatus = "Ready to cut"
+            )
+        }
+    }
+
+    fun importLocalFileForMp3Cutter(uri: Uri) {
+        viewModelScope.launch {
+            runCatching { repository.importLocalMediaUri(uri) }
+                .onSuccess { imported ->
+                    _snackbarEvents.tryEmit("Imported \"${imported.title}\" into MP3 Cutter")
+                    selectMediaForMp3Cutter(imported)
+                }
+                .onFailure { err ->
+                    _snackbarEvents.tryEmit("Import failed: ${err.localizedMessage}")
+                }
+        }
+    }
+
+    fun cutAndSaveMp3(
+        startMs: Long,
+        endMs: Long,
+        outputTitle: String,
+        destination: Mp3CutDestination,
+        customTargetUri: Uri? = null,
+        fadeInMs: Long = 0L,
+        fadeOutMs: Long = 0L
+    ) {
+        val current = _mp3CutterState.value
+        val sourceItem = current.selectedItem ?: return
+        val sourceMp3Path = current.mp3FilePath ?: return
+        if (current.isCutting) return
+
+        val cleanTitle = outputTitle.trim().ifBlank { "${sourceItem.title} (Cut)" }
+        val bitrate = userSettings.value.audioQualityKbps
+
+        viewModelScope.launch {
+            _mp3CutterState.update {
+                it.copy(
+                    isCutting = true,
+                    cutProgress = 5,
+                    errorMessage = null,
+                    lastSavedSummary = null
+                )
+            }
+
+            when (
+                val cutRes = mp3CutterEngine.cutAudioToMp3(
+                    inputAudioPath = sourceMp3Path,
+                    startMs = startMs,
+                    endMs = endMs,
+                    outputTitle = cleanTitle,
+                    bitrateKbps = bitrate,
+                    artist = sourceItem.channelName,
+                    fadeInMs = fadeInMs,
+                    fadeOutMs = fadeOutMs,
+                    onProgress = { pct ->
+                        _mp3CutterState.update { it.copy(cutProgress = pct) }
+                    }
+                )
+            ) {
+                is Mp3CutResult.Failure -> {
+                    _mp3CutterState.update {
+                        it.copy(
+                            isCutting = false,
+                            errorMessage = cutRes.reason
+                        )
+                    }
+                    _snackbarEvents.tryEmit("MP3 cut failed: ${cutRes.reason}")
+                }
+                is Mp3CutResult.Success -> {
+                    val appContext = getApplication<Application>()
+                    val cutFile = File(cutRes.outputPath)
+                    var savedLabel = "App Offline Storage (offline_audio/mp3Cut/${cutFile.name})"
+
+                    when (destination) {
+                        Mp3CutDestination.MUSIC_MP3_CUT -> {
+                            MediaExportHelper.exportCutMp3ToDedicatedFolder(
+                                context = appContext,
+                                sourceAudioPath = cutRes.outputPath,
+                                displayTitle = cleanTitle,
+                                toDownloads = false
+                            ).onSuccess { (_, pathLabel) ->
+                                savedLabel = pathLabel
+                            }.onFailure { err ->
+                                _snackbarEvents.tryEmit("Saved in App mp3Cut; Music export notice: ${err.localizedMessage}")
+                            }
+                        }
+                        Mp3CutDestination.DOWNLOADS_MP3_CUT -> {
+                            MediaExportHelper.exportCutMp3ToDedicatedFolder(
+                                context = appContext,
+                                sourceAudioPath = cutRes.outputPath,
+                                displayTitle = cleanTitle,
+                                toDownloads = true
+                            ).onSuccess { (_, pathLabel) ->
+                                savedLabel = pathLabel
+                            }.onFailure { err ->
+                                _snackbarEvents.tryEmit("Saved in App mp3Cut; Downloads export notice: ${err.localizedMessage}")
+                            }
+                        }
+                        Mp3CutDestination.APP_MP3_CUT -> {
+                            // Already stored safely in filesDir/offline_audio/mp3Cut
+                        }
+                        Mp3CutDestination.CUSTOM_PICKER -> {
+                            if (customTargetUri != null) {
+                                MediaExportHelper.exportMediaToUri(appContext, cutRes.outputPath, customTargetUri)
+                                    .onSuccess {
+                                        val picked = customTargetUri.lastPathSegment?.substringAfterLast('/') ?: cutFile.name
+                                        savedLabel = "Custom Location ($picked)"
+                                    }
+                                    .onFailure { err ->
+                                        _snackbarEvents.tryEmit("Custom save notice: ${err.localizedMessage}")
+                                    }
+                            }
+                        }
+                    }
+
+                    val cutEntity = MediaItemEntity(
+                        id = "cut_${java.util.UUID.randomUUID().toString().take(8)}",
+                        title = cleanTitle,
+                        channelName = "${sourceItem.channelName} (MP3 Cut)",
+                        sourceUrl = sourceItem.sourceUrl,
+                        platformName = "MP3 Cut",
+                        youtubeVideoId = sourceItem.youtubeVideoId,
+                        thumbnailUrl = sourceItem.thumbnailUrl,
+                        durationSeconds = (cutRes.durationMs / 1000L).coerceAtLeast(1L),
+                        watchedAt = System.currentTimeMillis(),
+                        downloadStatus = DownloadStatus.COMPLETED,
+                        downloadType = DownloadMediaType.AUDIO_ONLY,
+                        downloadProgress = 100,
+                        downloadedBytes = cutRes.sizeBytes,
+                        totalBytes = cutRes.sizeBytes,
+                        localVideoPath = null,
+                        localAudioPath = cutRes.outputPath,
+                        audioBitrateKbps = bitrate,
+                        audioExtractionStatus = ExtractionStatus.COMPLETED,
+                        audioExtractionProgress = 100,
+                        savedLocationLabel = savedLabel
+                    )
+                    database.mediaDao().upsertMedia(cutEntity)
+
+                    _mp3CutterState.update {
+                        it.copy(
+                            isCutting = false,
+                            cutProgress = 100,
+                            lastSavedSummary = "Saved \"$cleanTitle\" to $savedLabel (original kept intact)",
+                            lastCutEntity = cutEntity
+                        )
+                    }
+                    _snackbarEvents.tryEmit("Saved cut MP3 to $savedLabel")
+                }
+            }
+        }
+    }
+
+    fun clearMp3CutterMessages() {
+        _mp3CutterState.update { it.copy(errorMessage = null, lastSavedSummary = null) }
+    }
+
+    // ==================== Offline Watch Suggested Songs (5-Item Pagination) ====================
+
+    fun loadOfflinePlayerSuggestions(item: MediaItemEntity, sameArtistOnly: Boolean) {
+        suggestionsJob?.cancel()
+        suggestionsJob = viewModelScope.launch {
+            _offlineSuggestionsState.value = OfflineSuggestionsState(
+                sourceMediaId = item.id,
+                sameArtistOnly = sameArtistOnly,
+                isLoading = true,
+                pageSize = 5
+            )
+            val res = feedService.fetchYouTubeRelatedClips(
+                videoId = item.youtubeVideoId,
+                artistName = item.channelName,
+                title = item.title,
+                sameArtistOnly = sameArtistOnly
+            )
+            _offlineSuggestionsState.update { state ->
+                if (state.sourceMediaId == item.id && state.sameArtistOnly == sameArtistOnly) {
+                    state.copy(
+                        items = res.clips,
+                        currentPage = 1,
+                        continuationToken = res.continuationToken,
+                        usesNextEndpoint = res.usesNextEndpoint,
+                        isLoading = false,
+                        errorMessage = if (res.clips.isEmpty()) {
+                            "No YouTube suggestions found for \"${item.channelName}\". Check your connection or switch mode."
+                        } else null
+                    )
+                } else state
+            }
+        }
+    }
+
+    fun nextOfflineSuggestionsPage() {
+        val current = _offlineSuggestionsState.value
+        val pageSize = current.pageSize
+        val totalCachedPages = maxOf(1, (current.items.size + pageSize - 1) / pageSize)
+        if (current.currentPage < totalCachedPages) {
+            _offlineSuggestionsState.update { it.copy(currentPage = it.currentPage + 1) }
+            return
+        }
+        val token = current.continuationToken
+        if (!token.isNullOrBlank() && !current.isLoadingMore) {
+            viewModelScope.launch {
+                _offlineSuggestionsState.update { it.copy(isLoadingMore = true) }
+                val more = feedService.fetchRelatedContinuation(token, current.usesNextEndpoint)
+                _offlineSuggestionsState.update { state ->
+                    val merged = (state.items + more.clips).distinctBy { it.id }
+                    val newMaxPages = maxOf(1, (merged.size + state.pageSize - 1) / state.pageSize)
+                    val nextPage = if (merged.size > state.items.size) {
+                        minOf(state.currentPage + 1, newMaxPages)
+                    } else {
+                        state.currentPage
+                    }
+                    state.copy(
+                        items = merged,
+                        continuationToken = more.continuationToken,
+                        usesNextEndpoint = more.usesNextEndpoint,
+                        isLoadingMore = false,
+                        currentPage = nextPage
+                    )
+                }
+            }
+        }
+    }
+
+    fun prevOfflineSuggestionsPage() {
+        _offlineSuggestionsState.update { state ->
+            if (state.currentPage > 1) state.copy(currentPage = state.currentPage - 1) else state
+        }
+    }
+
+    fun goToOfflineSuggestionsPage(page: Int) {
+        val current = _offlineSuggestionsState.value
+        val totalCachedPages = maxOf(1, (current.items.size + current.pageSize - 1) / current.pageSize)
+        if (page in 1..totalCachedPages) {
+            _offlineSuggestionsState.update { it.copy(currentPage = page) }
+        } else if (page > totalCachedPages) {
+            nextOfflineSuggestionsPage()
         }
     }
 

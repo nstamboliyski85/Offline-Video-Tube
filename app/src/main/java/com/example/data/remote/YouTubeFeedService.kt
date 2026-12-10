@@ -947,6 +947,163 @@ class YouTubeFeedService {
         }.getOrElse { YouTubeSearchResult(emptyList(), null) }
     }
 
+    data class RelatedClipsResult(
+        val clips: List<YouTubeFeedClip>,
+        val continuationToken: String?,
+        val usesNextEndpoint: Boolean
+    )
+
+    suspend fun fetchYouTubeRelatedClips(
+        videoId: String?,
+        artistName: String,
+        title: String,
+        sameArtistOnly: Boolean
+    ): RelatedClipsResult = withContext(Dispatchers.IO) {
+        val cleanArtist = artistName.trim().takeIf {
+            it.isNotBlank() &&
+                !it.equals("YouTube", ignoreCase = true) &&
+                !it.equals("Imported Device Media", ignoreCase = true)
+        }
+        if (sameArtistOnly || videoId.isNullOrBlank()) {
+            val query = when {
+                cleanArtist != null && sameArtistOnly -> cleanArtist
+                cleanArtist != null -> "$cleanArtist $title".take(80)
+                else -> title.take(80)
+            }.trim()
+            if (query.isBlank()) return@withContext RelatedClipsResult(emptyList(), null, false)
+            val searchRes = searchYouTubeExtended(query)
+            val filtered = searchRes.clips.filter { it.youtubeVideoId != videoId }
+            return@withContext RelatedClipsResult(
+                clips = filtered,
+                continuationToken = searchRes.continuationToken,
+                usesNextEndpoint = false
+            )
+        }
+
+        val nextRes = fetchYouTubeNextRecommendations(videoId)
+        val filteredNext = nextRes.clips.filter { it.youtubeVideoId != videoId }
+        if (filteredNext.isNotEmpty()) {
+            return@withContext RelatedClipsResult(
+                clips = filteredNext,
+                continuationToken = nextRes.continuationToken,
+                usesNextEndpoint = true
+            )
+        }
+
+        val fallbackQuery = cleanArtist ?: title.take(80)
+        if (fallbackQuery.isBlank()) return@withContext RelatedClipsResult(emptyList(), null, false)
+        val fallbackSearch = searchYouTubeExtended(fallbackQuery)
+        RelatedClipsResult(
+            clips = fallbackSearch.clips.filter { it.youtubeVideoId != videoId },
+            continuationToken = fallbackSearch.continuationToken,
+            usesNextEndpoint = false
+        )
+    }
+
+    suspend fun fetchRelatedContinuation(
+        token: String,
+        usesNextEndpoint: Boolean
+    ): RelatedClipsResult = withContext(Dispatchers.IO) {
+        val trimmedToken = token.trim()
+        if (trimmedToken.isBlank()) return@withContext RelatedClipsResult(emptyList(), null, usesNextEndpoint)
+        if (!usesNextEndpoint) {
+            val res = fetchSearchContinuation(trimmedToken)
+            return@withContext RelatedClipsResult(res.clips, res.continuationToken, false)
+        }
+        val nextRes = fetchYouTubeNextContinuation(trimmedToken)
+        RelatedClipsResult(nextRes.clips, nextRes.continuationToken, true)
+    }
+
+    private fun fetchYouTubeNextRecommendations(videoId: String): YouTubeSearchResult {
+        return runCatching {
+            val payload = JSONObject().apply {
+                put("videoId", videoId)
+                put(
+                    "context",
+                    JSONObject().apply {
+                        put(
+                            "client",
+                            JSONObject().apply {
+                                put("clientName", "WEB")
+                                put("clientVersion", "2.20241120.01.00")
+                                put("hl", "en")
+                                put("gl", "US")
+                            }
+                        )
+                    }
+                )
+            }.toString()
+
+            val cookie = getYouTubeCookieHeader()
+            val sapisidAuth = cookie?.let { buildSapisidAuthHeader(it) }
+            val requestBuilder = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Origin", "https://www.youtube.com")
+            if (!cookie.isNullOrBlank()) {
+                requestBuilder.header("Cookie", cookie)
+            }
+            if (!sapisidAuth.isNullOrBlank()) {
+                requestBuilder.header("Authorization", sapisidAuth)
+                requestBuilder.header("X-Origin", "https://www.youtube.com")
+                requestBuilder.header("X-Goog-AuthUser", "0")
+            }
+
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use YouTubeSearchResult(emptyList(), null)
+                val body = response.body?.string() ?: return@use YouTubeSearchResult(emptyList(), null)
+                parseYouTubeSearchJsonExtended(body)
+            }
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
+    }
+
+    private fun fetchYouTubeNextContinuation(token: String): YouTubeSearchResult {
+        return runCatching {
+            val payload = JSONObject().apply {
+                put("continuation", token)
+                put(
+                    "context",
+                    JSONObject().apply {
+                        put(
+                            "client",
+                            JSONObject().apply {
+                                put("clientName", "WEB")
+                                put("clientVersion", "2.20241120.01.00")
+                                put("hl", "en")
+                                put("gl", "US")
+                            }
+                        )
+                    }
+                )
+            }.toString()
+
+            val cookie = getYouTubeCookieHeader()
+            val sapisidAuth = cookie?.let { buildSapisidAuthHeader(it) }
+            val requestBuilder = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Origin", "https://www.youtube.com")
+            if (!cookie.isNullOrBlank()) {
+                requestBuilder.header("Cookie", cookie)
+            }
+            if (!sapisidAuth.isNullOrBlank()) {
+                requestBuilder.header("Authorization", sapisidAuth)
+                requestBuilder.header("X-Origin", "https://www.youtube.com")
+                requestBuilder.header("X-Goog-AuthUser", "0")
+            }
+
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (!response.isSuccessful) return@use YouTubeSearchResult(emptyList(), null)
+                val body = response.body?.string() ?: return@use YouTubeSearchResult(emptyList(), null)
+                parseYouTubeSearchJsonExtended(body)
+            }
+        }.getOrElse { YouTubeSearchResult(emptyList(), null) }
+    }
+
     private fun searchYouTubeHtmlFallback(query: String): List<YouTubeFeedClip> {
         return searchYouTubeHtmlFallbackExtended(query).clips
     }

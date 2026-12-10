@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.media.CacheJobState
+import com.example.data.media.formatSavedLocationSummary
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.CachedClipUiItem
@@ -494,6 +495,31 @@ private fun CachedClipCard(
                                 color = badgeColor,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (isDownloadedFromCache && saved != null) {
+                        val locationSummary = remember(
+                            saved.savedLocationLabel,
+                            saved.localVideoPath,
+                            saved.localAudioPath
+                        ) {
+                            formatSavedLocationSummary(
+                                savedLocationLabel = saved.savedLocationLabel,
+                                localVideoPath = saved.localVideoPath,
+                                localAudioPath = saved.localAudioPath
+                            )
+                        }
+                        if (!locationSummary.isNullOrBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Saved: $locationSummary",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = extendedColors.mutedText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("cached_saved_location_${clip.id}")
                             )
                         }
                     }

@@ -28,7 +28,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
@@ -2038,4 +2040,110 @@ fun PasteExternalUrlSheet(
         }
     }
 }
+
+@Composable
+fun MoveTrackPositionDialog(
+    trackTitle: String,
+    currentPositionOneBased: Int,
+    totalCount: Int,
+    onDismiss: () -> Unit,
+    onConfirmPosition: (Int) -> Unit
+) {
+    var positionInput by remember(currentPositionOneBased) {
+        mutableStateOf(currentPositionOneBased.toString())
+    }
+    val parsed = positionInput.trim().toIntOrNull()
+    val validPosition = parsed != null && parsed in 1..totalCount
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to Position") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = trackTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Currently #$currentPositionOneBased of $totalCount. Enter a number from 1 to $totalCount:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LocalExtendedColors.current.mutedText
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val next = ((parsed ?: currentPositionOneBased) - 1).coerceIn(1, totalCount)
+                            positionInput = next.toString()
+                        },
+                        enabled = (parsed ?: currentPositionOneBased) > 1
+                    ) {
+                        Text("-")
+                    }
+                    OutlinedTextField(
+                        value = positionInput,
+                        onValueChange = { raw ->
+                            positionInput = raw.filter { it.isDigit() }.take(4)
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("Position #") },
+                        isError = positionInput.isNotBlank() && !validPosition,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("move_track_position_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val next = ((parsed ?: currentPositionOneBased) + 1).coerceIn(1, totalCount)
+                            positionInput = next.toString()
+                        },
+                        enabled = (parsed ?: currentPositionOneBased) < totalCount
+                    ) {
+                        Text("+")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = parsed == 1,
+                        onClick = { positionInput = "1" },
+                        label = { Text("Top (#1)") },
+                        modifier = Modifier.testTag("move_track_top_chip")
+                    )
+                    FilterChip(
+                        selected = parsed == totalCount,
+                        onClick = { positionInput = totalCount.toString() },
+                        label = { Text("Bottom (#$totalCount)") },
+                        modifier = Modifier.testTag("move_track_bottom_chip")
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val target = parsed?.coerceIn(1, totalCount) ?: currentPositionOneBased
+                    onConfirmPosition(target)
+                },
+                enabled = validPosition,
+                modifier = Modifier.testTag("move_track_confirm_button")
+            ) {
+                Text("Move")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
 

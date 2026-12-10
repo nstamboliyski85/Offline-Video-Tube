@@ -33,9 +33,15 @@ import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
 import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.data.media.EqualizerPresets
+import com.example.data.media.clampCutRangeMs
+import com.example.data.media.computeFadeGain
+import com.example.data.media.computeWaveformBuckets
+import com.example.data.media.formatSavedLocationSummary
+import com.example.data.media.resolveUniqueCutFile
 import com.example.ui.components.AudioVisualizerStyle
 import com.example.ui.components.VinylTurntableTheme
 import com.example.ui.components.computeSpectrumBarAmplitude
+import com.example.ui.components.sliceSuggestedClipsPage
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import org.junit.Assert.assertArrayEquals
@@ -638,5 +644,75 @@ class ExampleUnitTest {
         assertEquals(VinylTurntableTheme.CYBERPUNK_NEON, VinylTurntableTheme.fromId("cyberpunk_neon"))
         assertEquals(VinylTurntableTheme.RUBY_CHERRY, VinylTurntableTheme.fromId("RUBY_CHERRY"))
         assertEquals(5, VinylTurntableTheme.entries.size)
+    }
+
+    @Test
+    fun mp3CutterHelpers_clampRangeComputeFadeAndGenerateUniqueCutFiles() {
+        assertEquals(1_000L to 5_000L, clampCutRangeMs(1_000L, 5_000L, 10_000L))
+        assertEquals(0L to 500L, clampCutRangeMs(-500L, 200L, 10_000L, minSelectionMs = 500L))
+        assertEquals(9_500L to 10_000L, clampCutRangeMs(9_900L, 12_000L, 10_000L, minSelectionMs = 500L))
+        assertEquals(0L to 0L, clampCutRangeMs(100L, 200L, 0L))
+
+        // Fade-in & fade-out linear gains
+        assertEquals(0.0f, computeFadeGain(1_000L, startMs = 1_000L, endMs = 10_000L, fadeInMs = 2_000L, fadeOutMs = 2_000L), 0.01f)
+        assertEquals(0.5f, computeFadeGain(2_000L, startMs = 1_000L, endMs = 10_000L, fadeInMs = 2_000L, fadeOutMs = 2_000L), 0.01f)
+        assertEquals(1.0f, computeFadeGain(5_000L, startMs = 1_000L, endMs = 10_000L, fadeInMs = 2_000L, fadeOutMs = 2_000L), 0.01f)
+        assertEquals(0.5f, computeFadeGain(9_000L, startMs = 1_000L, endMs = 10_000L, fadeInMs = 2_000L, fadeOutMs = 2_000L), 0.01f)
+        assertEquals(0.0f, computeFadeGain(10_000L, startMs = 1_000L, endMs = 10_000L, fadeInMs = 2_000L, fadeOutMs = 2_000L), 0.01f)
+
+        val buckets = computeWaveformBuckets(listOf(0.2f, 0.5f, 1.0f, 0.1f), bucketCount = 2)
+        assertEquals(2, buckets.size)
+        assertEquals(0.5f, buckets[0], 0.01f)
+        assertEquals(1.0f, buckets[1], 0.01f)
+
+        val fallbackBuckets = computeWaveformBuckets(emptyList(), bucketCount = 12)
+        assertEquals(12, fallbackBuckets.size)
+        assertTrue(fallbackBuckets.all { it in 0.10f..1.0f })
+
+        val dir = createTempDirectory("mp3cut_test").toFile()
+        try {
+            val f1 = resolveUniqueCutFile(dir, "My Song (Cut)", "mp3")
+            assertEquals("My Song (Cut).mp3", f1.name)
+            f1.writeText("audio1")
+
+            val f2 = resolveUniqueCutFile(dir, "My Song (Cut)", "mp3")
+            assertEquals("My Song (Cut)_2.mp3", f2.name)
+            f2.writeText("audio2")
+
+            val f3 = resolveUniqueCutFile(dir, "My Song (Cut)", "mp3")
+            assertEquals("My Song (Cut)_3.mp3", f3.name)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun formatSavedLocationSummary_formatsExplicitLabelsAndPaths() {
+        assertEquals(
+            "Music/OfflineVideoTube/mp3Cut/Track.mp3",
+            formatSavedLocationSummary(
+                savedLocationLabel = "Music/OfflineVideoTube/mp3Cut/Track.mp3",
+                localVideoPath = "/data/user/0/app/files/offline_videos/Track.mp4",
+                localAudioPath = "/data/user/0/app/files/offline_audio/mp3Cut/Track.mp3"
+            )
+        )
+        assertEquals(
+            "App Storage (offline_videos/Clip.mp4) • App Storage (offline_audio/mp3Cut/Clip.mp3)",
+            formatSavedLocationSummary(
+                savedLocationLabel = null,
+                localVideoPath = "/data/files/offline_videos/Clip.mp4",
+                localAudioPath = "/data/files/offline_audio/mp3Cut/Clip.mp3"
+            )
+        )
+        assertNull(formatSavedLocationSummary(null, null, null))
+    }
+
+    @Test
+    fun sliceSuggestedClipsPage_slicesFiveItemsPerPageCleanly() {
+        val clips = (1..12).map { "clip_$it" }
+        assertEquals(listOf("clip_1", "clip_2", "clip_3", "clip_4", "clip_5"), sliceSuggestedClipsPage(clips, 1, 5))
+        assertEquals(listOf("clip_6", "clip_7", "clip_8", "clip_9", "clip_10"), sliceSuggestedClipsPage(clips, 2, 5))
+        assertEquals(listOf("clip_11", "clip_12"), sliceSuggestedClipsPage(clips, 3, 5))
+        assertTrue(sliceSuggestedClipsPage(clips, 4, 5).isEmpty())
     }
 }

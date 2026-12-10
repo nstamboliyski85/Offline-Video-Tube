@@ -20,10 +20,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.NavigateBefore
+import androidx.compose.material.icons.automirrored.rounded.NavigateNext
 import androidx.compose.material.icons.rounded.Bedtime
+import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Forward10
@@ -31,6 +38,7 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Share
@@ -38,13 +46,17 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,13 +78,27 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.media.AppCache
+import com.example.data.media.ClipCacheJob
 import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.MediaItemEntity
+import com.example.data.model.YouTubeFeedClip
+import com.example.ui.OfflineSuggestionsState
 import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
+import com.example.ui.util.formatDurationSeconds
 import com.example.ui.util.formatMillis
 import java.io.File
+
+fun <T> sliceSuggestedClipsPage(
+    items: List<T>,
+    currentPage: Int,
+    pageSize: Int = 5
+): List<T> {
+    if (items.isEmpty() || pageSize <= 0) return emptyList()
+    val safePage = currentPage.coerceAtLeast(1)
+    return items.drop((safePage - 1) * pageSize).take(pageSize)
+}
 
 @Composable
 fun MiniPlayerBar(
@@ -231,7 +258,17 @@ fun FullOfflinePlayerScreen(
     sleepTimerState: SleepTimerState = SleepTimerState(),
     equalizerEnabled: Boolean = false,
     onOpenSleepTimer: () -> Unit = {},
-    onOpenEqualizer: () -> Unit = {}
+    onOpenEqualizer: () -> Unit = {},
+    suggestionsState: OfflineSuggestionsState = OfflineSuggestionsState(),
+    cacheJobs: Map<String, ClipCacheJob> = emptyMap(),
+    allMediaMap: Map<String, MediaItemEntity> = emptyMap(),
+    onToggleSuggestionsMode: (Boolean) -> Unit = {},
+    onRefreshSuggestions: () -> Unit = {},
+    onPrevSuggestionsPage: () -> Unit = {},
+    onNextSuggestionsPage: () -> Unit = {},
+    onWatchSuggestedClip: (YouTubeFeedClip) -> Unit = {},
+    onCacheSuggestedClip: (YouTubeFeedClip) -> Unit = {},
+    onDownloadSuggestedClip: (YouTubeFeedClip) -> Unit = {}
 ) {
     val item = playerState.currentItem ?: return
     val extendedColors = LocalExtendedColors.current
@@ -261,6 +298,7 @@ fun FullOfflinePlayerScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -402,7 +440,7 @@ fun FullOfflinePlayerScreen(
                 color = extendedColors.mutedText
             )
 
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(16.dp))
 
             // Seekbar
             val duration = playerState.durationMs.coerceAtLeast(1L).toFloat()
@@ -544,7 +582,332 @@ fun FullOfflinePlayerScreen(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(14.dp))
+
+            OfflineSuggestedClipsSection(
+                currentTitle = item.title,
+                artistName = item.channelName,
+                suggestionsState = suggestionsState,
+                cacheJobs = cacheJobs,
+                allMediaMap = allMediaMap,
+                onToggleMode = onToggleSuggestionsMode,
+                onRefresh = onRefreshSuggestions,
+                onPrevPage = onPrevSuggestionsPage,
+                onNextPage = onNextSuggestionsPage,
+                onWatchClip = onWatchSuggestedClip,
+                onCacheClip = onCacheSuggestedClip,
+                onDownloadClip = onDownloadSuggestedClip
+            )
+
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun OfflineSuggestedClipsSection(
+    currentTitle: String,
+    artistName: String,
+    suggestionsState: OfflineSuggestionsState,
+    cacheJobs: Map<String, ClipCacheJob>,
+    allMediaMap: Map<String, MediaItemEntity>,
+    onToggleMode: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+    onPrevPage: () -> Unit,
+    onNextPage: () -> Unit,
+    onWatchClip: (YouTubeFeedClip) -> Unit,
+    onCacheClip: (YouTubeFeedClip) -> Unit,
+    onDownloadClip: (YouTubeFeedClip) -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val context = LocalContext.current
+    val pageSize = suggestionsState.pageSize.coerceAtLeast(1)
+    val totalCachedPages = maxOf(1, (suggestionsState.items.size + pageSize - 1) / pageSize)
+    val safePage = suggestionsState.currentPage.coerceIn(1, totalCachedPages)
+    val pageItems = remember(suggestionsState.items, safePage, pageSize) {
+        sliceSuggestedClipsPage(suggestionsState.items, safePage, pageSize)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("offline_player_suggestions_section"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "More Suggested Songs & Clips",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (suggestionsState.sameArtistOnly) {
+                        "By $artistName"
+                    } else {
+                        "Related to \"$currentTitle\""
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extendedColors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.testTag("suggestions_refresh_button")
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh suggestions")
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = !suggestionsState.sameArtistOnly,
+                onClick = { onToggleMode(false) },
+                label = { Text("Related Clips") },
+                modifier = Modifier.testTag("suggestions_mode_related")
+            )
+            FilterChip(
+                selected = suggestionsState.sameArtistOnly,
+                onClick = { onToggleMode(true) },
+                label = { Text("Same Artist") },
+                modifier = Modifier.testTag("suggestions_mode_artist")
+            )
+        }
+
+        when {
+            suggestionsState.isLoading -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 20.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Loading suggestions from YouTube...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
+                    )
+                }
+            }
+            pageItems.isEmpty() -> {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = suggestionsState.errorMessage
+                            ?: "No suggestions loaded right now. Tap refresh when online to browse related songs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+            else -> {
+                pageItems.forEach { clip ->
+                    val savedEntity = allMediaMap[clip.id]
+                    val activeJob = cacheJobs[clip.id]
+                    val cacheStatus = remember(clip.id, clip.directStreamUrl, savedEntity?.localVideoPath) {
+                        AppCache.getClipCacheStatus(
+                            context = context,
+                            clipId = clip.id,
+                            directStreamUrl = clip.directStreamUrl ?: savedEntity?.directStreamUrl,
+                            youtubeVideoId = clip.youtubeVideoId
+                        )
+                    }
+                    val isOffline = savedEntity?.isOfflineVideoAvailable == true
+                    val isCaching = activeJob?.isActive == true
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(12.dp))
+                            .clickable { onWatchClip(clip) }
+                            .testTag("offline_suggestion_${clip.id}")
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(100.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                ) {
+                                    AsyncImage(
+                                        model = clip.thumbnailUrl,
+                                        contentDescription = clip.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (clip.durationSeconds > 0L) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
+                                            shape = RoundedCornerShape(4.dp),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(3.dp)
+                                        ) {
+                                            Text(
+                                                text = formatDurationSeconds(clip.durationSeconds),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = clip.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = listOfNotNull(
+                                            clip.channelName.takeIf { it.isNotBlank() },
+                                            clip.publishedLabel.takeIf { it.isNotBlank() }
+                                        ).joinToString(" • "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onWatchClip(clip) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_watch_${clip.id}")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Watch", maxLines = 1)
+                                }
+
+                                OutlinedButton(
+                                    onClick = { onCacheClip(clip) },
+                                    enabled = !isCaching && !cacheStatus.isFullyCached,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_cache_${clip.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (cacheStatus.isFullyCached) Icons.Rounded.CheckCircle else Icons.Rounded.Cached,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = when {
+                                            isCaching -> "${activeJob?.progressPercent ?: 0}%"
+                                            cacheStatus.isFullyCached -> "Cached"
+                                            else -> "Cache"
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+
+                                FilledTonalButton(
+                                    onClick = { onDownloadClip(clip) },
+                                    enabled = !isCaching && !isOffline,
+                                    modifier = Modifier
+                                        .weight(1.1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_download_${clip.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOffline) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isOffline) "Saved" else "Download", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5-per-page pagination bar
+                val canGoNext = safePage < totalCachedPages || !suggestionsState.continuationToken.isNullOrBlank()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = onPrevPage,
+                        enabled = safePage > 1 && !suggestionsState.isLoadingMore,
+                        modifier = Modifier.testTag("suggestions_prev_page")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.NavigateBefore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Prev")
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (suggestionsState.isLoadingMore) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                        Text(
+                            text = if (!suggestionsState.continuationToken.isNullOrBlank()) {
+                                "Page $safePage of $totalCachedPages+"
+                            } else {
+                                "Page $safePage of $totalCachedPages"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = extendedColors.mutedText
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onNextPage,
+                        enabled = canGoNext && !suggestionsState.isLoadingMore,
+                        modifier = Modifier.testTag("suggestions_next_page")
+                    ) {
+                        Text("Next")
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
         }
     }
 }

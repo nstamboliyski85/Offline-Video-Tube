@@ -59,7 +59,8 @@ data class MediaItemEntity(
     val audioExtractionStatus: ExtractionStatus = ExtractionStatus.NONE,
     val audioExtractionProgress: Int = 0,
     val errorMessage: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val savedLocationLabel: String? = null
 ) {
     val isOfflineVideoAvailable: Boolean
         get() = !localVideoPath.isNullOrBlank()

@@ -133,6 +133,9 @@ interface MediaDao {
         errorMessage: String? = null
     )
 
+    @Query("UPDATE media_items SET savedLocationLabel = :locationLabel WHERE id = :id")
+    suspend fun updateSavedLocationLabel(id: String, locationLabel: String?)
+
     @Query("DELETE FROM media_items WHERE id = :id")
     suspend fun deleteMediaById(id: String)
 

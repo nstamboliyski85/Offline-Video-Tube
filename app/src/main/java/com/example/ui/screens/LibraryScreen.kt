@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileMove
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -80,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.media.formatSavedLocationSummary
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
@@ -88,6 +91,7 @@ import com.example.ui.LibraryFilter
 import com.example.ui.components.AddClipsToContainerSheet
 import com.example.ui.components.FolderDialog
 import com.example.ui.components.MovePlaylistToFolderDialog
+import com.example.ui.components.MoveTrackPositionDialog
 import com.example.ui.components.PlaylistNameDialog
 import com.example.ui.components.folderIconForKey
 import com.example.ui.theme.LocalExtendedColors
@@ -129,6 +133,7 @@ fun LibraryScreen(
     onAssignMediaToFolder: (folderId: Long, mediaIds: List<String>) -> Unit,
     onRemoveFromFolder: (folderId: Long, mediaId: String) -> Unit,
     onMoveFolderTrackOrder: (folderId: Long, mediaId: String, moveUp: Boolean) -> Unit,
+    onMoveFolderTrackToPosition: (folderId: Long, mediaId: String, targetPosition: Int) -> Unit = { _, _, _ -> },
     onOpenPlaylist: (Long?) -> Unit,
     onCreatePlaylist: (name: String, description: String, folderId: Long?) -> Unit,
     onRenamePlaylist: (playlistId: Long, name: String, description: String, folderId: Long?) -> Unit,
@@ -137,8 +142,10 @@ fun LibraryScreen(
     onAssignMediaToPlaylist: (playlistId: Long, mediaIds: List<String>) -> Unit,
     onRemoveFromPlaylist: (Long, String) -> Unit,
     onMovePlaylistTrackOrder: (playlistId: Long, mediaId: String, moveUp: Boolean) -> Unit,
+    onMovePlaylistTrackToPosition: (playlistId: Long, mediaId: String, targetPosition: Int) -> Unit = { _, _, _ -> },
     onShowPlaylistPickerForSingle: (String) -> Unit,
     onImportLocalMedia: () -> Unit,
+    onOpenInMp3Cutter: (MediaItemEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showCreateFolderDialog by remember { mutableStateOf(false) }
@@ -170,6 +177,9 @@ fun LibraryScreen(
             onMoveTrack = { mediaId, moveUp ->
                 onMovePlaylistTrackOrder(openedPlaylist.playlist.id, mediaId, moveUp)
             },
+            onMoveTrackToPosition = { mediaId, targetPos ->
+                onMovePlaylistTrackToPosition(openedPlaylist.playlist.id, mediaId, targetPos)
+            },
             onRemoveTrack = { mediaId -> onRemoveFromPlaylist(openedPlaylist.playlist.id, mediaId) },
             onAddClips = { showAddClipsToPlaylistId = openedPlaylist.playlist.id },
             onRename = { editingPlaylist = openedPlaylist },
@@ -199,6 +209,9 @@ fun LibraryScreen(
             },
             onMoveTrack = { mediaId, moveUp ->
                 onMoveFolderTrackOrder(openedFolder.folder.id, mediaId, moveUp)
+            },
+            onMoveTrackToPosition = { mediaId, targetPos ->
+                onMoveFolderTrackToPosition(openedFolder.folder.id, mediaId, targetPos)
             },
             onRemoveTrack = { mediaId ->
                 onRemoveFromFolder(openedFolder.folder.id, mediaId)
@@ -551,6 +564,7 @@ fun LibraryScreen(
                                 onExportVideo = { onExportVideo(item) },
                                 onShareItem = { audioOnly -> onShareItem(item, audioOnly) },
                                 onAddToPlaylist = { onShowPlaylistPickerForSingle(item.id) },
+                                onCutMp3 = { onOpenInMp3Cutter(item) },
                                 onDelete = { onDeleteItem(item.id) }
                             )
                         }
@@ -682,6 +696,7 @@ private fun LibraryMediaCard(
     onExportVideo: () -> Unit,
     onShareItem: (Boolean) -> Unit,
     onAddToPlaylist: () -> Unit,
+    onCutMp3: () -> Unit,
     onDelete: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -791,6 +806,30 @@ private fun LibraryMediaCard(
                             )
                         }
                     }
+                    if (item.isOfflineVideoAvailable || item.isOfflineAudioAvailable) {
+                        val locationSummary = remember(
+                            item.savedLocationLabel,
+                            item.localVideoPath,
+                            item.localAudioPath
+                        ) {
+                            formatSavedLocationSummary(
+                                savedLocationLabel = item.savedLocationLabel,
+                                localVideoPath = item.localVideoPath,
+                                localAudioPath = item.localAudioPath
+                            )
+                        }
+                        if (!locationSummary.isNullOrBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Saved: $locationSummary",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = extendedColors.mutedText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("lib_saved_location_${item.id}")
+                            )
+                        }
+                    }
                 }
 
                 Box {
@@ -869,6 +908,16 @@ private fun LibraryMediaCard(
                                 onClick = {
                                     menuExpanded = false
                                     onExportAudio()
+                                }
+                            )
+                        }
+                        if (item.isOfflineVideoAvailable || item.isOfflineAudioAvailable) {
+                            DropdownMenuItem(
+                                text = { Text("Cut / Trim in MP3 Cutter") },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCut, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCutMp3()
                                 }
                             )
                         }
@@ -1179,6 +1228,7 @@ private fun FolderDetailScreen(
     onPlayAll: (Boolean) -> Unit,
     onPlayTrack: (Int, Boolean) -> Unit,
     onMoveTrack: (String, Boolean) -> Unit,
+    onMoveTrackToPosition: (String, Int) -> Unit,
     onRemoveTrack: (String) -> Unit,
     onAddClips: () -> Unit,
     onCreatePlaylistInFolder: () -> Unit,
@@ -1192,6 +1242,7 @@ private fun FolderDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
+    var reorderTarget by remember { mutableStateOf<Pair<MediaItemEntity, Int>?>(null) }
     BackHandler(onBack = onBack)
 
     Column(
@@ -1342,6 +1393,7 @@ private fun FolderDetailScreen(
                         onPlay = { onPlayTrack(index, !item.isOfflineVideoAvailable) },
                         onMoveUp = { onMoveTrack(item.id, true) },
                         onMoveDown = { onMoveTrack(item.id, false) },
+                        onMoveToPositionClick = { reorderTarget = item to (index + 1) },
                         onOrganize = { onOrganizeSingle(item.id) },
                         onRemove = { onRemoveTrack(item.id) }
                     )
@@ -1359,6 +1411,19 @@ private fun FolderDetailScreen(
             item { Spacer(Modifier.height(72.dp)) }
         }
     }
+
+    reorderTarget?.let { (track, currentPos) ->
+        MoveTrackPositionDialog(
+            trackTitle = track.title,
+            currentPositionOneBased = currentPos,
+            totalCount = orderedClips.size,
+            onDismiss = { reorderTarget = null },
+            onConfirmPosition = { targetPos ->
+                onMoveTrackToPosition(track.id, targetPos)
+                reorderTarget = null
+            }
+        )
+    }
 }
 
 @Composable
@@ -1371,6 +1436,7 @@ private fun PlaylistDetailScreen(
     onPlayAll: (Boolean) -> Unit,
     onPlayTrack: (Int, Boolean) -> Unit,
     onMoveTrack: (String, Boolean) -> Unit,
+    onMoveTrackToPosition: (String, Int) -> Unit,
     onRemoveTrack: (String) -> Unit,
     onAddClips: () -> Unit,
     onRename: () -> Unit,
@@ -1378,6 +1444,7 @@ private fun PlaylistDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
+    var reorderTarget by remember { mutableStateOf<Pair<MediaItemEntity, Int>?>(null) }
     BackHandler(onBack = onBack)
 
     Column(
@@ -1495,6 +1562,7 @@ private fun PlaylistDetailScreen(
                         onPlay = { onPlayTrack(index, !item.isOfflineVideoAvailable) },
                         onMoveUp = { onMoveTrack(item.id, true) },
                         onMoveDown = { onMoveTrack(item.id, false) },
+                        onMoveToPositionClick = { reorderTarget = item to (index + 1) },
                         onOrganize = null,
                         onRemove = { onRemoveTrack(item.id) }
                     )
@@ -1502,6 +1570,19 @@ private fun PlaylistDetailScreen(
             }
             item { Spacer(Modifier.height(72.dp)) }
         }
+    }
+
+    reorderTarget?.let { (track, currentPos) ->
+        MoveTrackPositionDialog(
+            trackTitle = track.title,
+            currentPositionOneBased = currentPos,
+            totalCount = tracks.size,
+            onDismiss = { reorderTarget = null },
+            onConfirmPosition = { targetPos ->
+                onMoveTrackToPosition(track.id, targetPos)
+                reorderTarget = null
+            }
+        )
     }
 }
 
@@ -1513,6 +1594,7 @@ private fun OrderedContainerTrackRow(
     onPlay: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onMoveToPositionClick: () -> Unit,
     onOrganize: (() -> Unit)?,
     onRemove: () -> Unit
 ) {
@@ -1530,12 +1612,21 @@ private fun OrderedContainerTrackRow(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "${index + 1}",
-                style = MaterialTheme.typography.labelMedium,
-                color = extendedColors.mutedText,
-                modifier = Modifier.width(24.dp)
-            )
+            Surface(
+                onClick = onMoveToPositionClick,
+                enabled = totalCount > 1,
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.testTag("container_pos_badge_${item.id}")
+            ) {
+                Text(
+                    text = "#${index + 1}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.title,
@@ -1562,6 +1653,19 @@ private fun OrderedContainerTrackRow(
                 )
             }
             if (totalCount > 1) {
+                IconButton(
+                    onClick = onMoveToPositionClick,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("container_move_pos_${item.id}")
+                ) {
+                    Icon(
+                        Icons.Rounded.SwapVert,
+                        contentDescription = "Set track position",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
                 IconButton(
                     onClick = onMoveUp,
                     enabled = index > 0,

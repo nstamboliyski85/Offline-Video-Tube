@@ -572,6 +572,11 @@ class BatchCacheManager(
             localAudioPath = if (isAudioOnly) outFile.absolutePath else entity.localAudioPath,
             errorMessage = null
         )
+        val folderName = if (isAudioOnly) "offline_audio" else "offline_videos"
+        repository.updateSavedLocationLabel(
+            entity.id,
+            "App Offline Storage ($folderName/${outFile.name})"
+        )
         if (isAudioOnly) {
             repository.updateAudioExtraction(
                 id = entity.id,

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -85,6 +86,7 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.CachedClipUiItem
+import com.example.ui.components.MoveTrackPositionDialog
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatDurationSeconds
 
@@ -111,6 +113,7 @@ fun PlaylistsScreen(
     onAddMediaToPlaylist: (playlistId: Long, mediaIds: List<String>, cachedClips: List<YouTubeFeedClip>) -> Unit,
     onRemoveFromPlaylist: (playlistId: Long, mediaId: String) -> Unit,
     onMoveTrackOrder: (playlistId: Long, mediaId: String, moveUp: Boolean) -> Unit,
+    onMoveTrackToPosition: (playlistId: Long, mediaId: String, targetPosition: Int) -> Unit = { _, _, _ -> },
     onPlayItemsQueue: (items: List<MediaItemEntity>, audioOnly: Boolean, startIndex: Int, title: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -133,6 +136,9 @@ fun PlaylistsScreen(
             },
             onMoveTrack = { mediaId, moveUp ->
                 onMoveTrackOrder(openedPlaylist.playlist.id, mediaId, moveUp)
+            },
+            onMoveTrackToPosition = { mediaId, targetPos ->
+                onMoveTrackToPosition(openedPlaylist.playlist.id, mediaId, targetPos)
             },
             onRemoveTrack = { mediaId ->
                 onRemoveFromPlaylist(openedPlaylist.playlist.id, mediaId)
@@ -561,6 +567,7 @@ private fun PlaylistDetailContent(
     onPlayAll: (Boolean) -> Unit,
     onPlayTrack: (Int, Boolean) -> Unit,
     onMoveTrack: (String, Boolean) -> Unit,
+    onMoveTrackToPosition: (String, Int) -> Unit,
     onRemoveTrack: (String) -> Unit,
     onOpenAddTracks: () -> Unit,
     onRename: () -> Unit,
@@ -570,6 +577,7 @@ private fun PlaylistDetailContent(
     BackHandler { onBack() }
     val extendedColors = LocalExtendedColors.current
     var showMenu by remember { mutableStateOf(false) }
+    var reorderTarget by remember { mutableStateOf<Pair<MediaItemEntity, Int>?>(null) }
 
     LazyColumn(
         modifier = modifier
@@ -751,28 +759,45 @@ private fun PlaylistDetailContent(
             itemsIndexed(tracks, key = { _, track -> "track_${track.id}" }) { idx, track ->
                 PlaylistItemRow(
                     index = idx + 1,
+                    totalCount = tracks.size,
                     track = track,
                     isFirst = idx == 0,
                     isLast = idx == tracks.lastIndex,
                     onPlay = { onPlayTrack(idx, false) },
                     onMoveUp = { onMoveTrack(track.id, true) },
                     onMoveDown = { onMoveTrack(track.id, false) },
+                    onMoveToPositionClick = { reorderTarget = track to (idx + 1) },
                     onRemove = { onRemoveTrack(track.id) }
                 )
             }
         }
+    }
+
+    reorderTarget?.let { (track, currentPos) ->
+        MoveTrackPositionDialog(
+            trackTitle = track.title,
+            currentPositionOneBased = currentPos,
+            totalCount = tracks.size,
+            onDismiss = { reorderTarget = null },
+            onConfirmPosition = { targetPos ->
+                onMoveTrackToPosition(track.id, targetPos)
+                reorderTarget = null
+            }
+        )
     }
 }
 
 @Composable
 private fun PlaylistItemRow(
     index: Int,
+    totalCount: Int,
     track: MediaItemEntity,
     isFirst: Boolean,
     isLast: Boolean,
     onPlay: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
+    onMoveToPositionClick: () -> Unit,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -794,12 +819,21 @@ private fun PlaylistItemRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "$index",
-                style = MaterialTheme.typography.labelMedium,
-                color = extendedColors.mutedText,
-                modifier = Modifier.width(20.dp)
-            )
+            Surface(
+                onClick = onMoveToPositionClick,
+                enabled = totalCount > 1,
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.testTag("playlist_pos_badge_${track.id}")
+            ) {
+                Text(
+                    text = "#$index",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                )
+            }
 
             // Thumbnail
             Box(
@@ -877,6 +911,21 @@ private fun PlaylistItemRow(
 
             // Ordering & Removal Controls
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (totalCount > 1) {
+                    IconButton(
+                        onClick = onMoveToPositionClick,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("move_pos_${track.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.SwapVert,
+                            contentDescription = "Set track position",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
                 IconButton(
                     onClick = onMoveUp,
                     enabled = !isFirst,
