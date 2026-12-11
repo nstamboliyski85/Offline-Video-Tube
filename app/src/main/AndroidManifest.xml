@@ -9,9 +9,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <queries>
-        <provider android:authorities="androidx.car.app.connection" />
-    </queries>
 
     <application
         android:allowBackup="true"

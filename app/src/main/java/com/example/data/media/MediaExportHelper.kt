@@ -129,8 +129,15 @@ fun resolveStreamMediaExtension(
             ext == "m4v" -> return "mp4"
             ext in KNOWN_VIDEO_EXTENSIONS -> return ext
         }
+        val lower = url.lowercase()
+        if (lower.contains("mime=audio/mp4") || lower.contains("itag=140") || lower.contains("itag=139")) {
+            return "m4a"
+        }
+        if (lower.contains("mime=audio/webm") || lower.contains("itag=251")) {
+            return "opus"
+        }
     }
-    return if (isAudioHint) "mp3" else "mp4"
+    return if (isAudioHint) "m4a" else "mp4"
 }
 
 data class DiscoveredOfflineMedia(

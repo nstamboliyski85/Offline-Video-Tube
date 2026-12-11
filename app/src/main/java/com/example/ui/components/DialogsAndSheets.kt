@@ -86,8 +86,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -102,7 +104,9 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
@@ -116,6 +120,8 @@ import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.MirrorDirectorySnapshot
+import com.example.data.remote.YouTubeFeedService
 import com.example.ui.ExternalUrlSheetState
 import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
@@ -605,9 +611,18 @@ fun SettingsSheet(
     onExportBackupToFile: () -> Unit = {},
     onImportBackupFromFile: () -> Unit = {},
     onExportBackupJsonDialog: () -> Unit = {},
-    onImportBackupJsonDialog: () -> Unit = {}
+    onImportBackupJsonDialog: () -> Unit = {},
+    onCustomMirrorUrlSave: (String) -> Unit = {},
+    mirrorDirectorySnapshot: MirrorDirectorySnapshot = YouTubeFeedService.getMirrorDirectorySnapshot(),
+    isRefreshingMirrors: Boolean = false,
+    onRefreshMirrorDirectory: () -> Unit = {},
+    onMaxCacheSizeGbSelect: (Int) -> Unit = {},
+    onCacheAutoCleanupDaysSelect: (Int) -> Unit = {},
+    onRemoveFromCacheAfterDownloadChange: (Boolean) -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
+    var mirrorUrlDraft by remember(settings.customMirrorUrl) { mutableStateOf(settings.customMirrorUrl) }
+    var showMirrorBrowser by remember { mutableStateOf(false) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -623,24 +638,143 @@ fun SettingsSheet(
             )
             Spacer(Modifier.height(16.dp))
 
-            Text("Theme", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ThemePreference.entries.forEach { pref ->
-                    FilterChip(
-                        selected = settings.themePreference == pref,
-                        onClick = { onThemeSelect(pref) },
-                        label = {
-                            Text(
-                                when (pref) {
-                                    ThemePreference.SYSTEM -> "System"
-                                    ThemePreference.DARK -> "Dark"
-                                    ThemePreference.LIGHT -> "Light"
-                                }
-                            )
-                        },
-                        modifier = Modifier.testTag("settings_theme_${pref.name.lowercase()}")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Theme", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "${ThemePreference.entries.size} vibrant dark & light palettes",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
                     )
+                }
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = settings.themePreference.displayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ThemePreference.entries.chunked(3).forEach { rowPrefs ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowPrefs.forEach { pref ->
+                            val isSelected = settings.themePreference == pref
+                            val cardTextColor = if (pref.isDark) Color(0xFFF6F7FB) else Color(0xFF14161B)
+                            val cardSubColor = if (pref.isDark) Color(0xFFB5BAC9) else Color(0xFF525866)
+                            val borderColor = if (isSelected) {
+                                pref.swatchPrimary
+                            } else {
+                                (if (pref.isDark) Color.White else Color.Black).copy(alpha = 0.14f)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 66.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(pref.swatchSurface)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = borderColor,
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { onThemeSelect(pref) }
+                                    .testTag("settings_theme_${pref.name.lowercase()}")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(
+                                                    pref.swatchPrimary,
+                                                    pref.swatchSecondary,
+                                                    pref.swatchTertiary
+                                                )
+                                            )
+                                        )
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 9.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(pref.swatchPrimary)
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(pref.swatchSecondary)
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(10.dp)
+                                                    .clip(CircleShape)
+                                                    .background(pref.swatchTertiary)
+                                            )
+                                        }
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = "${pref.displayName} selected",
+                                                tint = pref.swatchPrimary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = pref.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = cardTextColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = when (pref) {
+                                            ThemePreference.SYSTEM -> "Auto"
+                                            else -> if (pref.isDark) "Dark" else "Light"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = cardSubColor,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        repeat(3 - rowPrefs.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
                 }
             }
 
@@ -799,6 +933,67 @@ fun SettingsSheet(
             HorizontalDivider(color = extendedColors.subtleBorder)
             Spacer(Modifier.height(12.dp))
 
+            Text("Stream Cache Cap & Auto-Cleanup", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Control storage bounds for temporary stream buffering and auto-purge unpinned clips",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+
+            Text("Maximum Cache Limit", style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.height(4.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                listOf(2, 5, 10, 15, 20).forEach { gb ->
+                    FilterChip(
+                        selected = settings.maxCacheSizeGb == gb,
+                        onClick = { onMaxCacheSizeGbSelect(gb) },
+                        label = { Text(if (gb == 10) "10 GB (Default)" else "$gb GB") },
+                        modifier = Modifier.testTag("settings_cache_cap_${gb}gb")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Text("Auto-Cleanup Unpinned Streams", style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.height(4.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                listOf(
+                    0 to "Off (Keep All)",
+                    7 to "7 Days",
+                    14 to "14 Days",
+                    30 to "30 Days"
+                ).forEach { (days, label) ->
+                    FilterChip(
+                        selected = settings.cacheAutoCleanupDays == days,
+                        onClick = { onCacheAutoCleanupDaysSelect(days) },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("settings_cache_cleanup_${days}d")
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            SettingSwitchRow(
+                title = "Remove from Cache After Saving",
+                subtitle = "Immediately delete temporary stream cache once a clip is safely stored offline in your library",
+                checked = settings.removeFromCacheAfterDownload,
+                onCheckedChange = onRemoveFromCacheAfterDownloadChange,
+                testTag = "settings_remove_from_cache_after_download"
+            )
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+
             SettingSwitchRow(
                 title = "Keep Screen Awake During Playback",
                 subtitle = "Prevent the phone display from turning off while playing video or audio",
@@ -854,6 +1049,115 @@ fun SettingsSheet(
                 onCheckedChange = onLoudnessNormalizationChange,
                 testTag = "settings_loudness_normalization"
             )
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = extendedColors.subtleBorder)
+            Spacer(Modifier.height(12.dp))
+            Text("Custom Mirror / Proxy Server", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "Optional Piped, Invidious, or Cobalt instance URL (e.g. https://inv.example.com). Used first when loading clip links and streams from URL or caching in the background.",
+                style = MaterialTheme.typography.bodySmall,
+                color = extendedColors.mutedText
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = mirrorUrlDraft,
+                onValueChange = { mirrorUrlDraft = it },
+                singleLine = true,
+                label = { Text("Mirror / Proxy Base URL") },
+                placeholder = { Text("https://inv.nadeko.net") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_custom_mirror_input")
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = { onCustomMirrorUrlSave(mirrorUrlDraft) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("settings_custom_mirror_apply")
+                ) {
+                    Text("Apply Mirror")
+                }
+                OutlinedButton(
+                    onClick = {
+                        mirrorUrlDraft = ""
+                        onCustomMirrorUrlSave("")
+                    },
+                    enabled = mirrorUrlDraft.isNotBlank() || settings.customMirrorUrl.isNotBlank(),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("settings_custom_mirror_clear")
+                ) {
+                    Text("Clear")
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.medium)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Public Mirror Directory",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                text = "${mirrorDirectorySnapshot.invidiousCount} Invidious • ${mirrorDirectorySnapshot.pipedCount} Piped • ${mirrorDirectorySnapshot.cobaltCount} Cobalt",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onRefreshMirrorDirectory,
+                            enabled = !isRefreshingMirrors,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_refresh_mirrors_button")
+                        ) {
+                            if (isRefreshingMirrors) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Refreshing...")
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Refresh Mirrors")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showMirrorBrowser = true },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("settings_browse_mirrors_button")
+                        ) {
+                            Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Browse (${mirrorDirectorySnapshot.totalEmbedCount})")
+                        }
+                    }
+                }
+            }
 
             Spacer(Modifier.height(16.dp))
             HorizontalDivider(color = extendedColors.subtleBorder)
@@ -946,6 +1250,25 @@ fun SettingsSheet(
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showMirrorBrowser) {
+        MirrorServersSheet(
+            activeMirrorUrl = settings.customMirrorUrl.takeIf { it.isNotBlank() },
+            snapshot = mirrorDirectorySnapshot,
+            isRefreshing = isRefreshingMirrors,
+            onRefreshAndUseOthers = onRefreshMirrorDirectory,
+            onRefreshDirectoryOnly = onRefreshMirrorDirectory,
+            onSelectMirrorOrigin = { origin ->
+                mirrorUrlDraft = origin
+                onCustomMirrorUrlSave(origin)
+            },
+            onSaveCustomMirrorUrl = { url ->
+                mirrorUrlDraft = url
+                onCustomMirrorUrlSave(url)
+            },
+            onDismiss = { showMirrorBrowser = false }
+        )
     }
 }
 
@@ -1707,6 +2030,18 @@ fun YouTubeSignInDialog(
                                 detectedSession = true
                             }
                         }
+                    }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: android.webkit.RenderProcessGoneDetail?
+                    ): Boolean {
+                        isLoadingPage = false
+                        runCatching {
+                            (view?.parent as? ViewGroup)?.removeView(view)
+                            view?.destroy()
+                        }
+                        return true
                     }
                 }
                 loadUrl(startUrl)
@@ -2493,6 +2828,218 @@ fun EditId3TagsDialog(
         }
     )
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MirrorServersSheet(
+    activeMirrorUrl: String?,
+    snapshot: MirrorDirectorySnapshot,
+    isRefreshing: Boolean,
+    onRefreshAndUseOthers: () -> Unit,
+    onRefreshDirectoryOnly: () -> Unit,
+    onSelectMirrorOrigin: (String) -> Unit,
+    onSaveCustomMirrorUrl: ((String) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val activeOrigin = remember(activeMirrorUrl) {
+        activeMirrorUrl?.let { YouTubeFeedService.extractOrigin(it) }
+    }
+    var customDraft by remember(YouTubeFeedService.customMirrorHost) {
+        mutableStateOf(YouTubeFeedService.customMirrorHost.orEmpty())
+    }
+    val refreshedLabel = remember(snapshot.lastRefreshedAtMs) {
+        val ts = snapshot.lastRefreshedAtMs
+        if (ts <= 0L) {
+            "Built-in fallback directory (tap Refresh for latest)"
+        } else {
+            val mins = ((System.currentTimeMillis() - ts).coerceAtLeast(0L)) / 60_000L
+            when {
+                mins < 1L -> "Refreshed just now"
+                mins == 1L -> "Refreshed 1 min ago"
+                else -> "Refreshed $mins mins ago"
+            }
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Mirror Servers",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "${snapshot.invidiousCount} Invidious • ${snapshot.pipedCount} Piped • ${snapshot.cobaltCount} Cobalt",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
+                    )
+                    Text(
+                        text = refreshedLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close mirror servers")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        onRefreshAndUseOthers()
+                        onDismiss()
+                    },
+                    enabled = !isRefreshing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("mirror_sheet_refresh_others_button")
+                ) {
+                    Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Refresh & Rotate")
+                }
+                OutlinedButton(
+                    onClick = onRefreshDirectoryOnly,
+                    enabled = !isRefreshing,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("mirror_sheet_refresh_list_button")
+                ) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isRefreshing) "Updating..." else "Update List")
+                }
+            }
+
+            if (onSaveCustomMirrorUrl != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customDraft,
+                        onValueChange = { customDraft = it },
+                        singleLine = true,
+                        label = { Text("Custom Mirror URL (optional)") },
+                        placeholder = { Text("https://inv.example.com") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = { onSaveCustomMirrorUrl(customDraft) },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Use")
+                    }
+                }
+            }
+
+            Text(
+                text = "Tap any server below to pin it for loading clips from URL & caching:",
+                style = MaterialTheme.typography.labelMedium,
+                color = extendedColors.mutedText
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(snapshot.entries, key = { it.origin }) { entry ->
+                    val isActive = activeOrigin != null && activeOrigin.equals(entry.origin, ignoreCase = true)
+                    Surface(
+                        onClick = {
+                            onSelectMirrorOrigin(entry.origin)
+                            onDismiss()
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (isActive) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isActive) 1.5.dp else 1.dp,
+                                color = if (isActive) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                                shape = MaterialTheme.shapes.medium
+                            )
+                            .testTag("mirror_server_item_${entry.hostLabel}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.hostLabel,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${entry.kind} • ${entry.origin}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            val (statusText, statusColor) = when {
+                                isActive -> "Active" to MaterialTheme.colorScheme.primary
+                                entry.isWorking -> "Working" to extendedColors.offlineReady
+                                entry.isInCooldown -> "Cooldown" to MaterialTheme.colorScheme.error
+                                entry.isCustom -> "Pinned" to MaterialTheme.colorScheme.secondary
+                                entry.isRotatedOut -> "Tried" to extendedColors.mutedText
+                                else -> "Ready" to MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = statusColor.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = statusColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
 
 
 

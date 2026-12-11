@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.FileDownload
@@ -342,6 +343,183 @@ fun FullOfflinePlayerScreen(
     val hasMp4Video = liveItem.isOfflineVideoAvailable && localVideoFile != null
     val hasMp3Audio = liveItem.isOfflineAudioAvailable && localAudioFile != null
     val isConvertingMp3 = liveItem.audioExtractionStatus == ExtractionStatus.EXTRACTING
+    var isDriveMode by remember(liveItem.id) { mutableStateOf(false) }
+
+    if (isDriveMode) {
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("drive_workout_mode_screen"),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Top Exit Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DirectionsCar,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "DRIVE & WORKOUT MODE",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                    FilledIconButton(
+                        onClick = { isDriveMode = false },
+                        modifier = Modifier
+                            .size(56.dp)
+                            .testTag("exit_drive_mode_button")
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Exit Drive Mode", modifier = Modifier.size(28.dp))
+                    }
+                }
+
+                // Center Artwork & Giant Title
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(240.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AsyncImage(
+                            model = liveItem.thumbnailUrl,
+                            contentDescription = liveItem.title,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                    Spacer(Modifier.height(24.dp))
+                    Text(
+                        text = liveItem.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = liveItem.channelName,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = extendedColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Oversized Glanceable Controls
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    // Position slider
+                    val duration = playerState.durationMs.coerceAtLeast(1L).toFloat()
+                    val position = playerState.positionMs.coerceIn(0L, playerState.durationMs.coerceAtLeast(0L)).toFloat()
+                    Slider(
+                        value = position,
+                        onValueChange = { onSeekTo(it.toLong()) },
+                        valueRange = 0f..duration,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("drive_mode_seekbar")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(formatMillis(playerState.positionMs), style = MaterialTheme.typography.bodyMedium, color = extendedColors.mutedText)
+                        Text(formatMillis(playerState.durationMs), style = MaterialTheme.typography.bodyMedium, color = extendedColors.mutedText)
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledIconButton(
+                            onClick = { onSeekBy(-15_000L) },
+                            modifier = Modifier
+                                .size(64.dp)
+                                .testTag("drive_mode_rewind_15s")
+                        ) {
+                            Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 15s", modifier = Modifier.size(32.dp))
+                        }
+                        FilledIconButton(
+                            onClick = onPrevious,
+                            modifier = Modifier
+                                .size(72.dp)
+                                .testTag("drive_mode_previous")
+                        ) {
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(38.dp))
+                        }
+                        FilledIconButton(
+                            onClick = onTogglePlayPause,
+                            modifier = Modifier
+                                .size(96.dp)
+                                .testTag("drive_mode_play_pause")
+                        ) {
+                            Icon(
+                                imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                                modifier = Modifier.size(52.dp)
+                            )
+                        }
+                        FilledIconButton(
+                            onClick = onNext,
+                            modifier = Modifier
+                                .size(72.dp)
+                                .testTag("drive_mode_next")
+                        ) {
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(38.dp))
+                        }
+                        FilledIconButton(
+                            onClick = { onSeekBy(15_000L) },
+                            modifier = Modifier
+                                .size(64.dp)
+                                .testTag("drive_mode_forward_15s")
+                        ) {
+                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 15s", modifier = Modifier.size(32.dp))
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     val isVideoAvailable = remember(liveItem.id, liveItem.localVideoPath, liveItem.directStreamUrl) {
         if (localVideoFile != null) true
@@ -453,6 +631,16 @@ fun FullOfflinePlayerScreen(
                                 tint = extendedColors.mutedText
                             )
                         }
+                    }
+                    IconButton(
+                        onClick = { isDriveMode = true },
+                        modifier = Modifier.testTag("full_player_drive_mode_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DirectionsCar,
+                            contentDescription = "Drive & Workout Mode",
+                            tint = extendedColors.mutedText
+                        )
                     }
                     IconButton(
                         onClick = onOpenEqualizer,
@@ -1336,53 +1524,237 @@ private fun OfflineSuggestedClipsSection(
                     }
                 }
 
-                // 5-per-page pagination bar
-                val canGoNext = safePage < totalCachedPages || !suggestionsState.continuationToken.isNullOrBlank()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = onPrevPage,
-                        enabled = safePage > 1 && !suggestionsState.isLoadingMore,
-                        modifier = Modifier.testTag("suggestions_prev_page")
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.NavigateBefore, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Prev")
-                    }
+                // Top pagination bar
+                SuggestionsPaginationBar(
+                    safePage = safePage,
+                    totalCachedPages = totalCachedPages,
+                    hasContinuation = !suggestionsState.continuationToken.isNullOrBlank(),
+                    isLoadingMore = suggestionsState.isLoadingMore,
+                    onPrevPage = onPrevPage,
+                    onNextPage = onNextPage,
+                    tagSuffix = "_top"
+                )
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (suggestionsState.isLoadingMore) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        }
-                        Text(
-                            text = if (!suggestionsState.continuationToken.isNullOrBlank()) {
-                                "Page $safePage of $totalCachedPages+"
-                            } else {
-                                "Page $safePage of $totalCachedPages"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = extendedColors.mutedText
+                Spacer(Modifier.height(6.dp))
+
+                pageItems.forEach { clip ->
+                    val savedEntity = allMediaMap[clip.id]
+                    val activeJob = cacheJobs[clip.id]
+                    val cacheStatus = remember(clip.id, clip.directStreamUrl, savedEntity?.localVideoPath) {
+                        AppCache.getClipCacheStatus(
+                            context = context,
+                            clipId = clip.id,
+                            directStreamUrl = clip.directStreamUrl ?: savedEntity?.directStreamUrl,
+                            youtubeVideoId = clip.youtubeVideoId
                         )
                     }
+                    val isOffline = savedEntity?.isOfflineVideoAvailable == true
+                    val isCaching = activeJob?.isActive == true
 
-                    OutlinedButton(
-                        onClick = onNextPage,
-                        enabled = canGoNext && !suggestionsState.isLoadingMore,
-                        modifier = Modifier.testTag("suggestions_next_page")
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(12.dp))
+                            .clickable { onWatchClip(clip) }
+                            .testTag("offline_suggestion_${clip.id}")
                     ) {
-                        Text("Next")
-                        Spacer(Modifier.width(4.dp))
-                        Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(100.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                ) {
+                                    AsyncImage(
+                                        model = clip.thumbnailUrl,
+                                        contentDescription = clip.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (clip.durationSeconds > 0L) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
+                                            shape = RoundedCornerShape(4.dp),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(3.dp)
+                                        ) {
+                                            Text(
+                                                text = formatDurationSeconds(clip.durationSeconds),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = clip.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = listOfNotNull(
+                                            clip.channelName.takeIf { it.isNotBlank() },
+                                            clip.publishedLabel.takeIf { it.isNotBlank() }
+                                        ).joinToString(" • "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onWatchClip(clip) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_watch_${clip.id}")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Watch", maxLines = 1)
+                                }
+
+                                OutlinedButton(
+                                    onClick = { onCacheClip(clip) },
+                                    enabled = !isCaching && !cacheStatus.isFullyCached,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_cache_${clip.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (cacheStatus.isFullyCached) Icons.Rounded.CheckCircle else Icons.Rounded.Cached,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = when {
+                                            isCaching -> "${activeJob?.progressPercent ?: 0}%"
+                                            cacheStatus.isFullyCached -> "Cached"
+                                            else -> "Cache"
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+
+                                FilledTonalButton(
+                                    onClick = { onDownloadClip(clip) },
+                                    enabled = !isCaching && !isOffline,
+                                    modifier = Modifier
+                                        .weight(1.1f)
+                                        .height(40.dp)
+                                        .testTag("suggestion_download_${clip.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOffline) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isOffline) "Saved" else "Download", maxLines = 1)
+                                }
+                            }
+                        }
                     }
                 }
+
+                Spacer(Modifier.height(6.dp))
+
+                // Bottom pagination bar
+                SuggestionsPaginationBar(
+                    safePage = safePage,
+                    totalCachedPages = totalCachedPages,
+                    hasContinuation = !suggestionsState.continuationToken.isNullOrBlank(),
+                    isLoadingMore = suggestionsState.isLoadingMore,
+                    onPrevPage = onPrevPage,
+                    onNextPage = onNextPage,
+                    tagSuffix = "_bottom"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuggestionsPaginationBar(
+    safePage: Int,
+    totalCachedPages: Int,
+    hasContinuation: Boolean,
+    isLoadingMore: Boolean,
+    onPrevPage: () -> Unit,
+    onNextPage: () -> Unit,
+    tagSuffix: String = ""
+) {
+    val extendedColors = LocalExtendedColors.current
+    val canGoNext = safePage < totalCachedPages || hasContinuation
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(12.dp))
+            .testTag("suggestions_pagination_panel$tagSuffix")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = onPrevPage,
+                enabled = safePage > 1 && !isLoadingMore,
+                modifier = Modifier.testTag("suggestions_prev_page$tagSuffix")
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.NavigateBefore, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Prev")
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isLoadingMore) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+                Text(
+                    text = if (hasContinuation) "Page $safePage of $totalCachedPages+" else "Page $safePage of $totalCachedPages",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = extendedColors.mutedText
+                )
+            }
+
+            OutlinedButton(
+                onClick = onNextPage,
+                enabled = canGoNext && !isLoadingMore,
+                modifier = Modifier.testTag("suggestions_next_page$tagSuffix")
+            ) {
+                Text("Next")
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.AutoMirrored.Rounded.NavigateNext, contentDescription = null, modifier = Modifier.size(16.dp))
             }
         }
     }

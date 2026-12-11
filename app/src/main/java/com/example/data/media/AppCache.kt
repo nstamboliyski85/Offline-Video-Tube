@@ -12,7 +12,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheEvictor
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +21,62 @@ import kotlinx.coroutines.flow.update
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+
+data class StorageUsageBreakdown(
+    val offlineVideosBytes: Long = 0L,
+    val offlineAudioBytes: Long = 0L,
+    val cacheBytes: Long = 0L,
+    val maxCacheBytes: Long = 10L * 1024L * 1024L * 1024L,
+    val maxCacheSizeGb: Int = 10
+) {
+    val totalUsedBytes: Long
+        get() = (offlineVideosBytes + offlineAudioBytes + cacheBytes).coerceAtLeast(0L)
+
+    val isCacheUnlimited: Boolean
+        get() = maxCacheBytes <= 0L || maxCacheBytes == Long.MAX_VALUE
+
+    val isCacheLimitReached: Boolean
+        get() = !isCacheUnlimited && cacheBytes >= maxCacheBytes
+
+    val cacheUsageFraction: Float
+        get() = if (isCacheUnlimited || maxCacheBytes <= 0L) 0f
+        else (cacheBytes.toFloat() / maxCacheBytes.toFloat()).coerceIn(0f, 1f)
+}
+
+internal fun maxCacheBytesForGb(maxCacheSizeGb: Int): Long =
+    if (maxCacheSizeGb <= 0) Long.MAX_VALUE else maxCacheSizeGb.toLong() * 1024L * 1024L * 1024L
+
+internal fun isCacheCapReached(usedCacheBytes: Long, maxCacheSizeGb: Int): Boolean {
+    if (maxCacheSizeGb <= 0) return false
+    return usedCacheBytes >= maxCacheBytesForGb(maxCacheSizeGb)
+}
+
+internal fun findExpiredUnpinnedIds(
+    cachedTimestamps: Map<String, Long>,
+    pinnedIds: Set<String>,
+    maxAgeDays: Int,
+    nowMs: Long
+): Set<String> {
+    if (maxAgeDays <= 0) return emptySet()
+    val cutoffMs = nowMs - maxAgeDays.toLong() * 24L * 60L * 60L * 1000L
+    return cachedTimestamps.entries
+        .filter { (id, ts) -> id !in pinnedIds && ts > 0L && ts < cutoffMs }
+        .map { it.key }
+        .toSet()
+}
+
+internal fun computeStorageUsageBreakdown(
+    offlineVideosBytes: Long,
+    offlineAudioBytes: Long,
+    cacheBytes: Long,
+    maxCacheSizeGb: Int
+): StorageUsageBreakdown = StorageUsageBreakdown(
+    offlineVideosBytes = offlineVideosBytes.coerceAtLeast(0L),
+    offlineAudioBytes = offlineAudioBytes.coerceAtLeast(0L),
+    cacheBytes = cacheBytes.coerceAtLeast(0L),
+    maxCacheBytes = maxCacheBytesForGb(maxCacheSizeGb),
+    maxCacheSizeGb = maxCacheSizeGb
+)
 
 internal data class CacheSpanRecord(
     val position: Long,
@@ -138,13 +194,14 @@ data class CachedClipStatus(
 @OptIn(UnstableApi::class)
 object AppCache {
     private var simpleCache: SimpleCache? = null
-    private const val MAX_CACHE_BYTES = 500L * 1024L * 1024L // 500 MB
     private const val PREFS_NAME = "app_cache_clip_index"
     private const val KEY_URL_PREFIX = "url_"
     private const val KEY_YT_PREFIX = "yt_"
     private const val KEY_UA_PREFIX = "ua_"
     private const val KEY_COOKIE_PREFIX = "ck_"
     private const val KEY_FULL_PREFIX = "full_"
+    private const val KEY_CACHED_AT_PREFIX = "ts_"
+    private const val KEY_PINNED_PREFIX = "pin_"
 
     private val _cacheUpdates = MutableStateFlow(0L)
     val cacheUpdates: StateFlow<Long> = _cacheUpdates.asStateFlow()
@@ -154,6 +211,8 @@ object AppCache {
     private val clipUserAgentMap = ConcurrentHashMap<String, String>()
     private val clipCookieMap = ConcurrentHashMap<String, String>()
     private val clipFullyBufferedSet = ConcurrentHashMap.newKeySet<String>()
+    private val clipCachedAtMap = ConcurrentHashMap<String, Long>()
+    private val clipPinnedSet = ConcurrentHashMap.newKeySet<String>()
     private var indexLoaded = false
 
     fun cacheKeyForClip(clipId: String): String = "clip_$clipId"
@@ -164,7 +223,7 @@ object AppCache {
         ensureIndexLoaded(appContext)
         if (simpleCache == null) {
             val cacheDir = File(appContext.cacheDir, "exoplayer_media_cache")
-            val delegateEvictor = LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES)
+            val delegateEvictor = NoOpCacheEvictor()
             val notifyingEvictor = object : CacheEvictor {
                 override fun onCacheInitialized() {
                     delegateEvictor.onCacheInitialized()
@@ -225,6 +284,12 @@ object AppCache {
                 key.startsWith(KEY_FULL_PREFIX) && value == true -> {
                     clipFullyBufferedSet.add(key.removePrefix(KEY_FULL_PREFIX))
                 }
+                key.startsWith(KEY_CACHED_AT_PREFIX) && value is Long -> {
+                    clipCachedAtMap[key.removePrefix(KEY_CACHED_AT_PREFIX)] = value
+                }
+                key.startsWith(KEY_PINNED_PREFIX) && value == true -> {
+                    clipPinnedSet.add(key.removePrefix(KEY_PINNED_PREFIX))
+                }
             }
         }
     }
@@ -276,6 +341,12 @@ object AppCache {
             editor.putString("$KEY_COOKIE_PREFIX$clipId", cookieHeader)
             changed = true
         }
+        if (!clipCachedAtMap.containsKey(clipId)) {
+            val now = System.currentTimeMillis()
+            clipCachedAtMap[clipId] = now
+            editor.putLong("$KEY_CACHED_AT_PREFIX$clipId", now)
+            changed = true
+        }
         if (changed) {
             editor.apply()
             notifyCacheChanged()
@@ -285,13 +356,109 @@ object AppCache {
     fun markClipFullyBuffered(context: Context, clipId: String) {
         val appContext = context.applicationContext
         ensureIndexLoaded(appContext)
+        val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        var dirty = false
         if (clipFullyBufferedSet.add(clipId)) {
+            editor.putBoolean("$KEY_FULL_PREFIX$clipId", true)
+            dirty = true
+        }
+        val now = System.currentTimeMillis()
+        clipCachedAtMap[clipId] = now
+        editor.putLong("$KEY_CACHED_AT_PREFIX$clipId", now)
+        dirty = true
+        if (dirty) editor.apply()
+        notifyCacheChanged()
+    }
+
+    fun isClipPinned(context: Context, clipId: String): Boolean {
+        ensureIndexLoaded(context.applicationContext)
+        return clipId in clipPinnedSet
+    }
+
+    fun setClipPinned(context: Context, clipId: String, pinned: Boolean) {
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (pinned) {
+            clipPinnedSet.add(clipId)
+            editor.putBoolean("$KEY_PINNED_PREFIX$clipId", true)
+        } else {
+            clipPinnedSet.remove(clipId)
+            editor.remove("$KEY_PINNED_PREFIX$clipId")
+        }
+        editor.apply()
+        notifyCacheChanged()
+    }
+
+    fun getTotalCacheBytes(context: Context): Long = runCatching {
+        getInstance(context).cacheSpace.coerceAtLeast(0L)
+    }.getOrDefault(0L)
+
+    fun isCacheLimitReached(context: Context, maxCacheSizeGb: Int): Boolean {
+        if (maxCacheSizeGb <= 0) return false
+        return isCacheCapReached(getTotalCacheBytes(context), maxCacheSizeGb)
+    }
+
+    fun pruneExpiredUnpinnedCache(
+        context: Context,
+        maxAgeDays: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        if (maxAgeDays <= 0) return 0
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        val cache = runCatching { getInstance(appContext) }.getOrNull() ?: return 0
+
+        val effectiveTimestamps = mutableMapOf<String, Long>()
+        clipCachedAtMap.forEach { (id, ts) -> effectiveTimestamps[id] = ts }
+        for (key in cache.keys) {
+            val clipId = if (key.startsWith("clip_")) key.removePrefix("clip_") else key
+            if (clipId !in effectiveTimestamps) {
+                val oldestTouch = cache.getCachedSpans(key)
+                    .minOfOrNull { it.lastTouchTimestamp }
+                    ?.takeIf { it > 0L }
+                if (oldestTouch != null) {
+                    effectiveTimestamps[clipId] = oldestTouch
+                }
+            }
+        }
+
+        val expiredIds = findExpiredUnpinnedIds(
+            cachedTimestamps = effectiveTimestamps,
+            pinnedIds = clipPinnedSet,
+            maxAgeDays = maxAgeDays,
+            nowMs = nowMs
+        )
+        if (expiredIds.isEmpty()) return 0
+
+        var removed = 0
+        expiredIds.forEach { id ->
+            val matchedKey = resolveCacheKey(cache, id, clipUrlMap[id], clipYoutubeIdMap[id])
+                ?: if (id in cache.keys) id else null
+            if (matchedKey != null) {
+                runCatching { cache.removeResource(matchedKey) }
+                removed++
+            }
+            clipFullyBufferedSet.remove(id)
+            clipUrlMap.remove(id)
+            clipYoutubeIdMap.remove(id)
+            clipUserAgentMap.remove(id)
+            clipCookieMap.remove(id)
+            clipCachedAtMap.remove(id)
             appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean("$KEY_FULL_PREFIX$clipId", true)
+                .remove("$KEY_FULL_PREFIX$id")
+                .remove("$KEY_URL_PREFIX$id")
+                .remove("$KEY_YT_PREFIX$id")
+                .remove("$KEY_UA_PREFIX$id")
+                .remove("$KEY_COOKIE_PREFIX$id")
+                .remove("$KEY_CACHED_AT_PREFIX$id")
                 .apply()
         }
-        notifyCacheChanged()
+        if (removed > 0) {
+            notifyCacheChanged()
+        }
+        return removed
     }
 
     private fun resolveCacheKey(
@@ -507,6 +674,8 @@ object AppCache {
         clipYoutubeIdMap.remove(clipId)
         clipUserAgentMap.remove(clipId)
         clipCookieMap.remove(clipId)
+        clipCachedAtMap.remove(clipId)
+        clipPinnedSet.remove(clipId)
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove("$KEY_FULL_PREFIX$clipId")
@@ -514,6 +683,8 @@ object AppCache {
             .remove("$KEY_YT_PREFIX$clipId")
             .remove("$KEY_UA_PREFIX$clipId")
             .remove("$KEY_COOKIE_PREFIX$clipId")
+            .remove("$KEY_CACHED_AT_PREFIX$clipId")
+            .remove("$KEY_PINNED_PREFIX$clipId")
             .apply()
         notifyCacheChanged()
     }
@@ -528,6 +699,8 @@ object AppCache {
         clipYoutubeIdMap.clear()
         clipUserAgentMap.clear()
         clipCookieMap.clear()
+        clipCachedAtMap.clear()
+        clipPinnedSet.clear()
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .clear()

@@ -57,6 +57,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -64,6 +65,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material.icons.rounded.Bedtime
@@ -110,6 +112,7 @@ import com.example.ui.screens.Mp3CutterScreen
 import com.example.ui.screens.WatchScreen
 import com.example.ui.theme.OfflineVideoTubeTheme
 import com.example.ui.theme.ThemePreference
+import com.example.ui.util.formatBytes
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import java.text.SimpleDateFormat
@@ -266,6 +269,10 @@ fun OfflineYouTubeApp(
     val offlineSuggestionsState by viewModel.offlineSuggestionsState.collectAsStateWithLifecycle()
     val isScanningFolders by viewModel.isScanningDeviceFolders.collectAsStateWithLifecycle()
     val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
+    val mirrorDirectorySnapshot by viewModel.mirrorDirectorySnapshot.collectAsStateWithLifecycle()
+    val isRefreshingMirrors by viewModel.isRefreshingMirrors.collectAsStateWithLifecycle()
+    val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
+    val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
     val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
@@ -276,11 +283,13 @@ fun OfflineYouTubeApp(
         treeUri?.let { viewModel.scanDeviceFoldersForOfflineMedia(it) }
     }
 
-    // Zero-permission SAF media importer (supports video & audio)
+    // Zero-permission SAF media importer (supports multi-selection for video & audio)
     val importMediaLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { viewModel.importLocalMedia(it) }
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importLocalMediaList(uris)
+        }
     }
 
     val importCutterMediaLauncher = rememberLauncherForActivityResult(
@@ -431,12 +440,12 @@ fun OfflineYouTubeApp(
                             modifier = Modifier.testTag("top_theme_toggle")
                         ) {
                             Icon(
-                                imageVector = when (settings.themePreference) {
-                                    ThemePreference.SYSTEM -> Icons.Rounded.BrightnessAuto
-                                    ThemePreference.DARK -> Icons.Rounded.DarkMode
-                                    ThemePreference.LIGHT -> Icons.Rounded.LightMode
+                                imageVector = when {
+                                    settings.themePreference == ThemePreference.SYSTEM -> Icons.Rounded.BrightnessAuto
+                                    settings.themePreference.isDark -> Icons.Rounded.DarkMode
+                                    else -> Icons.Rounded.LightMode
                                 },
-                                contentDescription = "Toggle theme mode"
+                                contentDescription = "Toggle theme mode (${settings.themePreference.displayName})"
                             )
                         }
                         IconButton(
@@ -904,7 +913,10 @@ fun OfflineYouTubeApp(
                                     },
                                     onAddToQueue = { item ->
                                         viewModel.addItemToQueue(item, audioOnly = !item.isOfflineVideoAvailable)
-                                    }
+                                    },
+                                    storageUsageBreakdown = storageUsageBreakdown,
+                                    onTogglePin = viewModel::togglePinCachedClip,
+                                    onCleanOfflineDuplicates = viewModel::removeAlreadyOfflineFromCache
                                 )
                             }
                         }
@@ -1085,7 +1097,14 @@ fun OfflineYouTubeApp(
             },
             onImportBackupJsonDialog = {
                 showImportBackupDialog = true
-            }
+            },
+            onCustomMirrorUrlSave = viewModel::setCustomMirrorUrl,
+            mirrorDirectorySnapshot = mirrorDirectorySnapshot,
+            isRefreshingMirrors = isRefreshingMirrors,
+            onRefreshMirrorDirectory = { viewModel.refreshMirrorDirectory(rotateOthers = true) },
+            onMaxCacheSizeGbSelect = viewModel::setMaxCacheSizeGb,
+            onCacheAutoCleanupDaysSelect = viewModel::setCacheAutoCleanupDays,
+            onRemoveFromCacheAfterDownloadChange = viewModel::setRemoveFromCacheAfterDownload
         )
     }
 
@@ -1267,6 +1286,65 @@ fun OfflineYouTubeApp(
             onCache = { viewModel.cacheResolvedExternalClip() },
             onDownload = { viewModel.downloadResolvedExternalClip() },
             onDismiss = viewModel::dismissPasteExternalUrlSheet
+        )
+    }
+
+    cacheLimitAlert?.let { alert ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissCacheLimitAlert,
+            title = { Text("Cache Limit Reached (${alert.maxCacheSizeGb} GB)") },
+            text = {
+                Column {
+                    Text(
+                        "You have reached your ${alert.maxCacheSizeGb} GB stream cache limit (${formatBytes(alert.usedBytes)} currently cached)."
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        if (alert.alreadyOfflineCachedCount > 0) {
+                            "To cache \"${alert.attemptedClipTitle}\", you must free cache space. You currently have ${alert.alreadyOfflineCachedCount} clip${if (alert.alreadyOfflineCachedCount == 1) "" else "s"} already saved offline in your Library that can be safely cleaned from the stream cache."
+                        } else {
+                            "To cache \"${alert.attemptedClipTitle}\", clean your temporary stream cache or download clips to your Library first."
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                if (alert.alreadyOfflineCachedCount > 0) {
+                    Button(
+                        onClick = {
+                            viewModel.removeAlreadyOfflineFromCache()
+                        },
+                        modifier = Modifier.testTag("clean_offline_duplicates_alert_button")
+                    ) {
+                        Text("Clean ${alert.alreadyOfflineCachedCount} Saved")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            viewModel.dismissCacheLimitAlert()
+                            navigateTab(CachedRoute)
+                        },
+                        modifier = Modifier.testTag("open_cache_from_alert_button")
+                    ) {
+                        Text("Manage Cache")
+                    }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            viewModel.clearAllCache()
+                        },
+                        modifier = Modifier.testTag("clear_all_cache_from_alert_button")
+                    ) {
+                        Text("Clear All")
+                    }
+                    TextButton(onClick = viewModel::dismissCacheLimitAlert) {
+                        Text("Cancel")
+                    }
+                }
+            }
         )
     }
 }

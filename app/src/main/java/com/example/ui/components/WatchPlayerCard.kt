@@ -4,12 +4,14 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,9 +42,12 @@ import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
@@ -49,6 +55,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -58,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,9 +75,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
@@ -103,6 +115,16 @@ import com.example.data.media.ClipCacheJob
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.theme.LocalExtendedColors
+
+enum class WebPlayerMode(val label: String, val shortLabel: String) {
+    YOUTUBE_WEB("YouTube Web", "Web"),
+    YOUTUBE_EMBED("YouTube Embed", "Embed");
+
+    fun next(): WebPlayerMode = when (this) {
+        YOUTUBE_WEB -> YOUTUBE_EMBED
+        YOUTUBE_EMBED -> YOUTUBE_WEB
+    }
+}
 
 @OptIn(UnstableApi::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -157,6 +179,7 @@ fun WatchPlayerCard(
 
     var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
     var exoError by remember(clip.id, activeDirectStream, autoPlayNonce) { mutableStateOf(false) }
+    var autoRecoveredExoError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var webError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var pausedByOfflinePlayback by remember(clip.id) { mutableStateOf(false) }
@@ -165,6 +188,17 @@ fun WatchPlayerCard(
     var activeInlinePlayer by remember(clip.id) { mutableStateOf<ExoPlayer?>(null) }
     var activeWebView by remember(clip.id) { mutableStateOf<WebView?>(null) }
     var isFullscreenOnlinePlayer by remember(clip.id) { mutableStateOf(false) }
+    var webPlayerMode by remember(clip.id) { mutableStateOf(WebPlayerMode.YOUTUBE_WEB) }
+    var isFullscreenWebPlayer by remember(clip.id) { mutableStateOf(false) }
+
+    LaunchedEffect(exoError, clip.youtubeVideoId, isDownloaded) {
+        if (exoError && !isDownloaded && !clip.youtubeVideoId.isNullOrBlank() && !autoRecoveredExoError) {
+            autoRecoveredExoError = true
+            webError = false
+            webPlayerMode = WebPlayerMode.YOUTUBE_WEB
+            forceWebPlayer = true
+        }
+    }
 
     LaunchedEffect(clip.id, autoPlayNonce) {
         if (autoPlayNonce > 0L && !isDownloaded) {
@@ -208,6 +242,28 @@ fun WatchPlayerCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
+                if (playerStarted) {
+                    IconButton(
+                        onClick = {
+                            activeInlinePlayer?.pause()
+                            activeInlinePlayer?.seekTo(0L)
+                            activeWebView?.let { pauseWebViewMedia(it) }
+                            playerStarted = false
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .zIndex(10f)
+                            .padding(8.dp)
+                            .testTag("watch_player_stop_button"),
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = Color.Black.copy(alpha = 0.6f),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = "Stop playback")
+                    }
+                }
+
                 when {
                     !playerStarted -> {
                         if (!clip.thumbnailUrl.isNullOrBlank()) {
@@ -574,7 +630,34 @@ fun WatchPlayerCard(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (streamRequiresSignIn) {
+                                    val isCacheActive = activeCacheJob?.isActive == true
+                                    OutlinedButton(
+                                        onClick = {
+                                            when {
+                                                isCacheActive -> onCancelCache()
+                                                isFullyCached -> onSaveFromCache()
+                                                else -> onCacheOnly()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("watch_card_cache_blocked_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isCacheActive) Icons.Rounded.Close else Icons.Rounded.Cached,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            when {
+                                                isCacheActive -> "Caching ${activeCacheJob?.progressPercent ?: 0}%"
+                                                isFullyCached -> "Save Cached"
+                                                else -> "Cache Clip"
+                                            }
+                                        )
+                                    }
+                                    if (streamRequiresSignIn || (!clip.youtubeVideoId.isNullOrBlank() && !isYouTubeSignedIn)) {
                                         Button(
                                             onClick = onOpenYouTubeSignIn,
                                             modifier = Modifier
@@ -595,6 +678,8 @@ fun WatchPlayerCard(
                                             onMainPlayerStartedPlaying()
                                             pausedByOfflinePlayback = false
                                             isWebViewPausedByOffline = false
+                                            webError = false
+                                            webPlayerMode = WebPlayerMode.YOUTUBE_WEB
                                             forceWebPlayer = true
                                         },
                                         modifier = Modifier
@@ -627,13 +712,61 @@ fun WatchPlayerCard(
                     }
 
                     !webError -> {
-                        val targetEmbed = clip.embedUrl
-                        val youtubeWatchUrl = clip.youtubeVideoId?.let {
-                            "https://m.youtube.com/watch?v=$it"
+                        val ytId = clip.youtubeVideoId
+                        val youtubeEmbedUrl = if (!ytId.isNullOrBlank()) {
+                            "https://www.youtube-nocookie.com/embed/$ytId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
+                        } else {
+                            clip.embedUrl
                         }
+                        val targetUrl = when {
+                            webPlayerMode == WebPlayerMode.YOUTUBE_EMBED && !youtubeEmbedUrl.isNullOrBlank() -> youtubeEmbedUrl
+                            webPlayerMode == WebPlayerMode.YOUTUBE_WEB && !ytId.isNullOrBlank() -> "https://m.youtube.com/watch?v=$ytId"
+                            !clip.embedUrl.isNullOrBlank() -> clip.embedUrl
+                            else -> clip.sourceUrl
+                        }
+                        val useIframeWrapper = (webPlayerMode == WebPlayerMode.YOUTUBE_EMBED || ytId.isNullOrBlank()) &&
+                            !youtubeEmbedUrl.isNullOrBlank() &&
+                            targetUrl == youtubeEmbedUrl
+
+                        val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
                         val webViewKey =
-                            "${clip.id}_${youtubeWatchUrl ?: targetEmbed ?: clip.sourceUrl}_auth_${isYouTubeSignedIn}_nonce_$autoPlayNonce"
+                            "${clip.id}_${webPlayerMode.name}_${targetUrl}_auth_${isYouTubeSignedIn}_nonce_${autoPlayNonce}"
                         val capturedOnce = remember(webViewKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
+                        val lastInterceptedStream = remember(webViewKey) { java.util.concurrent.atomic.AtomicReference<String?>(null) }
+
+                        val hookPlayEventsJs = remember {
+                            """
+                            (function() {
+                              if (window.__offlineYtPlayHooked) return;
+                              window.__offlineYtPlayHooked = true;
+                              function readVideoSrc(v) {
+                                if (!v) return '';
+                                var s = v.currentSrc || v.src || '';
+                                if (!s) {
+                                  var se = v.querySelector('source');
+                                  if (se) s = se.src || '';
+                                }
+                                return s || '';
+                              }
+                              document.addEventListener('play', function(ev) {
+                                try {
+                                  var v = ev.target;
+                                  AndroidPlaybackBridge.onMediaPlay(v && v.tagName === 'VIDEO' && !v.error ? readVideoSrc(v) : '');
+                                } catch (e) {}
+                              }, true);
+                              ['playing', 'canplay', 'loadeddata'].forEach(function(evtName) {
+                                document.addEventListener(evtName, function(ev) {
+                                  try {
+                                    var v = ev.target;
+                                    if (v && v.tagName === 'VIDEO' && !v.error && v.readyState >= 1) {
+                                      AndroidPlaybackBridge.onStreamReady(readVideoSrc(v));
+                                    }
+                                  } catch (e) {}
+                                }, true);
+                              });
+                            })();
+                            """.trimIndent()
+                        }
 
                         val webView = remember(webViewKey) {
                             runCatching {
@@ -645,59 +778,54 @@ fun WatchPlayerCard(
                                     val cookieManager = CookieManager.getInstance()
                                     cookieManager.setAcceptCookie(true)
                                     cookieManager.setAcceptThirdPartyCookies(this, true)
+                                    listOf(
+                                        "https://www.youtube.com",
+                                        "https://m.youtube.com",
+                                        "https://youtube.com",
+                                        "https://consent.youtube.com",
+                                        "https://consent.google.com",
+                                        "https://www.youtube-nocookie.com"
+                                    ).forEach { domain ->
+                                        cookieManager.setCookie(domain, "CONSENT=YES+cb.20210328-17-p0.en+FX+999; path=/")
+                                        cookieManager.setCookie(domain, "SOCS=CAI; path=/")
+                                    }
                                     cookieManager.flush()
-                                    settings.javaScriptEnabled = true
-                                    settings.domStorageEnabled = true
-                                    settings.mediaPlaybackRequiresUserGesture = false
-                                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                                    settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
-                                    webChromeClient = WebChromeClient()
-                                    addJavascriptInterface(
-                                        object {
-                                            @JavascriptInterface
-                                            fun onMediaPlay() {
-                                                post {
-                                                    pausedByOfflinePlayback = false
-                                                    isWebViewPausedByOffline = false
-                                                    onMainPlayerStartedPlaying()
-                                                }
-                                            }
-                                        },
-                                        "AndroidPlaybackBridge"
-                                    )
 
-                                    val disableMseJs = """
-                                        (function() {
-                                          try {
-                                            Object.defineProperty(window, 'MediaSource', {
-                                              get: function() { return undefined; },
-                                              configurable: true
-                                            });
-                                          } catch (e) {
-                                            try { window.MediaSource = undefined; } catch (e2) {}
-                                          }
-                                          try { window.ManagedMediaSource = undefined; } catch (e) {}
-                                        })();
-                                    """.trimIndent()
-
-                                    val hookPlayEventsJs = """
-                                        (function() {
-                                          if (window.__offlineYtPlayHooked) return;
-                                          window.__offlineYtPlayHooked = true;
-                                          document.addEventListener('play', function() {
-                                            try { AndroidPlaybackBridge.onMediaPlay(); } catch (e) {}
-                                          }, true);
-                                        })();
-                                    """.trimIndent()
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        domStorageEnabled = true
+                                        databaseEnabled = true
+                                        mediaPlaybackRequiresUserGesture = false
+                                        cacheMode = WebSettings.LOAD_DEFAULT
+                                        userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
+                                        setSupportZoom(true)
+                                        builtInZoomControls = true
+                                        displayZoomControls = false
+                                        setSupportMultipleWindows(false)
+                                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                    }
+                                    isFocusable = true
+                                    isFocusableInTouchMode = true
+                                    setOnTouchListener { v, event ->
+                                        if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                                        }
+                                        false
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun getDefaultVideoPoster(): android.graphics.Bitmap? {
+                                            return android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888)
+                                        }
+                                    }
 
                                     fun tryCaptureStream(rawUrl: String?) {
                                         if (rawUrl.isNullOrBlank()) return
                                         val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
                                         if (!capturedOnce.compareAndSet(false, true)) return
-                                        post {
+                                        mainHandler.post {
                                             runCatching { cookieManager.flush() }
                                             val cookies = runCatching {
-                                                if (youtubeWatchUrl != null) {
+                                                if (ytId != null) {
                                                     listOfNotNull(
                                                         cookieManager.getCookie("https://www.youtube.com"),
                                                         cookieManager.getCookie("https://m.youtube.com"),
@@ -706,7 +834,6 @@ fun WatchPlayerCard(
                                                 } else {
                                                     listOfNotNull(
                                                         cookieManager.getCookie(clip.sourceUrl),
-                                                        targetEmbed?.let { cookieManager.getCookie(it) },
                                                         cookieManager.getCookie(cleanUrl)
                                                     ).filter { it.isNotBlank() }.distinct().joinToString("; ").ifBlank { null }
                                                 }
@@ -714,60 +841,86 @@ fun WatchPlayerCard(
                                             onStreamCaptured(
                                                 clip.id,
                                                 cleanUrl,
-                                                YouTubeFeedService.MOBILE_USER_AGENT,
+                                                settings.userAgentString,
                                                 cookies
                                             )
                                         }
                                     }
 
-                                    webViewClient = object : WebViewClient() {
-                                        override fun onPageStarted(
-                                            view: WebView?,
-                                            url: String?,
-                                            favicon: android.graphics.Bitmap?
-                                        ) {
-                                            super.onPageStarted(view, url, favicon)
-                                            if (youtubeWatchUrl != null) {
-                                                view?.evaluateJavascript(disableMseJs, null)
+                                    addJavascriptInterface(
+                                        object {
+                                            @JavascriptInterface
+                                            fun onMediaPlay(verifiedSrc: String?) {
+                                                mainHandler.post {
+                                                    val candidate = verifiedSrc?.trim()?.takeIf { it.isNotBlank() }
+                                                        ?: lastInterceptedStream.get()
+                                                    tryCaptureStream(candidate)
+                                                    pausedByOfflinePlayback = false
+                                                    isWebViewPausedByOffline = false
+                                                    onMainPlayerStartedPlaying()
+                                                }
                                             }
-                                        }
 
+                                            @JavascriptInterface
+                                            fun onStreamReady(verifiedSrc: String?) {
+                                                mainHandler.post {
+                                                    val candidate = verifiedSrc?.trim()?.takeIf { it.isNotBlank() }
+                                                        ?: lastInterceptedStream.get()
+                                                    tryCaptureStream(candidate)
+                                                }
+                                            }
+                                        },
+                                        "AndroidPlaybackBridge"
+                                    )
+
+                                    val autoConsentJs = """
+                                        (function() {
+                                          try {
+                                            var btns = document.querySelectorAll('button, input[type="submit"], a[role="button"]');
+                                            for (var i = 0; i < btns.length; i++) {
+                                              var txt = (btns[i].innerText || btns[i].value || btns[i].getAttribute('aria-label') || '').toLowerCase().trim();
+                                              if (txt === 'accept all' || txt === 'i agree' || txt === 'reject all' || txt.indexOf('accept all') !== -1 || txt.indexOf('i agree') !== -1) {
+                                                btns[i].click();
+                                                break;
+                                              }
+                                            }
+                                            var consentForm = document.querySelector('form[action*="consent"]');
+                                            if (consentForm) {
+                                              var submitBtn = consentForm.querySelector('button, input[type="submit"]');
+                                              if (submitBtn) submitBtn.click();
+                                            }
+                                          } catch (e) {}
+                                        })();
+                                    """.trimIndent()
+
+                                    webViewClient = object : WebViewClient() {
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
                                             view?.evaluateJavascript(hookPlayEventsJs, null)
+                                            view?.evaluateJavascript(autoConsentJs, null)
                                             if (isWebViewPausedByOffline && view != null) {
                                                 pauseWebViewMedia(view)
-                                            }
-                                            if (youtubeWatchUrl != null) {
-                                                view?.evaluateJavascript(disableMseJs, null)
-                                                view?.evaluateJavascript(
-                                                    "(function(){var v=document.querySelector('video');return v?(v.currentSrc||v.src||''):'';})();"
-                                                ) { rawSrc ->
-                                                    val decoded = rawSrc?.trim()?.removeSurrounding("\"")
-                                                        ?.replace("\\u0026", "&")?.replace("\\/", "/")
-                                                    tryCaptureStream(decoded)
-                                                }
-                                            } else {
-                                                view?.evaluateJavascript(
-                                                    "(function(){var nodes=document.querySelectorAll('video,audio,source');for(var i=0;i<nodes.length;i++){var n=nodes[i];var s=n.currentSrc||n.src||n.getAttribute('src')||'';if(s&&s.indexOf('http')===0)return s;}return '';})();"
-                                                ) { rawSrc ->
-                                                    val decoded = rawSrc?.trim()?.removeSurrounding("\"")
-                                                        ?.replace("\\u0026", "&")?.replace("\\/", "/")
-                                                    tryCaptureStream(decoded)
-                                                }
                                             }
                                         }
 
                                         override fun onLoadResource(view: WebView?, url: String?) {
                                             super.onLoadResource(view, url)
-                                            tryCaptureStream(url)
+                                            url?.let { raw ->
+                                                sanitizeCapturedStreamUrl(raw)?.let { clean ->
+                                                    lastInterceptedStream.set(clean)
+                                                }
+                                            }
                                         }
 
                                         override fun shouldInterceptRequest(
                                             view: WebView?,
                                             request: WebResourceRequest?
-                                        ): android.webkit.WebResourceResponse? {
-                                            tryCaptureStream(request?.url?.toString())
+                                        ): WebResourceResponse? {
+                                            request?.url?.toString()?.let { raw ->
+                                                sanitizeCapturedStreamUrl(raw)?.let { clean ->
+                                                    lastInterceptedStream.set(clean)
+                                                }
+                                            }
                                             return super.shouldInterceptRequest(view, request)
                                         }
 
@@ -777,7 +930,18 @@ fun WatchPlayerCard(
                                             error: WebResourceError?
                                         ) {
                                             if (request?.isForMainFrame == true) {
-                                                webError = true
+                                                mainHandler.post { webError = true }
+                                            }
+                                        }
+
+                                        override fun onReceivedHttpError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            errorResponse: WebResourceResponse?
+                                        ) {
+                                            val code = errorResponse?.statusCode ?: 0
+                                            if (request?.isForMainFrame == true && code >= 400) {
+                                                mainHandler.post { webError = true }
                                             }
                                         }
 
@@ -785,41 +949,40 @@ fun WatchPlayerCard(
                                             view: WebView?,
                                             detail: android.webkit.RenderProcessGoneDetail?
                                         ): Boolean {
-                                            webError = true
+                                            runCatching {
+                                                (view?.parent as? ViewGroup)?.removeView(view)
+                                                view?.destroy()
+                                            }
+                                            mainHandler.post { webError = true }
                                             return true
                                         }
                                     }
 
-                                    when {
-                                        youtubeWatchUrl != null -> {
-                                            loadUrl(youtubeWatchUrl)
+                                    if (useIframeWrapper) {
+                                        val embedHtml = """
+                                            <!DOCTYPE html>
+                                            <html>
+                                              <body style="margin:0;padding:0;background:#0B0C0E;overflow:hidden;">
+                                                <iframe
+                                                  width="100%"
+                                                  height="100%"
+                                                  style="position:fixed;top:0;left:0;width:100%;height:100%;border:0;"
+                                                  src="$targetUrl"
+                                                  referrerpolicy="strict-origin-when-cross-origin"
+                                                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                                                  allowfullscreen>
+                                                </iframe>
+                                              </body>
+                                            </html>
+                                        """.trimIndent()
+                                        val baseOrigin = when {
+                                            targetUrl.contains("vimeo.com") -> "https://player.vimeo.com"
+                                            targetUrl.contains("youtube") -> "https://www.youtube.com/"
+                                            else -> "https://${context.packageName}/"
                                         }
-                                        !targetEmbed.isNullOrBlank() -> {
-                                            val embedHtml = """
-                                                <!DOCTYPE html>
-                                                <html>
-                                                  <body style="margin:0;padding:0;background:#0B0C0E;overflow:hidden;">
-                                                    <iframe
-                                                      width="100%"
-                                                      height="100%"
-                                                      style="position:fixed;top:0;left:0;width:100%;height:100%;border:0;"
-                                                      src="$targetEmbed"
-                                                      referrerpolicy="strict-origin-when-cross-origin"
-                                                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                                                      allowfullscreen>
-                                                    </iframe>
-                                                  </body>
-                                                </html>
-                                            """.trimIndent()
-                                            val baseOrigin = when {
-                                                targetEmbed.contains("vimeo.com") -> "https://player.vimeo.com"
-                                                else -> "https://${context.packageName}/"
-                                            }
-                                            loadDataWithBaseURL(baseOrigin, embedHtml, "text/html", "utf-8", null)
-                                        }
-                                        else -> {
-                                            loadUrl(clip.sourceUrl)
-                                        }
+                                        loadDataWithBaseURL(baseOrigin, embedHtml, "text/html", "utf-8", null)
+                                    } else {
+                                        loadUrl(targetUrl)
                                     }
                                 }
                             }.getOrNull()
@@ -838,6 +1001,7 @@ fun WatchPlayerCard(
                                     }
                                     runCatching {
                                         webView.removeJavascriptInterface("AndroidPlaybackBridge")
+                                        webView.webChromeClient = null
                                         webView.stopLoading()
                                         webView.onPause()
                                         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -848,10 +1012,83 @@ fun WatchPlayerCard(
                             }
 
                             Box(modifier = Modifier.fillMaxSize()) {
-                                AndroidView(
-                                    factory = { webView },
-                                    modifier = Modifier.fillMaxSize()
-                                )
+                                if (!isFullscreenWebPlayer) {
+                                    AndroidView(
+                                        factory = {
+                                            (webView.parent as? ViewGroup)?.removeView(webView)
+                                            webView
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+
+                                // WebPlayer Controls Overlay: Expand + Mode Switcher + YouTube Sign-In
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .zIndex(10f)
+                                        .padding(8.dp)
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        onClick = { isFullscreenWebPlayer = true },
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Color.Black.copy(alpha = 0.65f),
+                                        contentColor = Color.White,
+                                        modifier = Modifier.testTag("web_player_fullscreen_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Fullscreen, contentDescription = "Expand Web Player", modifier = Modifier.size(16.dp))
+                                            Text("Expand", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    if (!ytId.isNullOrBlank()) {
+                                        Surface(
+                                            onClick = { webPlayerMode = webPlayerMode.next() },
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = Color.Black.copy(alpha = 0.65f),
+                                            contentColor = Color.White,
+                                            modifier = Modifier.testTag("web_player_mode_switch_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "Switch web player mode", modifier = Modifier.size(16.dp))
+                                                Text(
+                                                    text = webPlayerMode.shortLabel,
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                        }
+                                        if (!isYouTubeSignedIn) {
+                                            Surface(
+                                                onClick = onOpenYouTubeSignIn,
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = Color.Black.copy(alpha = 0.65f),
+                                                contentColor = Color.White,
+                                                modifier = Modifier.testTag("web_player_signin_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.AccountCircle, contentDescription = "Sign in to YouTube", modifier = Modifier.size(16.dp))
+                                                    Text("Sign in", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if (isWebViewPausedByOffline) {
                                     Box(
                                         modifier = Modifier
@@ -884,6 +1121,98 @@ fun WatchPlayerCard(
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                                                 Spacer(Modifier.width(6.dp))
                                                 Text("Resume Here")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (isFullscreenWebPlayer) {
+                                Dialog(
+                                    onDismissRequest = { isFullscreenWebPlayer = false },
+                                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                                ) {
+                                    val dialogView = LocalView.current
+                                    DisposableEffect(keepScreenAwake) {
+                                        dialogView.keepScreenOn = keepScreenAwake
+                                        onDispose { dialogView.keepScreenOn = false }
+                                    }
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                            .navigationBarsPadding(),
+                                        color = Color.Black
+                                    ) {
+                                        Column(modifier = Modifier.fillMaxSize()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(Color(0xFF141416))
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f, fill = false)
+                                                        .horizontalScroll(rememberScrollState())
+                                                ) {
+                                                    if (!ytId.isNullOrBlank()) {
+                                                        WebPlayerMode.entries.forEach { mode ->
+                                                            FilterChip(
+                                                                selected = webPlayerMode == mode,
+                                                                onClick = { webPlayerMode = mode },
+                                                                label = { Text(mode.shortLabel, color = Color.White) },
+                                                                colors = FilterChipDefaults.filterChipColors(
+                                                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                                                )
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Text(
+                                                            text = "Web Player",
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = Color.White,
+                                                            modifier = Modifier.padding(start = 6.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    if (!ytId.isNullOrBlank() && !isYouTubeSignedIn) {
+                                                        OutlinedButton(onClick = onOpenYouTubeSignIn) {
+                                                            Icon(
+                                                                Icons.Rounded.AccountCircle,
+                                                                contentDescription = null,
+                                                                tint = Color.White,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Text("Sign in", color = Color.White)
+                                                        }
+                                                    }
+                                                    IconButton(
+                                                        onClick = { isFullscreenWebPlayer = false },
+                                                        modifier = Modifier.testTag("web_player_fullscreen_close")
+                                                    ) {
+                                                        Icon(Icons.Rounded.Close, contentDescription = "Close fullscreen web player", tint = Color.White)
+                                                    }
+                                                }
+                                            }
+                                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                                AndroidView(
+                                                    factory = {
+                                                        (webView.parent as? ViewGroup)?.removeView(webView)
+                                                        webView
+                                                    },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
                                             }
                                         }
                                     }
@@ -933,6 +1262,38 @@ fun WatchPlayerCard(
                                         ) {
                                             Text("Play Offline Copy")
                                         }
+                                    }
+                                    if (!clip.youtubeVideoId.isNullOrBlank() && !isYouTubeSignedIn) {
+                                        Button(
+                                            onClick = onOpenYouTubeSignIn,
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("watch_card_signin_button")
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.AccountCircle,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Sign in to YouTube")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onMainPlayerStartedPlaying()
+                                            pausedByOfflinePlayback = false
+                                            isWebViewPausedByOffline = false
+                                            exoError = false
+                                            webError = false
+                                            webPlayerMode = WebPlayerMode.YOUTUBE_WEB
+                                            forceWebPlayer = true
+                                        },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("watch_card_embed_mode_button")
+                                    ) {
+                                        Text("Open Web Player")
                                     }
                                     OutlinedButton(
                                         onClick = {

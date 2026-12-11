@@ -87,6 +87,9 @@ class BatchCacheManager(
     private val scope: CoroutineScope,
     private val onNotify: (String) -> Unit,
     private val getAudioQualityKbps: () -> Int,
+    private val getMaxCacheSizeGb: () -> Int = { 10 },
+    private val getRemoveFromCacheAfterDownload: () -> Boolean = { true },
+    private val onCacheLimitReached: (clipTitle: String, usedBytes: Long, limitBytes: Long) -> Unit = { _, _, _ -> },
     private val maxConcurrent: Int = 3
 ) {
     private val semaphore = Semaphore(permits = maxConcurrent)
@@ -178,6 +181,34 @@ class BatchCacheManager(
         val appContext = context.applicationContext
         try {
             val existing = repository.getMediaById(clip.id)
+            val existingOfflineVideo = existing?.localVideoPath
+                ?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 0L }
+            if (existing?.isOfflineVideoAvailable == true && existingOfflineVideo != null) {
+                if (autoExtractAudio && !existing.isOfflineAudioAvailable) {
+                    extractAudioForItem(clip.id, existing, existingOfflineVideo.absolutePath)
+                }
+                if (getRemoveFromCacheAfterDownload()) {
+                    AppCache.removeClipFromCache(
+                        context = appContext,
+                        clipId = clip.id,
+                        directStreamUrl = existing.directStreamUrl,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing.youtubeVideoId
+                    )
+                }
+                updateJob(clip.id) {
+                    it.copy(
+                        state = CacheJobState.COMPLETED,
+                        progressPercent = 100,
+                        cachedBytes = existingOfflineVideo.length(),
+                        totalBytes = existingOfflineVideo.length(),
+                        errorMessage = null
+                    )
+                }
+                AppCache.notifyCacheChanged()
+                return
+            }
+
             var streamHint = if (!clip.youtubeVideoId.isNullOrBlank()) {
                 AppCache.getRegisteredStreamUrl(appContext, clip.id)
             } else {
@@ -190,7 +221,17 @@ class BatchCacheManager(
                 youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
             )
 
+            var resolvedAudioFallback = false
             if (!initialCacheStatus.isFullyCached) {
+                val maxGb = getMaxCacheSizeGb()
+                if (AppCache.isCacheLimitReached(appContext, maxGb)) {
+                    val usedBytes = AppCache.getTotalCacheBytes(appContext)
+                    val limitBytes = maxCacheBytesForGb(maxGb)
+                    _jobs.update { it - clip.id }
+                    AppCache.notifyCacheChanged()
+                    onCacheLimitReached(clip.title, usedBytes, limitBytes)
+                    return
+                }
                 updateJob(clip.id) {
                     it.copy(
                         state = CacheJobState.RESOLVING,
@@ -207,6 +248,7 @@ class BatchCacheManager(
                     forceFresh = false
                 )
                 streamHint = resolvedStream.url
+                resolvedAudioFallback = resolvedStream.isAudioOnly
 
                 repository.saveOrMarkWatched(
                     clip.copy(
@@ -243,6 +285,7 @@ class BatchCacheManager(
                         forceFresh = true
                     )
                     streamHint = resolvedStream.url
+                    resolvedAudioFallback = resolvedStream.isAudioOnly
                     AppCache.registerClipStream(
                         context = appContext,
                         clipId = clip.id,
@@ -269,17 +312,27 @@ class BatchCacheManager(
                 val exportedPath = ensureExportedToOfflineStorage(
                     appContext = appContext,
                     clip = clip,
-                    streamHint = streamHint
+                    streamHint = streamHint,
+                    forceAudioOnly = resolvedAudioFallback
                 )
                 if (exportedPath.isNullOrBlank()) {
-                    throw IllegalStateException("Cached stream could not be exported to local MP4.")
+                    throw IllegalStateException("Cached stream could not be exported to offline storage.")
                 }
 
-                if (autoExtractAudio) {
+                if (autoExtractAudio && !resolvedAudioFallback) {
                     val item = repository.getMediaById(clip.id)
                     if (item != null && !item.isOfflineAudioAvailable) {
                         extractAudioForItem(clip.id, item, exportedPath)
                     }
+                }
+
+                if (getRemoveFromCacheAfterDownload()) {
+                    AppCache.removeClipFromCache(
+                        context = appContext,
+                        clipId = clip.id,
+                        directStreamUrl = streamHint,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
                 }
             }
 
@@ -320,7 +373,8 @@ class BatchCacheManager(
         val url: String,
         val userAgent: String? = null,
         val cookieHeader: String? = null,
-        val fromRegisteredCache: Boolean = false
+        val fromRegisteredCache: Boolean = false,
+        val isAudioOnly: Boolean = false
     )
 
     private suspend fun resolvePlayableStream(
@@ -337,13 +391,17 @@ class BatchCacheManager(
                     isProgressiveVideoPlaybackUrl(registeredUrl) &&
                     isStreamUrlUnexpired(registeredUrl)
                 ) {
+                    val isAudio = registeredUrl.contains("mime=audio", true) ||
+                        registeredUrl.contains("itag=140", true) ||
+                        registeredUrl.contains("itag=139", true)
                     return ResolvedCacheStream(
                         url = registeredUrl,
                         userAgent = AppCache.getRegisteredUserAgent(appContext, clip.id)
                             ?: YouTubeFeedService.MOBILE_USER_AGENT,
                         cookieHeader = AppCache.getRegisteredCookieHeader(appContext, clip.id)
                             ?: feedService.getYouTubeCookieHeader(),
-                        fromRegisteredCache = true
+                        fromRegisteredCache = true,
+                        isAudioOnly = isAudio
                     )
                 }
             }
@@ -360,27 +418,20 @@ class BatchCacheManager(
                 )
             }
 
-            if (webViewExtractor != null) {
-                when (val webRes = webViewExtractor.extractStream(videoId)) {
-                    is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
-                        if (!webRes.isHls && !webRes.url.contains(".m3u8", ignoreCase = true)) {
-                            return ResolvedCacheStream(
-                                url = webRes.url,
-                                userAgent = webRes.userAgent,
-                                cookieHeader = webRes.cookieHeader ?: feedService.getYouTubeCookieHeader()
-                            )
-                        }
-                    }
-                    is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
-                        throw IllegalStateException(webRes.reason)
-                    }
-                }
+            // Fallback: try high-quality audio-only mirror stream (M4A/MP3) when video MP4 is blocked or HLS-only
+            feedService.resolveAudioFallbackForCache(videoId)?.let { audioRes ->
+                return ResolvedCacheStream(
+                    url = audioRes.url,
+                    userAgent = audioRes.userAgent,
+                    cookieHeader = null,
+                    isAudioOnly = true
+                )
             }
 
             when (apiRes) {
                 is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
                     throw IllegalStateException(
-                        "Stream uses adaptive HLS (.m3u8); direct MP4 cache unavailable."
+                        "Stream uses adaptive HLS (.m3u8); direct MP4/audio cache unavailable."
                     )
                 }
                 is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
@@ -522,15 +573,16 @@ class BatchCacheManager(
     private suspend fun ensureExportedToOfflineStorage(
         appContext: Context,
         clip: YouTubeFeedClip,
-        streamHint: String?
+        streamHint: String?,
+        forceAudioOnly: Boolean = false
     ): String? {
         val existing = repository.getMediaById(clip.id)
         val ext = resolveStreamMediaExtension(
             streamUrl = streamHint ?: clip.directStreamUrl ?: existing?.directStreamUrl,
             fallbackSourceUrl = clip.sourceUrl,
-            isAudioHint = clip.platformName.contains("Audio", ignoreCase = true)
+            isAudioHint = forceAudioOnly || clip.platformName.contains("Audio", ignoreCase = true)
         )
-        val isAudioOnly = isAudioMediaExtension(ext)
+        val isAudioOnly = forceAudioOnly || isAudioMediaExtension(ext)
 
         val existingFile = if (isAudioOnly) {
             existing?.localAudioPath?.let(::File)

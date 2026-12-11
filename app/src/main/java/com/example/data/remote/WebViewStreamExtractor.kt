@@ -2,7 +2,9 @@ package com.example.data.remote
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.view.View
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -18,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLDecoder
+import com.example.data.media.AppCache
 
 private val PROGRESSIVE_ITAGS = setOf("18", "22", "37", "59", "78")
 private val VOLATILE_PLAYBACK_PARAMS = setOf("range", "rn", "rbuf", "ump", "srfvp")
@@ -51,7 +54,6 @@ internal fun isProgressiveVideoPlaybackUrl(url: String): Boolean {
         return false
     }
     val lower = trimmed.lowercase()
-    if (!lower.contains("googlevideo.com/videoplayback")) return false
     if (lower.contains(".m3u8") ||
         lower.contains("hls_playlist") ||
         lower.contains("source=yt_otf") ||
@@ -59,9 +61,26 @@ internal fun isProgressiveVideoPlaybackUrl(url: String): Boolean {
     ) {
         return false
     }
+
+    // Invidious local proxy (/latest_version?id=...&itag=18&local=true) or Cobalt tunnel (/tunnel?...)
+    if (lower.contains("/latest_version") && lower.contains("id=")) {
+        val (_, pairs) = splitRawQueryPairs(trimmed) ?: return true
+        val itag = pairs.firstOrNull { it.first.equals("itag", ignoreCase = true) }?.second
+        return itag == null || itag in PROGRESSIVE_ITAGS || itag in setOf("139", "140", "141", "251")
+    }
+    if (lower.contains("/tunnel?") || lower.contains("/api/v1/streams/")) {
+        return true
+    }
+
+    if (!lower.contains("/videoplayback")) return false
     val (_, pairs) = splitRawQueryPairs(trimmed) ?: return false
     val itag = pairs.firstOrNull { it.first.equals("itag", ignoreCase = true) }?.second
-    return itag != null && itag in PROGRESSIVE_ITAGS
+    if (itag != null) {
+        return itag in PROGRESSIVE_ITAGS ||
+            (!lower.contains("googlevideo.com") && itag in setOf("139", "140", "141"))
+    }
+    // Non-googlevideo proxy /videoplayback URLs without explicit itag (e.g. Piped proxied streams)
+    return !lower.contains("googlevideo.com") && !lower.contains("videoonly=true")
 }
 
 internal fun isStreamUrlUnexpired(
@@ -87,8 +106,11 @@ internal fun sanitizeCapturedStreamUrl(rawUrl: String): String? {
     ) {
         return null
     }
-    if (lower.contains("googlevideo.com")) {
+    if (lower.contains("googlevideo.com") || lower.contains("/videoplayback")) {
         if (!isProgressiveVideoPlaybackUrl(trimmed)) return null
+        if (!lower.contains("googlevideo.com")) {
+            return trimmed
+        }
         val (base, pairs) = splitRawQueryPairs(trimmed) ?: return null
         val signedParams = pairs.firstOrNull { it.first.equals("sparams", ignoreCase = true) }
             ?.second
@@ -115,6 +137,13 @@ internal fun sanitizeCapturedStreamUrl(rawUrl: String): String? {
         }
     }
 
+    if ((lower.startsWith("http://") || lower.startsWith("https://")) &&
+        ((lower.contains("/latest_version") && lower.contains("id=")) ||
+            lower.contains("/tunnel?"))
+    ) {
+        return trimmed
+    }
+
     val cleanPath = lower.substringBefore('?').substringBefore('#')
     val isDirectMedia = DIRECT_MEDIA_EXTENSIONS.any { cleanPath.endsWith(it) }
     return if (isDirectMedia && (lower.startsWith("http://") || lower.startsWith("https://"))) {
@@ -130,226 +159,29 @@ class WebViewStreamExtractor(
 ) {
     private val extractionMutex = Mutex()
 
-    @SuppressLint("SetJavaScriptEnabled")
     suspend fun extractStream(
         videoId: String,
         timeoutMs: Long = 16_000L
     ): YouTubeFeedService.PlaybackResolutionResult = extractionMutex.withLock {
-        val appContext = context.applicationContext
-        val watchUrl = "https://m.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1"
-
-        withContext(Dispatchers.Main) {
-            val resultDeferred = CompletableDeferred<YouTubeFeedService.PlaybackResolutionResult>()
-            var webView: WebView? = null
-            var pageFinishedAt = 0L
-
-            fun completeWithUrl(rawUrl: String) {
-                if (resultDeferred.isCompleted) return
-                val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
-                val targetView = webView
-                val finishBlock = {
-                    if (!resultDeferred.isCompleted) {
-                        runCatching { CookieManager.getInstance().flush() }
-                        resultDeferred.complete(
-                            YouTubeFeedService.PlaybackResolutionResult.Stream(
-                                url = cleanUrl,
-                                isHls = false,
-                                userAgent = YouTubeFeedService.MOBILE_USER_AGENT,
-                                cookieHeader = feedService.getYouTubeCookieHeader()
-                            )
-                        )
-                    }
-                }
-                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                    finishBlock()
-                } else if (targetView != null) {
-                    targetView.post { finishBlock() }
-                } else {
-                    finishBlock()
-                }
-            }
-
-            try {
-                webView = runCatching {
-                    WebView(appContext).apply {
-                        val cookieManager = CookieManager.getInstance()
-                        cookieManager.setAcceptCookie(true)
-                        cookieManager.setAcceptThirdPartyCookies(this, true)
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.cacheMode = WebSettings.LOAD_DEFAULT
-                        settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
-                        webChromeClient = WebChromeClient()
-
-                        val disableMseJs = """
-                            (function() {
-                              try {
-                                Object.defineProperty(window, 'MediaSource', {
-                                  get: function() { return undefined; },
-                                  configurable: true
-                                });
-                              } catch (e) {
-                                try { window.MediaSource = undefined; } catch (e2) {}
-                              }
-                              try { window.ManagedMediaSource = undefined; } catch (e) {}
-                            })();
-                        """.trimIndent()
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(
-                                view: WebView?,
-                                url: String?,
-                                favicon: android.graphics.Bitmap?
-                            ) {
-                                super.onPageStarted(view, url, favicon)
-                                view?.evaluateJavascript(disableMseJs, null)
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                super.onPageFinished(view, url)
-                                if (pageFinishedAt == 0L) {
-                                    pageFinishedAt = System.currentTimeMillis()
-                                }
-                                view?.evaluateJavascript(disableMseJs, null)
-                            }
-
-                            override fun onLoadResource(view: WebView?, url: String?) {
-                                super.onLoadResource(view, url)
-                                if (!url.isNullOrBlank()) {
-                                    completeWithUrl(url)
-                                }
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val reqUrl = request?.url?.toString()
-                                if (!reqUrl.isNullOrBlank()) {
-                                    completeWithUrl(reqUrl)
-                                }
-                                return super.shouldInterceptRequest(view, request)
-                            }
-                        }
-
-                        loadUrl(watchUrl)
-                    }
-                }.getOrNull()
-
-                if (webView == null) {
-                    return@withContext YouTubeFeedService.PlaybackResolutionResult.Blocked(
-                        reason = "WebView stream extractor is unavailable on this device.",
-                        requiresSignIn = false
-                    )
-                }
-
-                val pollJob = launch(Dispatchers.Main) {
-                    val inspectJs = """
-                        (function() {
-                          try {
-                            var v = document.querySelector('video');
-                            if (v) {
-                              v.muted = true;
-                              var src = v.currentSrc || v.src || '';
-                              if (src.indexOf('googlevideo.com/videoplayback') !== -1) {
-                                return 'SRC:' + src;
-                              }
-                              if (typeof v.play === 'function') {
-                                try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch(e) {}
-                              }
-                            }
-                            var pr = window.ytInitialPlayerResponse;
-                            if (pr && pr.playabilityStatus && pr.playabilityStatus.status &&
-                                pr.playabilityStatus.status !== 'OK') {
-                              return 'BLOCKED:' + pr.playabilityStatus.status + '|' +
-                                (pr.playabilityStatus.reason || '');
-                            }
-                          } catch (e) {}
-                          return 'WAIT';
-                        })();
-                    """.trimIndent()
-
-                    while (!resultDeferred.isCompleted) {
-                        webView.evaluateJavascript(inspectJs) { rawValue ->
-                            val decoded = rawValue?.trim()
-                                ?.removeSurrounding("\"")
-                                ?.replace("\\u0026", "&")
-                                ?.replace("\\/", "/")
-                                .orEmpty()
-                            when {
-                                decoded.startsWith("SRC:") -> {
-                                    completeWithUrl(decoded.removePrefix("SRC:"))
-                                }
-                                decoded.startsWith("BLOCKED:") &&
-                                    pageFinishedAt > 0L &&
-                                    (System.currentTimeMillis() - pageFinishedAt) > 2_000L -> {
-                                    val payload = decoded.removePrefix("BLOCKED:")
-                                    val status = payload.substringBefore('|')
-                                    val reason = payload.substringAfter('|', "")
-                                    val signedIn = feedService.isYouTubeSignedIn()
-                                    val needsSignIn = !signedIn && (
-                                        status.equals("LOGIN_REQUIRED", ignoreCase = true) ||
-                                            reason.contains("sign in", ignoreCase = true) ||
-                                            reason.contains("bot", ignoreCase = true)
-                                        )
-                                    if (!resultDeferred.isCompleted) {
-                                        resultDeferred.complete(
-                                            YouTubeFeedService.PlaybackResolutionResult.Blocked(
-                                                reason = reason.ifBlank {
-                                                    if (signedIn) {
-                                                        "YouTube requested browser verification for this clip."
-                                                    } else {
-                                                        "Sign in to YouTube to play and cache this clip."
-                                                    }
-                                                },
-                                                requiresSignIn = needsSignIn
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        delay(450L)
-                    }
-                }
-
-                val extracted = withTimeoutOrNull(timeoutMs) {
-                    resultDeferred.await()
-                }
-                pollJob.cancel()
-
-                extracted ?: run {
-                    val signedIn = feedService.isYouTubeSignedIn()
-                    YouTubeFeedService.PlaybackResolutionResult.Blocked(
-                        reason = if (signedIn) {
-                            "Timed out capturing stream. Open Web Player and tap Play once, then Cache."
-                        } else {
-                            "Stream requires verification. Sign in to YouTube or open Web Player."
-                        },
-                        requiresSignIn = !signedIn
-                    )
-                }
-            } finally {
-                runCatching { CookieManager.getInstance().flush() }
-                runCatching {
-                    webView?.stopLoading()
-                    webView?.onPause()
-                    webView?.loadUrl("about:blank")
-                    webView?.removeAllViews()
-                    webView?.destroy()
-                }
-            }
+        // Fast, safe resolution via AppCache and YouTubeFeedService HTTP streams.
+        // Avoids headless WebViews which lack Activity windows and crash Chromium renderers on virtualized platforms.
+        val cachedUrl = AppCache.getRegisteredStreamUrl(context, "yt_$videoId")
+        if (!cachedUrl.isNullOrBlank() && isProgressiveVideoPlaybackUrl(cachedUrl) && isStreamUrlUnexpired(cachedUrl)) {
+            return@withLock YouTubeFeedService.PlaybackResolutionResult.Stream(
+                url = cachedUrl,
+                isHls = false,
+                userAgent = AppCache.getRegisteredUserAgent(context, "yt_$videoId") ?: YouTubeFeedService.MOBILE_USER_AGENT,
+                cookieHeader = AppCache.getRegisteredCookieHeader(context, "yt_$videoId") ?: feedService.getYouTubeCookieHeader()
+            )
         }
+        feedService.resolveYouTubePlaybackUrl(videoId)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     suspend fun extractStreamFromUrl(
         targetUrl: String,
         refererUrl: String? = null,
         timeoutMs: Long = 16_000L
     ): YouTubeFeedService.PlaybackResolutionResult = extractionMutex.withLock {
-        val appContext = context.applicationContext
         val sanitizedDirect = sanitizeCapturedStreamUrl(targetUrl)
         if (sanitizedDirect != null) {
             return@withLock YouTubeFeedService.PlaybackResolutionResult.Stream(
@@ -359,146 +191,20 @@ class WebViewStreamExtractor(
                 cookieHeader = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
             )
         }
-
-        withContext(Dispatchers.Main) {
-            val resultDeferred = CompletableDeferred<YouTubeFeedService.PlaybackResolutionResult>()
-            var webView: WebView? = null
-
-            fun completeWithUrl(rawUrl: String) {
-                if (resultDeferred.isCompleted) return
-                val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
-                val targetView = webView
-                val finishBlock = {
-                    if (!resultDeferred.isCompleted) {
-                        runCatching { CookieManager.getInstance().flush() }
-                        val cookies = runCatching {
-                            CookieManager.getInstance().getCookie(targetUrl)
-                                ?: CookieManager.getInstance().getCookie(cleanUrl)
-                        }.getOrNull()?.takeIf { it.isNotBlank() }
-                        resultDeferred.complete(
-                            YouTubeFeedService.PlaybackResolutionResult.Stream(
-                                url = cleanUrl,
-                                isHls = false,
-                                userAgent = YouTubeFeedService.MOBILE_USER_AGENT,
-                                cookieHeader = cookies
-                            )
-                        )
-                    }
-                }
-                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                    finishBlock()
-                } else if (targetView != null) {
-                    targetView.post { finishBlock() }
-                } else {
-                    finishBlock()
-                }
-            }
-
-            try {
-                webView = runCatching {
-                    WebView(appContext).apply {
-                        val cookieManager = CookieManager.getInstance()
-                        cookieManager.setAcceptCookie(true)
-                        cookieManager.setAcceptThirdPartyCookies(this, true)
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        settings.cacheMode = WebSettings.LOAD_DEFAULT
-                        settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
-                        webChromeClient = WebChromeClient()
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onLoadResource(view: WebView?, url: String?) {
-                                super.onLoadResource(view, url)
-                                if (!url.isNullOrBlank()) {
-                                    completeWithUrl(url)
-                                }
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val reqUrl = request?.url?.toString()
-                                if (!reqUrl.isNullOrBlank()) {
-                                    completeWithUrl(reqUrl)
-                                }
-                                return super.shouldInterceptRequest(view, request)
-                            }
-                        }
-
-                        if (!refererUrl.isNullOrBlank()) {
-                            loadUrl(targetUrl, mapOf("Referer" to refererUrl))
-                        } else {
-                            loadUrl(targetUrl)
-                        }
-                    }
-                }.getOrNull()
-
-                if (webView == null) {
-                    return@withContext YouTubeFeedService.PlaybackResolutionResult.Blocked(
-                        reason = "WebView stream extractor is unavailable on this device.",
-                        requiresSignIn = false
-                    )
-                }
-
-                val pollJob = launch(Dispatchers.Main) {
-                    val inspectJs = """
-                        (function() {
-                          try {
-                            var nodes = document.querySelectorAll('video, audio, source');
-                            for (var i = 0; i < nodes.length; i++) {
-                              var el = nodes[i];
-                              if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
-                                el.muted = true;
-                                if (typeof el.play === 'function') {
-                                  try { var p = el.play(); if (p && p.catch) p.catch(function(){}); } catch(e) {}
-                                }
-                              }
-                              var src = el.currentSrc || el.src || el.getAttribute('src') || '';
-                              if (src && src.indexOf('http') === 0 && src.indexOf('.m3u8') === -1) {
-                                return 'SRC:' + src;
-                              }
-                            }
-                          } catch (e) {}
-                          return 'WAIT';
-                        })();
-                    """.trimIndent()
-
-                    while (!resultDeferred.isCompleted) {
-                        webView.evaluateJavascript(inspectJs) { rawValue ->
-                            val decoded = rawValue?.trim()
-                                ?.removeSurrounding("\"")
-                                ?.replace("\\u0026", "&")
-                                ?.replace("\\/", "/")
-                                .orEmpty()
-                            if (decoded.startsWith("SRC:")) {
-                                completeWithUrl(decoded.removePrefix("SRC:"))
-                            }
-                        }
-                        delay(450L)
-                    }
-                }
-
-                val extracted = withTimeoutOrNull(timeoutMs) {
-                    resultDeferred.await()
-                }
-                pollJob.cancel()
-
-                extracted ?: YouTubeFeedService.PlaybackResolutionResult.Blocked(
-                    reason = "Could not detect a direct downloadable video/audio stream on this page. Try opening it in Watch Player first.",
-                    requiresSignIn = false
-                )
-            } finally {
-                runCatching { CookieManager.getInstance().flush() }
-                runCatching {
-                    webView?.stopLoading()
-                    webView?.onPause()
-                    webView?.loadUrl("about:blank")
-                    webView?.removeAllViews()
-                    webView?.destroy()
-                }
-            }
+        val clip = feedService.resolveInputUrl(targetUrl)
+        val directMedia = clip?.directStreamUrl?.let { sanitizeCapturedStreamUrl(it) }
+        if (directMedia != null) {
+            YouTubeFeedService.PlaybackResolutionResult.Stream(
+                url = directMedia,
+                isHls = false,
+                userAgent = YouTubeFeedService.MOBILE_USER_AGENT,
+                cookieHeader = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
+            )
+        } else {
+            YouTubeFeedService.PlaybackResolutionResult.Blocked(
+                reason = "Could not extract direct stream URL. Watch in Web Player to play and capture stream.",
+                requiresSignIn = false
+            )
         }
     }
 }

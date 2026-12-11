@@ -8,8 +8,12 @@ import com.example.data.model.YouTubeFeedClip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -46,6 +50,26 @@ data class YouTubeSearchResult(
     val continuationToken: String? = null
 )
 
+data class MirrorHostEntry(
+    val origin: String,
+    val hostLabel: String,
+    val kind: String,
+    val isWorking: Boolean,
+    val isInCooldown: Boolean,
+    val isCustom: Boolean,
+    val isRotatedOut: Boolean,
+    val embedUrl: String?
+)
+
+data class MirrorDirectorySnapshot(
+    val invidiousCount: Int,
+    val pipedCount: Int,
+    val cobaltCount: Int,
+    val totalEmbedCount: Int,
+    val lastRefreshedAtMs: Long,
+    val entries: List<MirrorHostEntry>
+)
+
 class YouTubeFeedService {
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -55,6 +79,16 @@ class YouTubeFeedService {
         .build()
 
     private val cipherCache = ConcurrentHashMap<String, List<CipherOp>>()
+    @Volatile
+    private var customMirrorUrl: String? = null
+
+    fun setCustomMirrorUrl(rawUrl: String?) {
+        val cleaned = rawUrl?.trim()?.trimEnd('/')?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        }
+        customMirrorUrl = cleaned
+        customMirrorHost = cleaned
+    }
 
     private val youtubeUrlPatterns = listOf(
         Pattern.compile("(?:youtube\\.com/watch\\?v=|youtu\\.be/|youtube\\.com/shorts/|youtube\\.com/embed/|youtube\\.com/live/)([A-Za-z0-9_-]{11})"),
@@ -1535,12 +1569,47 @@ class YouTubeFeedService {
         val cookieHeader = getYouTubeCookieHeader()
         val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
         val signedIn = hasSapisidAuth || isYouTubeSignedIn()
-        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
-
-        val clients = buildInnerTubeClientList(signedIn = signedIn)
 
         var lastBlock: PlaybackResolutionResult.Blocked? = null
         var hlsFallback: PlaybackResolutionResult.Stream? = null
+
+        if (!signedIn) {
+            // Fast path when not signed in: try native/embedded InnerTube clients first without blocking on HTML watch scrapes
+            val fastAnonymousClients = buildInnerTubeClientList(signedIn = false)
+                .filter { !it.sendAuth && it.youtubeClientId == null }
+            for (client in fastAnonymousClients) {
+                when (
+                    val result = fetchInnerTubeStream(
+                        videoId = videoId,
+                        client = client,
+                        preferAudioOnly = false,
+                        allowHls = true,
+                        cookieHeader = null,
+                        sapisidAuth = null,
+                        watchContext = null
+                    )
+                ) {
+                    is PlaybackResolutionResult.Stream -> {
+                        if (!result.isHls) return@withContext result
+                        else if (hlsFallback == null) hlsFallback = result
+                    }
+                    is PlaybackResolutionResult.Blocked -> {
+                        if (lastBlock == null) lastBlock = result
+                    }
+                }
+            }
+
+            // Immediately race public privacy mirrors (Piped proxies + Invidious local=true proxies)
+            fetchPublicMirrorStream(videoId, preferAudioOnly = false, allowHls = true)?.let {
+                return@withContext it
+            }
+        }
+
+        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
+        val clients = buildInnerTubeClientList(signedIn = signedIn)
+            .let { list ->
+                if (!signedIn) list.filterNot { !it.sendAuth && it.youtubeClientId == null } else list
+            }
 
         for (client in clients) {
             val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
@@ -1579,7 +1648,7 @@ class YouTubeFeedService {
             }
         }
 
-        // Direct HTML ytInitialPlayerResponse fallback (already signed in via CookieManager)
+        // Direct HTML ytInitialPlayerResponse fallback
         watchContext?.playerResponse?.let { playerJson ->
             extractPlayableFromPlayerJson(
                 json = playerJson,
@@ -1606,6 +1675,16 @@ class YouTubeFeedService {
         // iOS Safari mobile web fallback — frequently provides un-ciphered hlsManifestUrl
         fetchSafariMobileHlsStream(videoId, cookieHeader)?.let { return@withContext it }
 
+        // YouTube Embed page fallback — often playable without sign-in or consent gate
+        fetchEmbedPageStream(videoId, cookieHeader)?.let { return@withContext it }
+
+        // Mirror fallback even if signed-in session was throttled/expired
+        if (signedIn) {
+            fetchPublicMirrorStream(videoId, preferAudioOnly = false, allowHls = true)?.let {
+                return@withContext it
+            }
+        }
+
         if (signedIn && lastBlock?.requiresSignIn == true) {
             return@withContext PlaybackResolutionResult.Blocked(
                 reason = "YouTube requested browser verification for this session.",
@@ -1617,88 +1696,65 @@ class YouTubeFeedService {
             reason = if (signedIn) {
                 "Direct stream could not be extracted. Try Web Player below."
             } else {
-                "Stream blocked on this network. Sign in to YouTube or try Web Player."
+                "YouTube requires sign-in or verification for this clip. Sign in to YouTube below, or try Web Player."
             },
             requiresSignIn = !signedIn
         )
     }
 
     private fun buildInnerTubeClientList(signedIn: Boolean): List<InnerTubeClientConfig> = buildList {
-        if (signedIn) {
-            add(
-                InnerTubeClientConfig(
-                    clientName = "WEB",
-                    clientVersion = "2.20241120.01.00",
-                    youtubeClientId = "1",
-                    userAgent = DESKTOP_USER_AGENT,
-                    origin = "https://www.youtube.com",
-                    sendAuth = true
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "MWEB",
-                    clientVersion = "2.20241120.01.00",
-                    youtubeClientId = "2",
-                    userAgent = MOBILE_USER_AGENT,
-                    origin = "https://m.youtube.com",
-                    sendAuth = true
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "WEB_EMBEDDED_PLAYER",
-                    clientVersion = "1.20241120.01.00",
-                    youtubeClientId = "56",
-                    userAgent = DESKTOP_USER_AGENT,
-                    origin = "https://www.youtube.com",
-                    embedUrl = "https://www.youtube.com/",
-                    sendAuth = true
-                )
-            )
-            add(
-                InnerTubeClientConfig(
-                    clientName = "TVHTML5",
-                    clientVersion = "7.20241120.10.00",
-                    youtubeClientId = "7",
-                    userAgent = TV_USER_AGENT,
-                    origin = "https://www.youtube.com",
-                    sendAuth = true
-                )
-            )
-        }
-        // Native clients must NOT receive browser SAPISIDHASH cookies
-        add(
+        val webClients = listOf(
             InnerTubeClientConfig(
-                clientName = "ANDROID_VR",
-                clientVersion = "1.60.19",
-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14)",
-                androidSdkVersion = 34,
-                sendAuth = false
+                clientName = "WEB",
+                clientVersion = "2.20241120.01.00",
+                youtubeClientId = "1",
+                userAgent = DESKTOP_USER_AGENT,
+                origin = "https://www.youtube.com",
+                sendAuth = signedIn
+            ),
+            InnerTubeClientConfig(
+                clientName = "MWEB",
+                clientVersion = "2.20241120.01.00",
+                youtubeClientId = "2",
+                userAgent = MOBILE_USER_AGENT,
+                origin = "https://m.youtube.com",
+                sendAuth = signedIn
+            ),
+            InnerTubeClientConfig(
+                clientName = "TVHTML5",
+                clientVersion = "7.20241120.10.00",
+                youtubeClientId = "7",
+                userAgent = TV_USER_AGENT,
+                origin = "https://www.youtube.com",
+                sendAuth = signedIn
             )
         )
-        add(
+        val anonymousFriendlyClients = listOf(
+            // Native / embedded clients bypass browser login walls most reliably when unauthenticated
+            InnerTubeClientConfig(
+                clientName = "ANDROID_VR",
+                clientVersion = "1.61.48",
+                userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 14)",
+                androidSdkVersion = 34,
+                sendAuth = false
+            ),
             InnerTubeClientConfig(
                 clientName = "IOS",
-                clientVersion = "19.29.1",
-                userAgent = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
+                clientVersion = "20.10.4",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
                 deviceMake = "Apple",
                 deviceModel = "iPhone16,2",
                 osName = "iPhone",
-                osVersion = "17.5.1.21F90",
+                osVersion = "18.3.2.22D82",
                 sendAuth = false
-            )
-        )
-        add(
+            ),
             InnerTubeClientConfig(
-                clientName = "ANDROID_TESTSUITE",
-                clientVersion = "1.9",
-                userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
+                clientName = "ANDROID_MUSIC",
+                clientVersion = "7.29.52",
+                userAgent = "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip",
                 androidSdkVersion = 34,
                 sendAuth = false
-            )
-        )
-        add(
+            ),
             InnerTubeClientConfig(
                 clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
                 clientVersion = "2.0",
@@ -1707,8 +1763,32 @@ class YouTubeFeedService {
                 origin = "https://www.youtube.com",
                 embedUrl = "https://www.youtube.com/",
                 sendAuth = false
+            ),
+            InnerTubeClientConfig(
+                clientName = "WEB_EMBEDDED_PLAYER",
+                clientVersion = "1.20241120.01.00",
+                youtubeClientId = "56",
+                userAgent = DESKTOP_USER_AGENT,
+                origin = "https://www.youtube.com",
+                embedUrl = "https://www.youtube.com/",
+                sendAuth = signedIn
+            ),
+            InnerTubeClientConfig(
+                clientName = "ANDROID_TESTSUITE",
+                clientVersion = "1.9",
+                userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
+                androidSdkVersion = 34,
+                sendAuth = false
             )
         )
+
+        if (signedIn) {
+            addAll(webClients)
+            addAll(anonymousFriendlyClients)
+        } else {
+            addAll(anonymousFriendlyClients)
+            addAll(webClients)
+        }
     }
 
     private data class InnerTubeClientConfig(
@@ -1775,7 +1855,7 @@ class YouTubeFeedService {
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header(
                     "Cookie",
-                    cookieHeader?.takeIf { it.isNotBlank() } ?: "CONSENT=YES+cb.20210328-17-p0.en+FX+667"
+                    cookieHeader?.takeIf { it.isNotBlank() } ?: "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI"
                 )
                 .build()
             httpClient.newCall(request).execute().use { resp ->
@@ -1813,7 +1893,7 @@ class YouTubeFeedService {
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header(
                     "Cookie",
-                    cookieHeader?.takeIf { it.isNotBlank() } ?: "CONSENT=YES+cb.20210328-17-p0.en+FX+667"
+                    cookieHeader?.takeIf { it.isNotBlank() } ?: "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI"
                 )
                 .build()
             httpClient.newCall(request).execute().use { resp ->
@@ -1838,21 +1918,468 @@ class YouTubeFeedService {
         }.getOrNull()
     }
 
+    private fun fetchEmbedPageStream(
+        videoId: String,
+        cookieHeader: String?
+    ): PlaybackResolutionResult.Stream? {
+        return runCatching {
+            val request = Request.Builder()
+                .url("https://www.youtube.com/embed/$videoId")
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .header("Referer", "https://www.youtube.com/")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header(
+                    "Cookie",
+                    cookieHeader?.takeIf { it.isNotBlank() } ?: "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI"
+                )
+                .build()
+            httpClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val html = resp.body?.string() ?: return@use null
+                val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                val configStr = extractBalancedJsonAfter(
+                    html,
+                    listOf("yt.setConfig(", "ytcfg.set(", "\"PLAYER_CONFIG\":")
+                ) ?: return@use null
+                val configJson = JSONObject(configStr)
+                val embeddedRespStr = configJson
+                    .optJSONObject("ARGS")
+                    ?.optString("embedded_player_response")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return@use null
+                val embeddedJson = JSONObject(embeddedRespStr)
+                val preview = embeddedJson
+                    .optJSONObject("previewPlayabilityStatus")
+                if (preview?.optString("status").equals("UNPLAYABLE", ignoreCase = true)) {
+                    return@use null
+                }
+                val playerJson = embeddedJson.optJSONObject("playerResponse") ?: return@use null
+                extractPlayableFromPlayerJson(
+                    json = playerJson,
+                    preferAudioOnly = false,
+                    allowHls = true,
+                    userAgent = DESKTOP_USER_AGENT,
+                    playerJsPath = playerJsPath,
+                    cookieHeader = cookieHeader
+                ) as? PlaybackResolutionResult.Stream
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun refreshLiveMirrorHostsIfNeeded() {
+        Companion.refreshLiveMirrorHostsIfNeeded(httpClient)
+    }
+
+    private fun verifyStreamReachable(client: OkHttpClient, streamUrl: String): Boolean {
+        return Companion.verifyStreamReachable(client, streamUrl)
+    }
+
+    suspend fun resolveAudioFallbackForCache(videoId: String): StreamResolutionResult.DirectUrl? {
+        val stream = fetchPublicMirrorStream(
+            videoId = videoId,
+            preferAudioOnly = true,
+            allowHls = false
+        ) ?: return null
+        return StreamResolutionResult.DirectUrl(
+            url = stream.url,
+            isAudioOnly = true,
+            userAgent = stream.userAgent
+        )
+    }
+
+    private suspend fun fetchPublicMirrorStream(
+        videoId: String,
+        preferAudioOnly: Boolean,
+        allowHls: Boolean
+    ): PlaybackResolutionResult.Stream? = withContext(Dispatchers.IO) {
+        refreshLiveMirrorHostsIfNeeded()
+
+        val fastClient = httpClient.newBuilder()
+            .callTimeout(5500, TimeUnit.MILLISECONDS)
+            .readTimeout(5500, TimeUnit.MILLISECONDS)
+            .build()
+
+        val custom = customMirrorUrl
+        if (!custom.isNullOrBlank()) {
+            // Try user's custom mirror across Piped / Invidious / Cobalt first
+            val customWin = withTimeoutOrNull(5500L) {
+                supervisorScope {
+                    val ch = Channel<PlaybackResolutionResult.Stream?>(Channel.UNLIMITED)
+                    val jobs = listOf(
+                        launch { ch.trySend(querySinglePipedHost(fastClient, custom, videoId, preferAudioOnly, allowHls)) },
+                        launch { ch.trySend(querySingleInvidiousHost(fastClient, custom, videoId, preferAudioOnly, allowHls)) },
+                        launch { ch.trySend(querySingleCobaltHost(fastClient, custom, videoId, preferAudioOnly)) }
+                    )
+                    var hit: PlaybackResolutionResult.Stream? = null
+                    repeat(jobs.size) {
+                        val c = ch.receive()
+                        if (c != null && hit == null) {
+                            hit = c
+                            jobs.forEach { it.cancel() }
+                            return@supervisorScope hit
+                        }
+                    }
+                    hit
+                }
+            }
+            if (customWin != null) return@withContext customWin
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val pipedHosts = ((workingMirrorHosts.filter { it.contains("piped", ignoreCase = true) } +
+            cachedPipedHosts + DEFAULT_PIPED_API_HOSTS)
+            .distinct()
+            .filterNot { isHostInCooldown(it, nowMs) }
+            .ifEmpty { (cachedPipedHosts + DEFAULT_PIPED_API_HOSTS).distinct() })
+            .take(16)
+        val invidiousHosts = ((workingMirrorHosts.filterNot { it.contains("piped", ignoreCase = true) } +
+            cachedInvidiousHosts + DEFAULT_INVIDIOUS_HOSTS)
+            .distinct()
+            .filterNot { isHostInCooldown(it, nowMs) }
+            .ifEmpty { (cachedInvidiousHosts + DEFAULT_INVIDIOUS_HOSTS).distinct() })
+            .take(16)
+        val cobaltHosts = (cachedCobaltHosts + DEFAULT_COBALT_API_HOSTS).distinct().take(8)
+
+        withTimeoutOrNull(8000L) {
+            supervisorScope {
+                val results = Channel<PlaybackResolutionResult.Stream?>(Channel.UNLIMITED)
+                val jobs = mutableListOf<kotlinx.coroutines.Job>()
+
+                for (host in pipedHosts) {
+                    jobs += launch {
+                        val found = querySinglePipedHost(fastClient, host, videoId, preferAudioOnly, allowHls)
+                        if (found != null) markMirrorHostSucceeded(host)
+                        results.trySend(found)
+                    }
+                }
+                for (host in invidiousHosts) {
+                    jobs += launch {
+                        val found = querySingleInvidiousHost(fastClient, host, videoId, preferAudioOnly, allowHls)
+                        if (found != null) markMirrorHostSucceeded(host)
+                        results.trySend(found)
+                    }
+                }
+                for (host in cobaltHosts) {
+                    jobs += launch {
+                        val found = querySingleCobaltHost(fastClient, host, videoId, preferAudioOnly)
+                        if (found != null) markMirrorHostSucceeded(host)
+                        results.trySend(found)
+                    }
+                }
+
+                var winner: PlaybackResolutionResult.Stream? = null
+                repeat(jobs.size) {
+                    val candidate = results.receive()
+                    if (candidate != null && winner == null) {
+                        winner = candidate
+                        jobs.forEach { it.cancel() }
+                        return@supervisorScope winner
+                    }
+                }
+                winner
+            }
+        }
+    }
+
+    private fun querySingleCobaltHost(
+        fastClient: OkHttpClient,
+        host: String,
+        videoId: String,
+        preferAudioOnly: Boolean
+    ): PlaybackResolutionResult.Stream? {
+        return runCatching {
+            val watchUrl = "https://www.youtube.com/watch?v=$videoId"
+            val v10Payload = JSONObject().apply {
+                put("url", watchUrl)
+                put("videoQuality", "720")
+                put("filenameStyle", "basic")
+                if (preferAudioOnly) {
+                    put("downloadMode", "audio")
+                    put("audioFormat", "mp3")
+                }
+            }.toString()
+
+            val endpoints = listOf(host, "$host/api/json")
+            for (endpoint in endpoints) {
+                val bodyStr = if (endpoint.endsWith("/api/json")) {
+                    JSONObject().apply {
+                        put("url", watchUrl)
+                        put("vQuality", "720")
+                        if (preferAudioOnly) {
+                            put("isAudioOnly", true)
+                            put("aFormat", "mp3")
+                        }
+                    }.toString()
+                } else {
+                    v10Payload
+                }
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .build()
+                val res = fastClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val raw = resp.body?.string() ?: return@use null
+                    val json = JSONObject(raw)
+                    val status = json.optString("status").lowercase()
+                    val url = json.optString("url").trim()
+                    if ((status == "tunnel" || status == "redirect" || status == "stream") &&
+                        url.startsWith("http") &&
+                        verifyStreamReachable(fastClient, url)
+                    ) {
+                        PlaybackResolutionResult.Stream(
+                            url = url,
+                            isHls = false,
+                            userAgent = DESKTOP_USER_AGENT,
+                            cookieHeader = null
+                        )
+                    } else null
+                }
+                if (res != null) return@runCatching res
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun querySinglePipedHost(
+        fastClient: OkHttpClient,
+        host: String,
+        videoId: String,
+        preferAudioOnly: Boolean,
+        allowHls: Boolean
+    ): PlaybackResolutionResult.Stream? {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$host/streams/$videoId")
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .build()
+            fastClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string() ?: return@use null
+                val json = JSONObject(body)
+                if (preferAudioOnly) {
+                    val audioArr = json.optJSONArray("audioStreams") ?: JSONArray()
+                    val candidates = mutableListOf<Pair<Int, String>>()
+                    for (i in 0 until audioArr.length()) {
+                        val item = audioArr.optJSONObject(i) ?: continue
+                        val url = item.optString("url")
+                        if (!url.startsWith("http")) continue
+                        val bitrate = item.optInt("bitrate", 0)
+                        val isM4a = item.optString("mimeType").contains("mp4", ignoreCase = true) ||
+                            item.optString("format").contains("M4A", ignoreCase = true)
+                        candidates += ((if (isM4a) 1_000_000 else 0) + bitrate) to url
+                    }
+                    for ((_, url) in candidates.sortedByDescending { it.first }) {
+                        if (verifyStreamReachable(fastClient, url)) {
+                            return@use PlaybackResolutionResult.Stream(
+                                url = url,
+                                isHls = false,
+                                userAgent = DESKTOP_USER_AGENT,
+                                cookieHeader = null
+                            )
+                        }
+                    }
+                }
+                val videoArr = json.optJSONArray("videoStreams") ?: JSONArray()
+                val candidates = mutableListOf<Pair<Int, String>>()
+                for (i in 0 until videoArr.length()) {
+                    val item = videoArr.optJSONObject(i) ?: continue
+                    if (item.optBoolean("videoOnly", true)) continue
+                    val format = item.optString("format")
+                    val mime = item.optString("mimeType")
+                    if (!format.equals("MPEG_4", ignoreCase = true) &&
+                        !format.equals("MP4", ignoreCase = true) &&
+                        !mime.contains("video/mp4", ignoreCase = true) &&
+                        !mime.contains("video/webm", ignoreCase = true)
+                    ) continue
+                    val url = item.optString("url")
+                    if (!url.startsWith("http")) continue
+                    val qualityNum = item.optString("quality").filter { it.isDigit() }.toIntOrNull() ?: 0
+                    val mp4Bonus = if (mime.contains("mp4", true) || format.contains("MPEG_4", true)) 10_000 else 0
+                    candidates += (mp4Bonus + qualityNum) to url
+                }
+                for ((_, url) in candidates.sortedByDescending { it.first }) {
+                    if (verifyStreamReachable(fastClient, url)) {
+                        return@use PlaybackResolutionResult.Stream(
+                            url = url,
+                            isHls = false,
+                            userAgent = DESKTOP_USER_AGENT,
+                            cookieHeader = null
+                        )
+                    }
+                }
+                if (allowHls) {
+                    val hls = json.optString("hls").trim()
+                    if (hls.startsWith("http") && verifyStreamReachable(fastClient, hls)) {
+                        return@use PlaybackResolutionResult.Stream(
+                            url = hls,
+                            isHls = true,
+                            userAgent = DESKTOP_USER_AGENT,
+                            cookieHeader = null
+                        )
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun querySingleInvidiousHost(
+        fastClient: OkHttpClient,
+        host: String,
+        videoId: String,
+        preferAudioOnly: Boolean,
+        allowHls: Boolean
+    ): PlaybackResolutionResult.Stream? {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$host/api/v1/videos/$videoId")
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .build()
+            fastClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string() ?: return@use null
+                val json = JSONObject(body)
+
+                if (preferAudioOnly) {
+                    val adaptive = json.optJSONArray("adaptiveFormats") ?: JSONArray()
+                    var audioItag: String? = null
+                    var bestBitrate = 0
+                    for (i in 0 until adaptive.length()) {
+                        val item = adaptive.optJSONObject(i) ?: continue
+                        val type = item.optString("type").lowercase()
+                        if (!type.contains("audio/mp4")) continue
+                        val itag = item.optString("itag").takeIf { it.isNotBlank() } ?: continue
+                        val bitrate = item.optString("bitrate").toIntOrNull() ?: 0
+                        if (bitrate >= bestBitrate) {
+                            bestBitrate = bitrate
+                            audioItag = itag
+                        }
+                    }
+                    if (audioItag != null) {
+                        val proxiedAudio = "$host/latest_version?id=$videoId&itag=$audioItag&local=true"
+                        if (verifyStreamReachable(fastClient, proxiedAudio)) {
+                            return@use PlaybackResolutionResult.Stream(
+                                url = proxiedAudio,
+                                isHls = false,
+                                userAgent = DESKTOP_USER_AGENT,
+                                cookieHeader = null
+                            )
+                        }
+                    }
+                }
+
+                val streams = json.optJSONArray("formatStreams") ?: JSONArray()
+                var bestItag: String? = null
+                var bestDirectUrl: String? = null
+                var bestRes = 0
+                for (i in 0 until streams.length()) {
+                    val item = streams.optJSONObject(i) ?: continue
+                    val container = item.optString("container")
+                    if (!container.equals("mp4", ignoreCase = true)) continue
+                    val itag = item.optString("itag").takeIf { it.isNotBlank() }
+                    val url = item.optString("url")
+                    val resNum = item.optString("qualityLabel").filter { it.isDigit() }.toIntOrNull() ?: 0
+                    if (resNum >= bestRes) {
+                        bestRes = resNum
+                        bestItag = itag
+                        bestDirectUrl = url.takeIf { it.startsWith("http") }
+                    }
+                }
+
+                // Prefer local=true proxied URL so playback isn't IP-locked to the Invidious server
+                val targetItag = bestItag ?: "18"
+                val proxiedVideo = "$host/latest_version?id=$videoId&itag=$targetItag&local=true"
+                if (verifyStreamReachable(fastClient, proxiedVideo)) {
+                    return@use PlaybackResolutionResult.Stream(
+                        url = proxiedVideo,
+                        isHls = false,
+                        userAgent = DESKTOP_USER_AGENT,
+                        cookieHeader = null
+                    )
+                }
+
+                if (bestDirectUrl != null && verifyStreamReachable(fastClient, bestDirectUrl)) {
+                    return@use PlaybackResolutionResult.Stream(
+                        url = bestDirectUrl,
+                        isHls = false,
+                        userAgent = DESKTOP_USER_AGENT,
+                        cookieHeader = null
+                    )
+                }
+
+                if (allowHls) {
+                    val hlsUrl = json.optString("hlsUrl").trim()
+                    if (hlsUrl.startsWith("http")) {
+                        val proxiedHls = if (hlsUrl.contains("local=true")) hlsUrl else {
+                            val sep = if (hlsUrl.contains('?')) '&' else '?'
+                            "$hlsUrl${sep}local=true"
+                        }
+                        if (verifyStreamReachable(fastClient, proxiedHls)) {
+                            return@use PlaybackResolutionResult.Stream(
+                                url = proxiedHls,
+                                isHls = true,
+                                userAgent = DESKTOP_USER_AGENT,
+                                cookieHeader = null
+                            )
+                        }
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
     private fun extractFirstGroup(input: String, regex: String): String? {
         val m = Pattern.compile(regex).matcher(input)
         return if (m.find()) m.group(1) else null
     }
 
-    private fun tryFetchInnerTubeProgressiveUrl(
+    private suspend fun tryFetchInnerTubeProgressiveUrl(
         videoId: String,
         preferAudioOnly: Boolean
     ): StreamResolutionResult.DirectUrl? {
         val cookieHeader = getYouTubeCookieHeader()
         val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
         val signedIn = hasSapisidAuth || isYouTubeSignedIn()
-        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
 
+        if (!signedIn) {
+            val fastAnonymousClients = buildInnerTubeClientList(signedIn = false)
+                .filter { !it.sendAuth && it.youtubeClientId == null }
+            for (client in fastAnonymousClients) {
+                val resolved = fetchInnerTubeStream(
+                    videoId = videoId,
+                    client = client,
+                    preferAudioOnly = preferAudioOnly,
+                    allowHls = false,
+                    cookieHeader = null,
+                    sapisidAuth = null,
+                    watchContext = null
+                )
+                if (resolved is PlaybackResolutionResult.Stream) {
+                    return StreamResolutionResult.DirectUrl(
+                        url = resolved.url,
+                        isAudioOnly = preferAudioOnly || resolved.url.contains("mime=audio", ignoreCase = true),
+                        userAgent = resolved.userAgent
+                    )
+                }
+            }
+            fetchPublicMirrorStream(videoId, preferAudioOnly = preferAudioOnly, allowHls = false)?.let { mirrorRes ->
+                return StreamResolutionResult.DirectUrl(
+                    url = mirrorRes.url,
+                    isAudioOnly = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true),
+                    userAgent = mirrorRes.userAgent
+                )
+            }
+        }
+
+        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
         val clients = buildInnerTubeClientList(signedIn = signedIn)
+            .let { list ->
+                if (!signedIn) list.filterNot { !it.sendAuth && it.youtubeClientId == null } else list
+            }
         for (client in clients) {
             val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
                 buildSapisidAuthHeader(cookieHeader, client.origin)
@@ -1890,6 +2417,22 @@ class YouTubeFeedService {
                     url = htmlRes.url,
                     isAudioOnly = preferAudioOnly && htmlRes.url.contains("mime=audio", ignoreCase = true),
                     userAgent = htmlRes.userAgent
+                )
+            }
+        }
+        fetchEmbedPageStream(videoId, cookieHeader)?.takeIf { !it.isHls }?.let { embedRes ->
+            return StreamResolutionResult.DirectUrl(
+                url = embedRes.url,
+                isAudioOnly = preferAudioOnly && embedRes.url.contains("mime=audio", ignoreCase = true),
+                userAgent = embedRes.userAgent
+            )
+        }
+        if (signedIn) {
+            fetchPublicMirrorStream(videoId, preferAudioOnly = preferAudioOnly, allowHls = false)?.let { mirrorRes ->
+                return StreamResolutionResult.DirectUrl(
+                    url = mirrorRes.url,
+                    isAudioOnly = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true),
+                    userAgent = mirrorRes.userAgent
                 )
             }
         }
@@ -2255,5 +2798,665 @@ class YouTubeFeedService {
             "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.5359.125 TV Safari/537.36"
         private const val IOS_SAFARI_USER_AGENT =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+        private val DEFAULT_INVIDIOUS_HOSTS = listOf(
+            "https://inv.nadeko.net",
+            "https://yewtu.be",
+            "https://invidious.nerdvpn.de",
+            "https://invidious.tiekoetter.com",
+            "https://inv.thepixora.com",
+            "https://invidious.protokolla.fi",
+            "https://invidious.f5.si",
+            "https://iv.datura.network",
+            "https://invidious.perennialte.ch",
+            "https://inv.tux.pizza",
+            "https://invidious.fdn.fr",
+            "https://iv.ggtyler.dev",
+            "https://invidious.privacyredirect.com",
+            "https://invidious.jing.rocks"
+        )
+
+        private val DEFAULT_PIPED_API_HOSTS = listOf(
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi-libre.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+            "https://api.piped.private.coffee",
+            "https://pipedapi.leptons.xyz",
+            "https://api.piped.yt",
+            "https://pipedapi.ducks.party",
+            "https://pipedapi.ngn.tf",
+            "https://pipedapi.nosebs.ru",
+            "https://piped-api.privacy.com.de"
+        )
+
+        private val DEFAULT_COBALT_API_HOSTS = listOf(
+            "https://cobalt-api.kwiatekmiki.com",
+            "https://cobalt-backend.canine.tools",
+            "https://api.cobalt.tools"
+        )
+
+        private val DEFAULT_PIPED_FRONTEND_HOSTS = listOf(
+            "https://piped.video",
+            "https://piped.adminforge.de",
+            "https://piped.private.coffee",
+            "https://piped.ducks.party",
+            "https://piped.smnz.de",
+            "https://piped.yt",
+            "https://piped.kavin.rocks",
+            "https://piped.privacydev.net",
+            "https://piped.mha.fi",
+            "https://piped.garudalinux.org",
+            "https://piped.projectsegfau.lt",
+            "https://piped.ngn.tf"
+        )
+
+        private val DEFAULT_ALT_FRONTEND_HOSTS = listOf(
+            "https://poketube.fun",
+            "https://viewtube.io"
+        )
+
+        @Volatile
+        var cachedInvidiousHosts: List<String> = emptyList()
+
+        @Volatile
+        var cachedPipedHosts: List<String> = emptyList()
+
+        @Volatile
+        var cachedCobaltHosts: List<String> = emptyList()
+
+        @Volatile
+        private var mirrorHostsFetchedAtMs: Long = 0L
+
+        @Volatile
+        var liveInvidiousHosts: List<String> = emptyList()
+
+        @Volatile
+        var liveInvidiousEmbedHosts: List<String> = emptyList()
+
+        @Volatile
+        var livePipedFrontendHosts: List<String> = emptyList()
+
+        @Volatile
+        var customMirrorHost: String? = null
+
+        private val sharedProbeHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .callTimeout(4, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+        }
+
+        private const val MIRROR_FAILURE_COOLDOWN_MS = 4 * 60_000L
+        private val workingMirrorHosts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private val failedMirrorCooldowns = ConcurrentHashMap<String, Long>()
+        private val rotatedDeprioritizedOrigins = ConcurrentHashMap.newKeySet<String>()
+
+        internal suspend fun refreshLiveMirrorHostsIfNeeded(
+            baseClient: OkHttpClient = sharedProbeHttpClient,
+            force: Boolean = false
+        ) {
+            val now = System.currentTimeMillis()
+            val hasAnyCached = cachedInvidiousHosts.isNotEmpty() ||
+                cachedPipedHosts.isNotEmpty() ||
+                cachedCobaltHosts.isNotEmpty() ||
+                liveInvidiousEmbedHosts.isNotEmpty() ||
+                livePipedFrontendHosts.isNotEmpty()
+            val ttlMs = if (hasAnyCached) 15 * 60_000L else 30_000L
+            if (!force && now - mirrorHostsFetchedAtMs < ttlMs) {
+                return
+            }
+            val discoveryClient = baseClient.newBuilder()
+                .callTimeout(if (force) 3800 else 2400, TimeUnit.MILLISECONDS)
+                .readTimeout(if (force) 3800 else 2400, TimeUnit.MILLISECONDS)
+                .build()
+
+            withTimeoutOrNull(if (force) 4500L else 2800L) {
+                supervisorScope {
+                    val invJob = launch {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url("https://api.invidious.io/instances.json?sort_by=health")
+                                .header("User-Agent", DESKTOP_USER_AGENT)
+                                .build()
+                            discoveryClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                val body = resp.body?.string() ?: return@use
+                                val arr = JSONArray(body)
+                                val apiDiscovered = mutableListOf<String>()
+                                val embedDiscovered = mutableListOf<String>()
+                                for (i in 0 until arr.length()) {
+                                    val pair = arr.optJSONArray(i) ?: continue
+                                    val info = pair.optJSONObject(1) ?: continue
+                                    val monitor = info.optJSONObject("monitor")
+                                    val isDown = monitor?.optBoolean("down", false) == true
+                                    if (!isDown && info.optString("type").equals("https", true)) {
+                                        val uri = info.optString("uri").trim().trimEnd('/')
+                                        if (uri.startsWith("https://")) {
+                                            if (embedDiscovered.size < 40 && uri !in embedDiscovered) {
+                                                embedDiscovered.add(uri)
+                                            }
+                                            if (info.optBoolean("api", false) && apiDiscovered.size < 24 && uri !in apiDiscovered) {
+                                                apiDiscovered.add(uri)
+                                            }
+                                        }
+                                    }
+                                    if (embedDiscovered.size >= 40 && apiDiscovered.size >= 24) break
+                                }
+                                if (embedDiscovered.isNotEmpty()) {
+                                    liveInvidiousEmbedHosts = (embedDiscovered + liveInvidiousEmbedHosts).distinct()
+                                }
+                                if (apiDiscovered.isNotEmpty()) {
+                                    cachedInvidiousHosts = (apiDiscovered + cachedInvidiousHosts).distinct()
+                                    liveInvidiousHosts = (apiDiscovered + liveInvidiousHosts).distinct()
+                                }
+                            }
+                        }
+                    }
+
+                    val invDocsJob = launch {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url("https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md")
+                                .header("User-Agent", DESKTOP_USER_AGENT)
+                                .build()
+                            discoveryClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                val md = resp.body?.string() ?: return@use
+                                val m = Pattern.compile("""https://[A-Za-z0-9.\-]+\.[A-Za-z]{2,}""").matcher(md)
+                                val discovered = mutableListOf<String>()
+                                while (m.find() && discovered.size < 30) {
+                                    val host = m.group(0)?.trimEnd('/') ?: continue
+                                    val lower = host.lowercase()
+                                    if (!lower.contains("github.com") &&
+                                        !lower.contains("invidious.io") &&
+                                        !lower.contains("shields.io") &&
+                                        !lower.contains("youtube.com") &&
+                                        !lower.contains("youtu.be") &&
+                                        !lower.contains("tor") &&
+                                        !lower.endsWith(".onion") &&
+                                        !lower.endsWith(".i2p") &&
+                                        host !in discovered
+                                    ) {
+                                        discovered.add(host)
+                                    }
+                                }
+                                if (discovered.isNotEmpty()) {
+                                    liveInvidiousEmbedHosts = (liveInvidiousEmbedHosts + discovered).distinct()
+                                }
+                            }
+                        }
+                    }
+
+                    val pipedJsonJob = launch {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url("https://piped-instances.kavin.rocks/")
+                                .header("User-Agent", DESKTOP_USER_AGENT)
+                                .build()
+                            discoveryClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                val body = resp.body?.string() ?: return@use
+                                val arr = JSONArray(body)
+                                val discovered = mutableListOf<String>()
+                                val frontends = mutableListOf<String>()
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i) ?: continue
+                                    val apiUrl = obj.optString("api_url").trim().trimEnd('/')
+                                    if (apiUrl.startsWith("https://") && discovered.size < 25) {
+                                        if (apiUrl !in discovered) discovered.add(apiUrl)
+                                        val explicitFrontend = obj.optString("frontend_url")
+                                            .ifBlank { obj.optString("frontend") }
+                                            .trim()
+                                            .trimEnd('/')
+                                        if (explicitFrontend.startsWith("https://") && explicitFrontend !in frontends) {
+                                            frontends.add(explicitFrontend)
+                                        }
+                                        val derivedFrontend = apiUrl
+                                            .replace("://pipedapi.", "://piped.")
+                                            .replace("://piped-api.", "://piped.")
+                                            .replace("://api.piped.", "://piped.")
+                                            .replace("://api.", "://")
+                                        if (derivedFrontend != apiUrl && derivedFrontend.startsWith("https://") && derivedFrontend !in frontends) {
+                                            frontends.add(derivedFrontend)
+                                        }
+                                    }
+                                }
+                                if (discovered.isNotEmpty()) {
+                                    cachedPipedHosts = (discovered + cachedPipedHosts).distinct()
+                                }
+                                if (frontends.isNotEmpty()) {
+                                    livePipedFrontendHosts = (frontends + livePipedFrontendHosts).distinct()
+                                }
+                            }
+                        }
+                    }
+
+                    val pipedDocsJob = launch {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url("https://raw.githubusercontent.com/TeamPiped/documentation/main/content/docs/public-instances/index.md")
+                                .header("User-Agent", DESKTOP_USER_AGENT)
+                                .build()
+                            discoveryClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                val md = resp.body?.string() ?: return@use
+                                val m = Pattern.compile("""https://(?:pipedapi|api\.piped)[A-Za-z0-9.\-]*\.[A-Za-z]{2,}""").matcher(md)
+                                val discovered = mutableListOf<String>()
+                                while (m.find() && discovered.size < 25) {
+                                    val host = m.group(0)?.trimEnd('/') ?: continue
+                                    if (host !in discovered) discovered.add(host)
+                                }
+                                if (discovered.isNotEmpty()) {
+                                    cachedPipedHosts = (cachedPipedHosts + discovered).distinct()
+                                }
+                                val frontendMatcher = Pattern.compile("""https://piped[A-Za-z0-9.\-]*\.[A-Za-z]{2,}""").matcher(md)
+                                val frontends = mutableListOf<String>()
+                                while (frontendMatcher.find() && frontends.size < 25) {
+                                    val host = frontendMatcher.group(0)?.trimEnd('/') ?: continue
+                                    val lower = host.lowercase()
+                                    if (!lower.contains("pipedapi") &&
+                                        !lower.contains("piped-api") &&
+                                        !lower.contains("pipedproxy") &&
+                                        !lower.contains("piped-instances") &&
+                                        host !in frontends
+                                    ) {
+                                        frontends.add(host)
+                                    }
+                                }
+                                if (frontends.isNotEmpty()) {
+                                    livePipedFrontendHosts = (livePipedFrontendHosts + frontends).distinct()
+                                }
+                            }
+                        }
+                    }
+
+                    val cobaltTrackerJob = launch {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url("https://instances.cobalt.best/")
+                                .header("User-Agent", DESKTOP_USER_AGENT)
+                                .build()
+                            discoveryClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use
+                                val html = resp.body?.string()?.take(200_000) ?: return@use
+                                val m = Pattern.compile("""https://[a-zA-Z0-9.\-]*cobalt[a-zA-Z0-9.\-]*\.[a-zA-Z]{2,}""").matcher(html)
+                                val discovered = mutableListOf<String>()
+                                while (m.find() && discovered.size < 12) {
+                                    val host = m.group(0)?.trimEnd('/') ?: continue
+                                    if (!host.contains("instances.cobalt.best") &&
+                                        !host.contains("github.com") &&
+                                        host !in discovered
+                                    ) {
+                                        discovered.add(host)
+                                    }
+                                }
+                                if (discovered.isNotEmpty()) {
+                                    cachedCobaltHosts = (discovered + cachedCobaltHosts).distinct()
+                                }
+                            }
+                        }
+                    }
+
+                    listOf(invJob, invDocsJob, pipedJsonJob, pipedDocsJob, cobaltTrackerJob).forEach { it.join() }
+                }
+            }
+            mirrorHostsFetchedAtMs = System.currentTimeMillis()
+        }
+
+        suspend fun forceRefreshMirrorDirectory(
+            clearCooldowns: Boolean = true,
+            rotateOthers: Boolean = false,
+            deprioritizeUrls: Collection<String> = emptyList(),
+            videoId: String? = null
+        ): MirrorDirectorySnapshot = withContext(Dispatchers.IO) {
+            if (clearCooldowns) {
+                failedMirrorCooldowns.clear()
+            }
+            if (rotateOthers) {
+                rotateToOtherMirrors(deprioritizeUrls)
+            } else if (deprioritizeUrls.isEmpty()) {
+                rotatedDeprioritizedOrigins.clear()
+            }
+            refreshLiveMirrorHostsIfNeeded(sharedProbeHttpClient, force = true)
+            getMirrorDirectorySnapshot(videoId)
+        }
+
+        fun rotateToOtherMirrors(triedUrls: Collection<String> = emptyList()) {
+            val origins = triedUrls.mapNotNull { extractOrigin(it) }
+            if (origins.isEmpty()) {
+                // Rotate current top working / default mirrors to the back so fresh ones appear first
+                val currentPool = allEmbedHostOrigins()
+                val batchToShift = currentPool.filter { it !in rotatedDeprioritizedOrigins }.take(8)
+                if (batchToShift.isEmpty()) {
+                    rotatedDeprioritizedOrigins.clear()
+                } else {
+                    rotatedDeprioritizedOrigins.addAll(batchToShift)
+                }
+            } else {
+                rotatedDeprioritizedOrigins.addAll(origins)
+                val allOrigins = allEmbedHostOrigins()
+                if (allOrigins.isNotEmpty() && rotatedDeprioritizedOrigins.size >= allOrigins.size) {
+                    rotatedDeprioritizedOrigins.clear()
+                    rotatedDeprioritizedOrigins.addAll(origins)
+                }
+            }
+            // Also move rotated-out working hosts to the end rather than dropping them
+            origins.forEach { origin ->
+                if (workingMirrorHosts.removeAll { it.equals(origin, ignoreCase = true) }) {
+                    workingMirrorHosts.add(origin)
+                }
+            }
+        }
+
+        private fun allPipedFrontendOrigins(): List<String> {
+            return (livePipedFrontendHosts + DEFAULT_PIPED_FRONTEND_HOSTS)
+                .mapNotNull { extractOrigin(it) }
+                .distinct()
+        }
+
+        private fun allInvidiousEmbedOrigins(): List<String> {
+            return (liveInvidiousEmbedHosts + liveInvidiousHosts + DEFAULT_INVIDIOUS_HOSTS)
+                .mapNotNull { extractOrigin(it) }
+                .distinct()
+        }
+
+        private fun allAltFrontendOrigins(): List<String> {
+            return DEFAULT_ALT_FRONTEND_HOSTS
+                .mapNotNull { extractOrigin(it) }
+                .distinct()
+        }
+
+        private fun allEmbedHostOrigins(): List<String> {
+            return (allInvidiousEmbedOrigins() + allPipedFrontendOrigins() + allAltFrontendOrigins()).distinct()
+        }
+
+        fun getMirrorDirectorySnapshot(videoId: String? = null): MirrorDirectorySnapshot {
+            val nowMs = System.currentTimeMillis()
+            val pipedOrigins = allPipedFrontendOrigins()
+            val pipedSet = pipedOrigins.toHashSet()
+            val invOrigins = allInvidiousEmbedOrigins()
+            val altOrigins = allAltFrontendOrigins()
+            val altSet = altOrigins.toHashSet()
+            val customOrigin = customMirrorHost?.let { extractOrigin(it) }
+            val workingSet = workingMirrorHosts.toHashSet()
+
+            val orderedOrigins = buildList {
+                if (customOrigin != null) add(customOrigin)
+                addAll(workingMirrorHosts)
+                addAll(invOrigins)
+                addAll(pipedOrigins)
+                addAll(altOrigins)
+            }.distinct()
+
+            val entries = orderedOrigins.map { origin ->
+                val hostLabel = runCatching { java.net.URI(origin).host ?: origin }.getOrDefault(origin)
+                val kind = when {
+                    customOrigin != null && origin.equals(customOrigin, ignoreCase = true) -> "Custom"
+                    origin in pipedSet || origin.contains("piped", ignoreCase = true) -> "Piped"
+                    origin in altSet -> "Alt"
+                    else -> "Invidious"
+                }
+                val embedUrl = videoId?.takeIf { it.isNotBlank() }?.let { vid ->
+                    when (kind) {
+                        "Piped", "Alt" -> "$origin/embed/$vid?autoplay=1"
+                        else -> "$origin/embed/$vid?autoplay=1&local=true"
+                    }
+                }
+                MirrorHostEntry(
+                    origin = origin,
+                    hostLabel = hostLabel,
+                    kind = kind,
+                    isWorking = origin in workingSet,
+                    isInCooldown = isHostInCooldown(origin, nowMs),
+                    isCustom = customOrigin != null && origin.equals(customOrigin, ignoreCase = true),
+                    isRotatedOut = origin in rotatedDeprioritizedOrigins,
+                    embedUrl = embedUrl
+                )
+            }
+
+            return MirrorDirectorySnapshot(
+                invidiousCount = invOrigins.size,
+                pipedCount = pipedOrigins.size,
+                cobaltCount = (cachedCobaltHosts + DEFAULT_COBALT_API_HOSTS).distinct().size,
+                totalEmbedCount = entries.size,
+                lastRefreshedAtMs = mirrorHostsFetchedAtMs,
+                entries = entries
+            )
+        }
+
+        internal fun verifyStreamReachable(client: OkHttpClient, streamUrl: String): Boolean {
+            return runCatching {
+                val req = Request.Builder()
+                    .url(streamUrl)
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Accept", "*/*")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    !contentType.contains("text/html") && !contentType.contains("application/xhtml")
+                }
+            }.getOrDefault(false)
+        }
+
+        suspend fun probeHealthyMirrorEmbedUrls(
+            videoId: String,
+            forceRefresh: Boolean = false,
+            rotateToOthers: Boolean = false,
+            deprioritizeUrls: Collection<String> = emptyList()
+        ): List<String> = withContext(Dispatchers.IO) {
+            if (forceRefresh) {
+                forceRefreshMirrorDirectory(
+                    clearCooldowns = true,
+                    rotateOthers = rotateToOthers,
+                    deprioritizeUrls = deprioritizeUrls,
+                    videoId = videoId
+                )
+            } else {
+                if (rotateToOthers) {
+                    rotateToOtherMirrors(deprioritizeUrls)
+                }
+                withTimeoutOrNull(2200L) {
+                    refreshLiveMirrorHostsIfNeeded(sharedProbeHttpClient, force = false)
+                }
+            }
+            val allCandidates = buildMirrorEmbedUrls(videoId)
+            if (allCandidates.isEmpty()) return@withContext emptyList()
+
+            val custom = customMirrorHost?.takeIf { it.isNotBlank() }
+            val customPinned = if (custom != null) {
+                allCandidates.filter { it.startsWith(custom, ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            val toProbe = allCandidates.filterNot { it in customPinned }.take(16)
+            if (toProbe.isEmpty()) return@withContext allCandidates
+
+            val probeClient = sharedProbeHttpClient.newBuilder()
+                .callTimeout(2600, TimeUnit.MILLISECONDS)
+                .readTimeout(2600, TimeUnit.MILLISECONDS)
+                .build()
+
+            val ranked = withTimeoutOrNull(3100L) {
+                supervisorScope {
+                    toProbe.mapIndexed { idx, embedUrl ->
+                        async {
+                            val origin = extractOrigin(embedUrl) ?: return@async (9 to idx) to embedUrl
+                            val tier = probeSingleEmbedMirror(probeClient, origin, embedUrl, videoId)
+                            if (tier <= 1) {
+                                markMirrorHostSucceeded(origin)
+                            } else if (tier >= 4) {
+                                markMirrorHostFailed(origin)
+                            }
+                            (tier to idx) to embedUrl
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            if (ranked.isNullOrEmpty()) {
+                return@withContext allCandidates
+            }
+            val verifiedAndOrdered = ranked
+                .sortedWith(compareBy({ it.first.first }, { it.first.second }))
+                .map { it.second }
+            (customPinned + verifiedAndOrdered + allCandidates).distinct()
+        }
+
+        private fun probeSingleEmbedMirror(
+            client: OkHttpClient,
+            origin: String,
+            embedUrl: String,
+            videoId: String
+        ): Int {
+            return runCatching {
+                val req = Request.Builder()
+                    .url(embedUrl)
+                    .header("User-Agent", MOBILE_USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .build()
+                val htmlLower = client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching 5
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (!contentType.contains("html")) return@runCatching 4
+                    resp.body?.string()?.take(32_000)?.lowercase().orEmpty()
+                }
+                if (htmlLower.isBlank()) return@runCatching 5
+                val blockedMarkers = listOf(
+                    "making sure you",
+                    "not a bot",
+                    "why am i seeing this",
+                    "verify you are human",
+                    "checking your browser",
+                    "just a moment",
+                    "cf-browser-verification",
+                    "anubis",
+                    "bad gateway",
+                    "502 bad gateway",
+                    "503 service",
+                    "error 500",
+                    "error 403",
+                    "this video is not available",
+                    "could not extract"
+                )
+                if (blockedMarkers.any { htmlLower.contains(it) }) {
+                    return@runCatching 5
+                }
+
+                val isInvidious = embedUrl.contains("local=true", ignoreCase = true) ||
+                    htmlLower.contains("videojs") ||
+                    htmlLower.contains("latest_version")
+                if (isInvidious) {
+                    val hasPlayer = htmlLower.contains("<video") ||
+                        htmlLower.contains("video-js") ||
+                        htmlLower.contains("latest_version")
+                    if (!hasPlayer) return@runCatching 4
+                    val streamOk = verifyStreamReachable(
+                        client,
+                        "$origin/latest_version?id=$videoId&itag=18&local=true"
+                    )
+                    return@runCatching if (streamOk) 0 else 4
+                }
+
+                if (htmlLower.contains("<div id=\"app\"") || htmlLower.contains("<video") || htmlLower.contains("piped")) {
+                    1
+                } else {
+                    2
+                }
+            }.getOrDefault(5)
+        }
+
+        internal fun extractOrigin(rawUrl: String): String? {
+            val trimmed = rawUrl.trim().trimEnd('/')
+            if (trimmed.isBlank()) return null
+            return runCatching {
+                val uri = java.net.URI(trimmed)
+                val scheme = uri.scheme?.lowercase() ?: return@runCatching null
+                val host = uri.host?.lowercase() ?: return@runCatching null
+                val portPart = if (uri.port > 0) ":${uri.port}" else ""
+                "$scheme://$host$portPart"
+            }.getOrNull()
+        }
+
+        fun markMirrorHostSucceeded(urlOrHost: String) {
+            val origin = extractOrigin(urlOrHost) ?: return
+            failedMirrorCooldowns.remove(origin)
+            rotatedDeprioritizedOrigins.remove(origin)
+            workingMirrorHosts.removeAll { it.equals(origin, ignoreCase = true) }
+            workingMirrorHosts.add(0, origin)
+            while (workingMirrorHosts.size > 12) {
+                workingMirrorHosts.removeAt(workingMirrorHosts.lastIndex)
+            }
+        }
+
+        fun markMirrorHostFailed(urlOrHost: String) {
+            val origin = extractOrigin(urlOrHost) ?: return
+            workingMirrorHosts.removeAll { it.equals(origin, ignoreCase = true) }
+            failedMirrorCooldowns[origin] = System.currentTimeMillis()
+        }
+
+        fun isHostInCooldown(origin: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            val failedAt = failedMirrorCooldowns[origin] ?: return false
+            if (nowMs - failedAt > MIRROR_FAILURE_COOLDOWN_MS) {
+                failedMirrorCooldowns.remove(origin)
+                return false
+            }
+            return true
+        }
+
+        fun buildMirrorEmbedUrls(videoId: String): List<String> {
+            val nowMs = System.currentTimeMillis()
+            val custom = customMirrorHost?.takeIf { it.isNotBlank() }
+            val customList = if (custom != null) {
+                listOf("$custom/embed/$videoId?autoplay=1&local=true", "$custom/embed/$videoId?autoplay=1")
+            } else {
+                emptyList()
+            }
+
+            val allPipedFrontends = allPipedFrontendOrigins()
+            val pipedFrontendSet = allPipedFrontends.toHashSet()
+            val allInvidiousFrontends = allInvidiousEmbedOrigins()
+            val allAltFrontends = allAltFrontendOrigins()
+            val altSet = allAltFrontends.toHashSet()
+
+            fun embedUrlForHost(origin: String): String {
+                val isPipedOrAlt = origin in pipedFrontendSet ||
+                    origin in altSet ||
+                    origin.contains("piped", ignoreCase = true)
+                return if (isPipedOrAlt) {
+                    "$origin/embed/$videoId?autoplay=1"
+                } else {
+                    "$origin/embed/$videoId?autoplay=1&local=true"
+                }
+            }
+
+            val prioritizedWorking = workingMirrorHosts
+                .filter { !isHostInCooldown(it, nowMs) && it !in rotatedDeprioritizedOrigins }
+                .map(::embedUrlForHost)
+
+            val freshInvidious = allInvidiousFrontends
+                .filter { !isHostInCooldown(it, nowMs) && it !in rotatedDeprioritizedOrigins }
+                .map(::embedUrlForHost)
+
+            val freshPiped = allPipedFrontends
+                .filter { !isHostInCooldown(it, nowMs) && it !in rotatedDeprioritizedOrigins }
+                .map(::embedUrlForHost)
+
+            val freshAlt = allAltFrontends
+                .filter { !isHostInCooldown(it, nowMs) && it !in rotatedDeprioritizedOrigins }
+                .map(::embedUrlForHost)
+
+            val rotatedLater = (allInvidiousFrontends + allPipedFrontends + allAltFrontends)
+                .filter { it in rotatedDeprioritizedOrigins && !isHostInCooldown(it, nowMs) }
+                .map(::embedUrlForHost)
+
+            val cooldownFallbacks = (allInvidiousFrontends + allPipedFrontends + allAltFrontends)
+                .filter { isHostInCooldown(it, nowMs) }
+                .map(::embedUrlForHost)
+
+            return (customList + prioritizedWorking + freshInvidious + freshPiped + freshAlt + rotatedLater + cooldownFallbacks).distinct()
+        }
     }
 }

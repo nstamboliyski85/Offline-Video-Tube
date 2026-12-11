@@ -87,6 +87,10 @@ data class UserSettings(
     val virtualizerStrength: Int = 0,
     val crossfadeSeconds: Int = 0,
     val loudnessNormalizationEnabled: Boolean = false,
+    val maxCacheSizeGb: Int = 10,
+    val cacheAutoCleanupDays: Int = 0,
+    val removeFromCacheAfterDownload: Boolean = true,
+    val customMirrorUrl: String = "",
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -117,6 +121,10 @@ class UserPreferencesRepository(private val context: Context) {
         val VIRTUALIZER = intPreferencesKey("virtualizer_strength")
         val CROSSFADE_SECONDS = intPreferencesKey("crossfade_seconds")
         val LOUDNESS_NORMALIZATION = booleanPreferencesKey("loudness_normalization_enabled")
+        val MAX_CACHE_SIZE_GB = intPreferencesKey("max_cache_size_gb")
+        val CACHE_AUTO_CLEANUP_DAYS = intPreferencesKey("cache_auto_cleanup_days")
+        val REMOVE_FROM_CACHE_AFTER_DOWNLOAD = booleanPreferencesKey("remove_from_cache_after_download")
+        val CUSTOM_MIRROR_URL = stringPreferencesKey("custom_mirror_url")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -168,6 +176,10 @@ class UserPreferencesRepository(private val context: Context) {
             virtualizerStrength = prefs[Keys.VIRTUALIZER] ?: 0,
             crossfadeSeconds = (prefs[Keys.CROSSFADE_SECONDS] ?: 0).coerceIn(0, 8),
             loudnessNormalizationEnabled = prefs[Keys.LOUDNESS_NORMALIZATION] ?: false,
+            maxCacheSizeGb = (prefs[Keys.MAX_CACHE_SIZE_GB] ?: 10).coerceAtLeast(0),
+            cacheAutoCleanupDays = (prefs[Keys.CACHE_AUTO_CLEANUP_DAYS] ?: 0).coerceAtLeast(0),
+            removeFromCacheAfterDownload = prefs[Keys.REMOVE_FROM_CACHE_AFTER_DOWNLOAD] ?: true,
+            customMirrorUrl = prefs[Keys.CUSTOM_MIRROR_URL] ?: "",
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -259,6 +271,29 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setLoudnessNormalizationEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.LOUDNESS_NORMALIZATION] = enabled }
+    }
+
+    suspend fun setMaxCacheSizeGb(gb: Int) {
+        context.dataStore.edit { it[Keys.MAX_CACHE_SIZE_GB] = gb.coerceAtLeast(0) }
+    }
+
+    suspend fun setCacheAutoCleanupDays(days: Int) {
+        context.dataStore.edit { it[Keys.CACHE_AUTO_CLEANUP_DAYS] = days.coerceAtLeast(0) }
+    }
+
+    suspend fun setRemoveFromCacheAfterDownload(remove: Boolean) {
+        context.dataStore.edit { it[Keys.REMOVE_FROM_CACHE_AFTER_DOWNLOAD] = remove }
+    }
+
+    suspend fun setCustomMirrorUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        context.dataStore.edit { prefs ->
+            if (cleaned.isBlank()) {
+                prefs.remove(Keys.CUSTOM_MIRROR_URL)
+            } else {
+                prefs[Keys.CUSTOM_MIRROR_URL] = cleaned
+            }
+        }
     }
 
     suspend fun addRecentSearch(query: String) {

@@ -919,4 +919,122 @@ class ExampleUnitTest {
         assertTrue(com.example.ui.Mp3CutDestination.entries.contains(com.example.ui.Mp3CutDestination.RINGTONES))
         assertTrue(com.example.ui.Mp3CutDestination.entries.contains(com.example.ui.Mp3CutDestination.ALARMS))
     }
+
+    @Test
+    fun sanitizeCapturedStreamUrl_acceptsProxyMirrorStreamsAndRejectsHlsOrVideoOnly() {
+        val invidiousLocal = "https://inv.nadeko.net/latest_version?id=dQw4w9WgXcQ&itag=18&local=true"
+        assertEquals(invidiousLocal, sanitizeCapturedStreamUrl(invidiousLocal))
+
+        val pipedProxy = "https://pipedproxy.kavin.rocks/videoplayback?id=abc&itag=18&host=rr1.googlevideo.com"
+        assertEquals(pipedProxy, sanitizeCapturedStreamUrl(pipedProxy))
+
+        val cobaltTunnel = "https://cobalt-api.kwiatekmiki.com/tunnel?id=xyz&exp=12345&sig=abc"
+        assertEquals(cobaltTunnel, sanitizeCapturedStreamUrl(cobaltTunnel))
+
+        assertNull(sanitizeCapturedStreamUrl("https://pipedproxy.kavin.rocks/videoplayback?itag=137&videoonly=true"))
+        assertNull(sanitizeCapturedStreamUrl("https://inv.nadeko.net/api/manifest/hls_playlist/index.m3u8"))
+    }
+
+    @Test
+    fun resolveStreamMediaExtension_identifiesM4aOpusAndMp4AudioFallbacks() {
+        assertEquals(
+            "m4a",
+            com.example.data.media.resolveStreamMediaExtension(
+                "https://rr1---sn.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4",
+                isAudioHint = true
+            )
+        )
+        assertEquals(
+            "opus",
+            com.example.data.media.resolveStreamMediaExtension(
+                "https://rr1---sn.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm",
+                isAudioHint = true
+            )
+        )
+        assertEquals(
+            "m4a",
+            com.example.data.media.resolveStreamMediaExtension(
+                "https://cobalt-api.example.com/tunnel?id=123",
+                isAudioHint = true
+            )
+        )
+    }
+
+    @Test
+    fun buildMirrorEmbedUrls_prioritizesCustomMirrorHost() {
+        val previous = YouTubeFeedService.customMirrorHost
+        try {
+            val service = YouTubeFeedService()
+            service.setCustomMirrorUrl("https://my-private-mirror.example.com/")
+            val urls = YouTubeFeedService.buildMirrorEmbedUrls("dQw4w9WgXcQ")
+            assertTrue(urls.isNotEmpty())
+            assertTrue(urls.first().startsWith("https://my-private-mirror.example.com/embed/dQw4w9WgXcQ"))
+        } finally {
+            YouTubeFeedService.customMirrorHost = previous
+        }
+    }
+
+    @Test
+    fun buildMirrorEmbedUrls_promotesWorkingMirrorsAndDemotesFailedMirrors() {
+        val previous = YouTubeFeedService.customMirrorHost
+        try {
+            YouTubeFeedService.customMirrorHost = null
+            val sampleVideoId = "dQw4w9WgXcQ"
+            val initial = YouTubeFeedService.buildMirrorEmbedUrls(sampleVideoId)
+            assertTrue(initial.size >= 3)
+            val firstOrigin = YouTubeFeedService.extractOrigin(initial.first())!!
+            val targetPromotedOrigin = YouTubeFeedService.extractOrigin(initial.last())!!
+
+            YouTubeFeedService.markMirrorHostFailed(firstOrigin)
+            YouTubeFeedService.markMirrorHostSucceeded(targetPromotedOrigin)
+
+            val reordered = YouTubeFeedService.buildMirrorEmbedUrls(sampleVideoId)
+            assertTrue(reordered.first().startsWith(targetPromotedOrigin))
+            assertTrue(reordered.indexOfFirst { it.startsWith(firstOrigin) } > reordered.indexOfFirst { it.startsWith(targetPromotedOrigin) })
+        } finally {
+            YouTubeFeedService.customMirrorHost = previous
+        }
+    }
+
+    @Test
+    fun rotateToOtherMirrors_movesTriedMirrorsBehindFreshCandidates() {
+        val previous = YouTubeFeedService.customMirrorHost
+        try {
+            YouTubeFeedService.customMirrorHost = null
+            val videoId = "dQw4w9WgXcQ"
+            val initial = YouTubeFeedService.buildMirrorEmbedUrls(videoId)
+            assertTrue(initial.size >= 4)
+            val firstTwo = initial.take(2)
+            val firstOrigin = YouTubeFeedService.extractOrigin(firstTwo[0])!!
+
+            YouTubeFeedService.rotateToOtherMirrors(firstTwo)
+            val rotated = YouTubeFeedService.buildMirrorEmbedUrls(videoId)
+            assertFalse(rotated.first().startsWith(firstOrigin))
+
+            val snapshot = YouTubeFeedService.getMirrorDirectorySnapshot(videoId)
+            assertTrue(snapshot.invidiousCount > 0)
+            assertTrue(snapshot.pipedCount > 0)
+            assertTrue(snapshot.entries.any { it.origin == firstOrigin && it.isRotatedOut })
+        } finally {
+            YouTubeFeedService.customMirrorHost = previous
+        }
+    }
+
+    @Test
+    fun themePreference_containsVibrantDarkAndLightThemesWithUniqueNames() {
+        val entries = com.example.ui.theme.ThemePreference.entries
+        assertEquals(18, entries.size)
+        assertTrue(entries.all { it.displayName.isNotBlank() })
+        assertEquals(entries.size, entries.map { it.displayName }.distinct().size)
+
+        // Preserve original enum names for stored preferences and backup restore
+        val legacyNames = listOf("SYSTEM", "DARK", "LIGHT", "CYBERPUNK", "EMERALD", "SUNSET", "MIDNIGHT")
+        legacyNames.forEach { name ->
+            assertEquals(name, com.example.ui.theme.ThemePreference.valueOf(name).name)
+        }
+
+        // Verify both dark and light colorful palettes exist
+        assertTrue(entries.count { it.isDark } >= 10)
+        assertTrue(entries.count { !it.isDark } >= 5)
+    }
 }

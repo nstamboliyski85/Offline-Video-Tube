@@ -25,8 +25,11 @@ import com.example.data.media.Mp3Id3TagHelper
 import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
+import com.example.data.media.StorageUsageBreakdown
 import com.example.data.media.SystemToneType
+import com.example.data.media.computeStorageUsageBreakdown
 import com.example.data.media.isAudioMediaExtension
+import com.example.data.media.maxCacheBytesForGb
 import com.example.data.media.resolveStreamMediaExtension
 import com.example.data.media.resolveUniqueLocalFile
 import com.example.data.media.sanitizeMediaFileName
@@ -39,6 +42,7 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.MirrorDirectorySnapshot
 import com.example.data.remote.WebViewStreamExtractor
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
@@ -76,7 +80,16 @@ data class CachedClipUiItem(
     val clip: YouTubeFeedClip,
     val savedEntity: MediaItemEntity?,
     val cacheStatus: CachedClipStatus,
-    val cacheJob: ClipCacheJob? = null
+    val cacheJob: ClipCacheJob? = null,
+    val isPinned: Boolean = false
+)
+
+data class CacheLimitAlertState(
+    val attemptedClipTitle: String,
+    val usedBytes: Long,
+    val limitBytes: Long,
+    val maxCacheSizeGb: Int,
+    val alreadyOfflineCachedCount: Int
 )
 
 private fun MediaItemEntity.toFeedClip(): YouTubeFeedClip = YouTubeFeedClip(
@@ -200,6 +213,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         onNotify = { message -> _snackbarEvents.tryEmit(message) },
         getAudioQualityKbps = { userSettings.value.audioQualityKbps },
+        getMaxCacheSizeGb = { userSettings.value.maxCacheSizeGb },
+        getRemoveFromCacheAfterDownload = { userSettings.value.removeFromCacheAfterDownload },
+        onCacheLimitReached = { title, usedBytes, limitBytes ->
+            triggerCacheLimitAlert(title, usedBytes, limitBytes)
+        },
         maxConcurrent = 3
     )
 
@@ -245,6 +263,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cachedSearchQuery = MutableStateFlow("")
     val cachedSearchQuery: StateFlow<String> = _cachedSearchQuery.asStateFlow()
 
+    private val _mirrorDirectorySnapshot = MutableStateFlow(YouTubeFeedService.getMirrorDirectorySnapshot())
+    val mirrorDirectorySnapshot: StateFlow<MirrorDirectorySnapshot> = _mirrorDirectorySnapshot.asStateFlow()
+
+    private val _isRefreshingMirrors = MutableStateFlow(false)
+    val isRefreshingMirrors: StateFlow<Boolean> = _isRefreshingMirrors.asStateFlow()
+
     val cachedClips: StateFlow<List<CachedClipUiItem>> = combine(
         AppCache.cacheUpdates,
         allMedia,
@@ -278,18 +302,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clip = clip,
                     savedEntity = saved,
                     cacheStatus = status,
-                    cacheJob = job
+                    cacheJob = job,
+                    isPinned = AppCache.isClipPinned(appContext, clip.id)
                 )
             } else {
                 null
             }
         }.sortedWith(
             compareByDescending<CachedClipUiItem> { it.cacheJob?.isActive == true }
+                .thenByDescending { it.isPinned }
                 .thenByDescending { it.cacheStatus.isFullyCached }
                 .thenByDescending { it.savedEntity?.isOfflineVideoAvailable == true }
                 .thenByDescending { it.cacheStatus.cachedBytes }
         )
     }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val storageUsageBreakdown: StateFlow<StorageUsageBreakdown> = combine(
+        allMedia,
+        AppCache.cacheUpdates,
+        userSettings
+    ) { mediaList, _, settings ->
+        val appContext = getApplication<Application>()
+        var videosBytes = 0L
+        var audioBytes = 0L
+        mediaList.forEach { item ->
+            item.localVideoPath
+                ?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 0L }
+                ?.let { videosBytes += it.length() }
+            item.localAudioPath
+                ?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 0L }
+                ?.let { audioBytes += it.length() }
+        }
+        val cacheBytes = AppCache.getTotalCacheBytes(appContext)
+        computeStorageUsageBreakdown(
+            offlineVideosBytes = videosBytes,
+            offlineAudioBytes = audioBytes,
+            cacheBytes = cacheBytes,
+            maxCacheSizeGb = settings.maxCacheSizeGb
+        )
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StorageUsageBreakdown())
 
     private val _watchBatchMode = MutableStateFlow(false)
     val watchBatchMode: StateFlow<Boolean> = _watchBatchMode.asStateFlow()
@@ -360,6 +413,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingRestoredClipsToDownload = MutableStateFlow<List<YouTubeFeedClip>>(emptyList())
     val pendingRestoredClipsToDownload: StateFlow<List<YouTubeFeedClip>> = _pendingRestoredClipsToDownload.asStateFlow()
 
+    private val _cacheLimitAlert = MutableStateFlow<CacheLimitAlertState?>(null)
+    val cacheLimitAlert: StateFlow<CacheLimitAlertState?> = _cacheLimitAlert.asStateFlow()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -404,7 +460,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             userSettings.collect { settings ->
                 playbackController.setCrossfadeSeconds(settings.crossfadeSeconds)
+                feedService.setCustomMirrorUrl(settings.customMirrorUrl)
                 _watchState.update { it.copy(recentSearches = settings.recentSearches) }
+                if (settings.cacheAutoCleanupDays > 0) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        AppCache.pruneExpiredUnpinnedCache(getApplication(), settings.cacheAutoCleanupDays)
+                    }
+                }
                 if (_watchState.value.activeClip == null) {
                     val defaultClip = resolveDefaultActiveClip(settings.lastSearchedClip)
                     if (defaultClip != null) {
@@ -1042,11 +1104,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedWatchBatchIds.value = emptySet()
     }
 
+    private fun triggerCacheLimitAlert(
+        attemptedTitle: String,
+        usedBytes: Long = AppCache.getTotalCacheBytes(getApplication()),
+        limitBytes: Long = maxCacheBytesForGb(userSettings.value.maxCacheSizeGb)
+    ) {
+        val alreadyOfflineCount = cachedClips.value.count {
+            it.savedEntity?.isOfflineVideoAvailable == true
+        }
+        _cacheLimitAlert.value = CacheLimitAlertState(
+            attemptedClipTitle = attemptedTitle,
+            usedBytes = usedBytes,
+            limitBytes = limitBytes,
+            maxCacheSizeGb = userSettings.value.maxCacheSizeGb,
+            alreadyOfflineCachedCount = alreadyOfflineCount
+        )
+    }
+
+    fun dismissCacheLimitAlert() {
+        _cacheLimitAlert.value = null
+    }
+
+    private fun isClipAlreadyOffline(clip: YouTubeFeedClip): Boolean {
+        val saved = allMedia.value.firstOrNull { it.id == clip.id } ?: return false
+        val fileOk = saved.localVideoPath?.let(::File)?.let { it.exists() && it.length() > 0L } == true
+        return saved.isOfflineVideoAvailable && fileOk
+    }
+
     fun cacheClip(
         clip: YouTubeFeedClip,
         autoSaveToStorage: Boolean = true,
         autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload
     ) {
+        val appContext = getApplication<Application>()
+        if (isClipAlreadyOffline(clip)) {
+            if (autoExtractAudio) {
+                val saved = allMedia.value.firstOrNull { it.id == clip.id }
+                if (saved != null && !saved.isOfflineAudioAvailable) {
+                    extractAudioFromItem(saved)
+                    return
+                }
+            }
+            _snackbarEvents.tryEmit("\"${clip.title}\" is already available offline — no need to cache or download again")
+            return
+        }
+
+        val currentStatus = AppCache.getClipCacheStatus(
+            context = appContext,
+            clipId = clip.id,
+            directStreamUrl = clip.directStreamUrl,
+            youtubeVideoId = clip.youtubeVideoId
+        )
+        val maxGb = userSettings.value.maxCacheSizeGb
+        if (!currentStatus.isFullyCached && AppCache.isCacheLimitReached(appContext, maxGb)) {
+            triggerCacheLimitAlert(clip.title)
+            return
+        }
+
         val started = batchCacheManager.enqueueClips(
             clips = listOf(clip),
             autoSaveToStorage = autoSaveToStorage,
@@ -1063,8 +1177,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload
     ) {
         if (clips.isEmpty()) return
+        val appContext = getApplication<Application>()
+        val pendingClips = clips.filterNot { clip ->
+            isClipAlreadyOffline(clip) && (!autoExtractAudio || allMedia.value.firstOrNull { it.id == clip.id }?.isOfflineAudioAvailable == true)
+        }
+        val skippedOfflineCount = clips.size - pendingClips.size
+        if (pendingClips.isEmpty()) {
+            _selectedWatchBatchIds.value = emptySet()
+            _watchBatchMode.value = false
+            _snackbarEvents.tryEmit("All selected clips are already available offline")
+            return
+        }
+
+        val maxGb = userSettings.value.maxCacheSizeGb
+        if (AppCache.isCacheLimitReached(appContext, maxGb)) {
+            triggerCacheLimitAlert(pendingClips.first().title)
+            return
+        }
+
         val started = batchCacheManager.enqueueClips(
-            clips = clips,
+            clips = pendingClips,
             autoSaveToStorage = autoSaveToStorage,
             autoExtractAudio = autoExtractAudio
         )
@@ -1076,7 +1208,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoSaveToStorage -> " (auto-save to storage)"
                 else -> ""
             }
-            _snackbarEvents.tryEmit("Simultaneous caching started for $started clips$suffix")
+            val skippedSuffix = if (skippedOfflineCount > 0) " • skipped $skippedOfflineCount already offline" else ""
+            _snackbarEvents.tryEmit("Simultaneous caching started for $started clips$suffix$skippedSuffix")
         } else {
             _snackbarEvents.tryEmit("Selected clips are already caching")
         }
@@ -1294,6 +1427,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         extractAudioFromItem(updated)
                     }
                 }
+
+                if (userSettings.value.removeFromCacheAfterDownload) {
+                    AppCache.removeClipFromCache(
+                        context = context,
+                        clipId = clip.id,
+                        directStreamUrl = streamHint,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
+                }
             } else {
                 _snackbarEvents.tryEmit("Could not export cached media. Re-cache the clip and try again.")
             }
@@ -1319,6 +1461,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun togglePinCachedClip(clip: YouTubeFeedClip) {
+        val appContext = getApplication<Application>()
+        val nextPinned = !AppCache.isClipPinned(appContext, clip.id)
+        AppCache.setClipPinned(appContext, clip.id, nextPinned)
+        _snackbarEvents.tryEmit(
+            if (nextPinned) "Pinned \"${clip.title}\" — protected from auto-cleanup"
+            else "Unpinned \"${clip.title}\""
+        )
+    }
+
+    fun removeAlreadyOfflineFromCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val appContext = getApplication<Application>()
+            val offlineItems = repository.getAllMediaSnapshot().filter { item ->
+                item.isOfflineVideoAvailable &&
+                    item.localVideoPath?.let(::File)?.let { it.exists() && it.length() > 0L } == true
+            }
+            var removed = 0
+            offlineItems.forEach { item ->
+                val status = AppCache.getClipCacheStatus(
+                    context = appContext,
+                    clipId = item.id,
+                    directStreamUrl = item.directStreamUrl,
+                    youtubeVideoId = item.youtubeVideoId
+                )
+                if (status.isInCache) {
+                    AppCache.removeClipFromCache(
+                        context = appContext,
+                        clipId = item.id,
+                        directStreamUrl = item.directStreamUrl,
+                        youtubeVideoId = item.youtubeVideoId
+                    )
+                    removed++
+                }
+            }
+            _cacheLimitAlert.value = null
+            _snackbarEvents.tryEmit(
+                if (removed > 0) "Cleaned $removed already-saved clip${if (removed == 1) "" else "s"} from cache"
+                else "No duplicate offline clips found in cache"
+            )
+        }
+    }
+
     fun removeClipFromCache(clip: YouTubeFeedClip) {
         viewModelScope.launch(Dispatchers.IO) {
             batchCacheManager.cancelClip(clip.id)
@@ -1339,6 +1524,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             batchCacheManager.cancelAllActive()
             batchCacheManager.clearFinishedJobs()
             AppCache.clearAllCache(getApplication<Application>())
+            _cacheLimitAlert.value = null
             _snackbarEvents.tryEmit("Cleared stream cache")
         }
     }
@@ -1528,6 +1714,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onFailure { err ->
                     _snackbarEvents.tryEmit("Import failed: ${err.localizedMessage}")
                 }
+        }
+    }
+
+    fun importLocalMediaList(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importLocalMedia(uris.first())
+            return
+        }
+        viewModelScope.launch {
+            var importedCount = 0
+            var failedCount = 0
+            uris.forEach { uri ->
+                runCatching { repository.importLocalMediaUri(uri) }
+                    .onSuccess { importedCount++ }
+                    .onFailure { failedCount++ }
+            }
+            val msg = buildString {
+                append("Imported $importedCount device file${if (importedCount == 1) "" else "s"} to Library")
+                if (failedCount > 0) append(" ($failedCount skipped)")
+            }
+            _snackbarEvents.tryEmit(msg)
         }
     }
 
@@ -2372,11 +2580,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Theme & Settings
     fun cycleThemePreference() {
         viewModelScope.launch {
-            val next = when (userSettings.value.themePreference) {
-                ThemePreference.SYSTEM -> ThemePreference.DARK
-                ThemePreference.DARK -> ThemePreference.LIGHT
-                ThemePreference.LIGHT -> ThemePreference.SYSTEM
-            }
+            val entries = ThemePreference.entries
+            val currentIdx = entries.indexOf(userSettings.value.themePreference).coerceAtLeast(0)
+            val next = entries[(currentIdx + 1) % entries.size]
             prefsRepository.setThemePreference(next)
         }
     }
@@ -2431,6 +2637,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setLoudnessNormalizationEnabled(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setLoudnessNormalizationEnabled(enabled) }
+    }
+
+    fun setMaxCacheSizeGb(gb: Int) {
+        viewModelScope.launch {
+            prefsRepository.setMaxCacheSizeGb(gb)
+            _snackbarEvents.tryEmit(
+                if (gb <= 0) "Cache limit set to Unlimited"
+                else "Max cache limit set to $gb GB"
+            )
+        }
+    }
+
+    fun setCacheAutoCleanupDays(days: Int) {
+        viewModelScope.launch {
+            prefsRepository.setCacheAutoCleanupDays(days)
+            if (days > 0) {
+                val removed = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    AppCache.pruneExpiredUnpinnedCache(getApplication(), days)
+                }
+                if (removed > 0) {
+                    _snackbarEvents.tryEmit("Auto-cleaned $removed unpinned cached stream${if (removed == 1) "" else "s"} older than $days days")
+                } else {
+                    _snackbarEvents.tryEmit("Auto-cleanup enabled for unpinned cache older than $days days")
+                }
+            }
+        }
+    }
+
+    fun setRemoveFromCacheAfterDownload(enabled: Boolean) {
+        viewModelScope.launch { prefsRepository.setRemoveFromCacheAfterDownload(enabled) }
+    }
+
+    fun setCustomMirrorUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        if (cleaned.isNotBlank() &&
+            !cleaned.startsWith("http://", ignoreCase = true) &&
+            !cleaned.startsWith("https://", ignoreCase = true)
+        ) {
+            _snackbarEvents.tryEmit("Enter a valid http:// or https:// mirror URL")
+            return
+        }
+        viewModelScope.launch {
+            prefsRepository.setCustomMirrorUrl(cleaned)
+            feedService.setCustomMirrorUrl(cleaned)
+            _mirrorDirectorySnapshot.value = YouTubeFeedService.getMirrorDirectorySnapshot(
+                _watchState.value.activeClip?.youtubeVideoId
+            )
+            _snackbarEvents.tryEmit(
+                if (cleaned.isBlank()) "Cleared custom mirror server"
+                else "Custom mirror updated: $cleaned"
+            )
+            val active = _watchState.value.activeClip
+            if (active != null && !active.youtubeVideoId.isNullOrBlank() &&
+                _watchState.value.activeStreamBlockReason != null
+            ) {
+                _watchState.update {
+                    it.copy(
+                        activeStreamBlockReason = null,
+                        activeStreamRequiresSignIn = false,
+                        isResolvingActiveStream = true
+                    )
+                }
+                resolveActiveYouTubeStream(active)
+            }
+        }
+    }
+
+    fun refreshMirrorDirectory(rotateOthers: Boolean = true) {
+        if (_isRefreshingMirrors.value) return
+        viewModelScope.launch {
+            _isRefreshingMirrors.value = true
+            val activeVid = _watchState.value.activeClip?.youtubeVideoId
+            val snapshot = runCatching {
+                YouTubeFeedService.forceRefreshMirrorDirectory(
+                    clearCooldowns = true,
+                    rotateOthers = rotateOthers,
+                    videoId = activeVid
+                )
+            }.getOrNull()
+            _isRefreshingMirrors.value = false
+            if (snapshot != null) {
+                _mirrorDirectorySnapshot.value = snapshot
+                _snackbarEvents.tryEmit(
+                    "Refreshed mirrors: ${snapshot.invidiousCount} Invidious, ${snapshot.pipedCount} Piped, ${snapshot.cobaltCount} Cobalt"
+                )
+                val active = _watchState.value.activeClip
+                if (active != null && !active.youtubeVideoId.isNullOrBlank() &&
+                    _watchState.value.activeStreamBlockReason != null
+                ) {
+                    _watchState.update {
+                        it.copy(
+                            activeStreamBlockReason = null,
+                            activeStreamRequiresSignIn = false,
+                            isResolvingActiveStream = true
+                        )
+                    }
+                    resolveActiveYouTubeStream(active)
+                }
+            } else {
+                _snackbarEvents.tryEmit("Could not reach mirror directories right now")
+            }
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
@@ -2649,6 +2957,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             virtualizerStrength = settings.virtualizerStrength,
             crossfadeSeconds = settings.crossfadeSeconds,
             loudnessNormalizationEnabled = settings.loudnessNormalizationEnabled,
+            maxCacheSizeGb = settings.maxCacheSizeGb,
+            cacheAutoCleanupDays = settings.cacheAutoCleanupDays,
+            removeFromCacheAfterDownload = settings.removeFromCacheAfterDownload,
+            customMirrorUrl = settings.customMirrorUrl,
             recentSearches = settings.recentSearches,
             youtubeCookieHeader = cookieHeader,
             clips = clips,
@@ -2717,6 +3029,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefsRepository.setVirtualizerStrength(backup.virtualizerStrength)
                 setCrossfadeSeconds(backup.crossfadeSeconds)
                 setLoudnessNormalizationEnabled(backup.loudnessNormalizationEnabled)
+                prefsRepository.setMaxCacheSizeGb(backup.maxCacheSizeGb)
+                prefsRepository.setCacheAutoCleanupDays(backup.cacheAutoCleanupDays)
+                prefsRepository.setRemoveFromCacheAfterDownload(backup.removeFromCacheAfterDownload)
+                prefsRepository.setCustomMirrorUrl(backup.customMirrorUrl)
+                feedService.setCustomMirrorUrl(backup.customMirrorUrl)
                 backup.recentSearches.reversed().forEach { prefsRepository.addRecentSearch(it) }
 
                 if (!backup.youtubeCookieHeader.isNullOrBlank()) {
@@ -2931,6 +3248,10 @@ data class AppSettingsBackup(
     val virtualizerStrength: Int = 0,
     val crossfadeSeconds: Int = 0,
     val loudnessNormalizationEnabled: Boolean = false,
+    val maxCacheSizeGb: Int = 10,
+    val cacheAutoCleanupDays: Int = 0,
+    val removeFromCacheAfterDownload: Boolean = true,
+    val customMirrorUrl: String = "",
     val recentSearches: List<String>,
     val youtubeCookieHeader: String?,
     val clips: List<MediaClipBackup> = emptyList(),
