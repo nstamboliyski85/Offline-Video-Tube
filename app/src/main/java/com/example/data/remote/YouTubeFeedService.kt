@@ -2666,7 +2666,28 @@ class YouTubeFeedService {
         val fastClients = if (!signedIn) allClients.filter { !it.sendAuth && it.youtubeClientId == null } else emptyList()
         val otherClients = if (!signedIn) allClients.filterNot { !it.sendAuth && it.youtubeClientId == null } else allClients
 
-        // 1. Fast native progressive InnerTube clients (ANDROID_VR, ANDROID, ANDROID_MUSIC, ANDROID_TESTSUITE, etc.)
+        // 1. Public privacy mirrors (Piped / Invidious / Cobalt) first for instant unblocked MP4/Audio
+        fetchPublicMirrorStream(
+            videoId = videoId,
+            preferAudioOnly = preferAudioOnly,
+            allowHls = false,
+            timeoutMs = 7000L
+        )?.let { mirrorRes ->
+            if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
+                val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
+                return@withContext CacheStreamResolutionResult.DirectStream(
+                    url = mirrorRes.url,
+                    isAudioOnly = isAudio,
+                    userAgent = mirrorRes.userAgent,
+                    cookieHeader = null,
+                    sourceLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive",
+                    attemptTrace = trace
+                )
+            }
+        }
+        trace += "Public mirrors: no progressive stream on initial check"
+
+        // 2. Fast native progressive InnerTube clients (ANDROID_VR, ANDROID, ANDROID_MUSIC, ANDROID_TESTSUITE, etc.)
         for (client in fastClients) {
             when (
                 val res = fetchInnerTubeStream(
