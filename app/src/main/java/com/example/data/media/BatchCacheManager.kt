@@ -12,6 +12,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import com.example.data.local.MediaDao
 import com.example.data.local.MediaRepository
+import com.example.data.local.StorageDestination
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
@@ -89,6 +90,7 @@ class BatchCacheManager(
     private val getAudioQualityKbps: () -> Int,
     private val getMaxCacheSizeGb: () -> Int = { 10 },
     private val getRemoveFromCacheAfterDownload: () -> Boolean = { true },
+    private val getDefaultStorageDestination: () -> StorageDestination = { StorageDestination.APP_STORAGE },
     private val onCacheLimitReached: (clipTitle: String, usedBytes: Long, limitBytes: Long) -> Unit = { _, _, _ -> },
     private val maxConcurrent: Int = 3
 ) {
@@ -105,7 +107,8 @@ class BatchCacheManager(
     fun enqueueClips(
         clips: List<YouTubeFeedClip>,
         autoSaveToStorage: Boolean,
-        autoExtractAudio: Boolean
+        autoExtractAudio: Boolean,
+        forceRedownload: Boolean = false
     ): Int {
         val uniqueClips = clips.distinctBy { it.id }
         var scheduledCount = 0
@@ -132,7 +135,8 @@ class BatchCacheManager(
                         runSingleClipPipeline(
                             clip = clip,
                             autoSaveToStorage = autoSaveToStorage || autoExtractAudio,
-                            autoExtractAudio = autoExtractAudio
+                            autoExtractAudio = autoExtractAudio,
+                            forceRedownload = forceRedownload
                         )
                     }
                 } finally {
@@ -176,15 +180,31 @@ class BatchCacheManager(
     private suspend fun runSingleClipPipeline(
         clip: YouTubeFeedClip,
         autoSaveToStorage: Boolean,
-        autoExtractAudio: Boolean
+        autoExtractAudio: Boolean,
+        forceRedownload: Boolean = false
     ) {
         val appContext = context.applicationContext
         try {
             val existing = repository.getMediaById(clip.id)
-            val existingOfflineVideo = existing?.localVideoPath
-                ?.let(::File)
-                ?.takeIf { it.exists() && it.length() > 0L }
-            if (existing?.isOfflineVideoAvailable == true && existingOfflineVideo != null) {
+            val existingOfflineVideo = existing?.localVideoPath?.let(::File)
+            val hasHealthyOfflineVideo = existing?.isOfflineVideoAvailable == true &&
+                isValidLocalMediaFile(
+                    file = existingOfflineVideo,
+                    expectedDurationSeconds = clip.durationSeconds,
+                    isAudioOnly = false
+                )
+
+            if (forceRedownload || (existingOfflineVideo != null && existingOfflineVideo.exists() && !hasHealthyOfflineVideo)) {
+                if (existingOfflineVideo != null && existingOfflineVideo.exists()) {
+                    runCatching { existingOfflineVideo.delete() }
+                }
+                AppCache.removeClipFromCache(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+            } else if (hasHealthyOfflineVideo && existingOfflineVideo != null) {
                 if (autoExtractAudio && !existing.isOfflineAudioAvailable) {
                     extractAudioForItem(clip.id, existing, existingOfflineVideo.absolutePath)
                 }
@@ -209,20 +229,54 @@ class BatchCacheManager(
                 return
             }
 
-            var streamHint = if (!clip.youtubeVideoId.isNullOrBlank()) {
+            var streamHint = if (forceRedownload) {
+                if (!clip.youtubeVideoId.isNullOrBlank()) null else clip.directStreamUrl
+            } else if (!clip.youtubeVideoId.isNullOrBlank()) {
                 AppCache.getRegisteredStreamUrl(appContext, clip.id)
             } else {
                 clip.directStreamUrl ?: existing?.directStreamUrl
             }
-            val initialCacheStatus = AppCache.getClipCacheStatus(
-                context = appContext,
-                clipId = clip.id,
-                directStreamUrl = streamHint,
-                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-            )
+            var initialCacheStatus = if (forceRedownload) {
+                CachedClipStatus(null, 0L, -1L, false, 0)
+            } else {
+                AppCache.getClipCacheStatus(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = streamHint,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+            }
 
             var resolvedAudioFallback = false
-            if (!initialCacheStatus.isFullyCached) {
+            if (initialCacheStatus.isFullyCached) {
+                val cachedExt = resolveStreamMediaExtension(
+                    streamUrl = streamHint,
+                    fallbackSourceUrl = clip.sourceUrl,
+                    isAudioHint = clip.platformName.contains("Audio", ignoreCase = true)
+                )
+                val cachedIsAudio = isAudioMediaExtension(cachedExt)
+                val cachedValidationError = AppCache.validateCachedClip(
+                    context = appContext,
+                    clipId = clip.id,
+                    expectedDurationSeconds = clip.durationSeconds,
+                    isAudioOnly = cachedIsAudio,
+                    directStreamUrl = streamHint,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+                if (cachedValidationError != null) {
+                    AppCache.removeClipFromCache(
+                        context = appContext,
+                        clipId = clip.id,
+                        directStreamUrl = streamHint,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
+                    initialCacheStatus = CachedClipStatus(null, 0L, -1L, false, 0)
+                } else {
+                    resolvedAudioFallback = cachedIsAudio
+                }
+            }
+
+            if (forceRedownload || !initialCacheStatus.isFullyCached) {
                 val maxGb = getMaxCacheSizeGb()
                 if (AppCache.isCacheLimitReached(appContext, maxGb)) {
                     val usedBytes = AppCache.getTotalCacheBytes(appContext)
@@ -244,8 +298,8 @@ class BatchCacheManager(
                 var resolvedStream = resolvePlayableStream(
                     appContext = appContext,
                     clip = clip,
-                    savedDirectUrl = existing?.directStreamUrl,
-                    forceFresh = false
+                    savedDirectUrl = if (forceRedownload) null else existing?.directStreamUrl,
+                    forceFresh = forceRedownload
                 )
                 streamHint = resolvedStream.url
                 resolvedAudioFallback = resolvedStream.isAudioOnly
@@ -265,6 +319,8 @@ class BatchCacheManager(
                     cookieHeader = resolvedStream.cookieHeader
                 )
 
+                var validationError: String? = null
+                var attemptError: Throwable? = null
                 try {
                     writeStreamToSimpleCache(
                         appContext = appContext,
@@ -273,15 +329,39 @@ class BatchCacheManager(
                         userAgent = resolvedStream.userAgent,
                         cookieHeader = resolvedStream.cookieHeader
                     )
+                    validationError = AppCache.validateCachedClip(
+                        context = appContext,
+                        clipId = clip.id,
+                        expectedDurationSeconds = clip.durationSeconds,
+                        isAudioOnly = resolvedAudioFallback,
+                        directStreamUrl = resolvedStream.url,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
                 } catch (firstErr: Throwable) {
-                    if (firstErr is CancellationException || !resolvedStream.fromRegisteredCache) {
-                        throw firstErr
+                    if (firstErr is CancellationException) throw firstErr
+                    attemptError = firstErr
+                }
+
+                if (attemptError != null || validationError != null) {
+                    // Purge any partial/corrupt 27 KB payload and try a completely fresh stream URL once
+                    AppCache.removeClipFromCache(
+                        context = appContext,
+                        clipId = clip.id,
+                        directStreamUrl = resolvedStream.url,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
+                    val canRetryFresh = resolvedStream.fromRegisteredCache || !forceRedownload
+                    if (!canRetryFresh && attemptError != null) {
+                        throw attemptError
                     }
-                    updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING) }
+                    if (validationError != null && forceRedownload) {
+                        throw IllegalStateException(validationError)
+                    }
+                    updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING, progressPercent = 0) }
                     resolvedStream = resolvePlayableStream(
                         appContext = appContext,
                         clip = clip,
-                        savedDirectUrl = existing?.directStreamUrl,
+                        savedDirectUrl = null,
                         forceFresh = true
                     )
                     streamHint = resolvedStream.url
@@ -301,6 +381,23 @@ class BatchCacheManager(
                         userAgent = resolvedStream.userAgent,
                         cookieHeader = resolvedStream.cookieHeader
                     )
+                    val retryValidation = AppCache.validateCachedClip(
+                        context = appContext,
+                        clipId = clip.id,
+                        expectedDurationSeconds = clip.durationSeconds,
+                        isAudioOnly = resolvedAudioFallback,
+                        directStreamUrl = resolvedStream.url,
+                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                    )
+                    if (retryValidation != null) {
+                        AppCache.removeClipFromCache(
+                            context = appContext,
+                            clipId = clip.id,
+                            directStreamUrl = resolvedStream.url,
+                            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                        )
+                        throw IllegalStateException(retryValidation)
+                    }
                 }
                 AppCache.markClipFullyBuffered(appContext, clip.id)
             }
@@ -313,7 +410,8 @@ class BatchCacheManager(
                     appContext = appContext,
                     clip = clip,
                     streamHint = streamHint,
-                    forceAudioOnly = resolvedAudioFallback
+                    forceAudioOnly = resolvedAudioFallback,
+                    forceRedownload = forceRedownload
                 )
                 if (exportedPath.isNullOrBlank()) {
                     throw IllegalStateException("Cached stream could not be exported to offline storage.")
@@ -574,7 +672,8 @@ class BatchCacheManager(
         appContext: Context,
         clip: YouTubeFeedClip,
         streamHint: String?,
-        forceAudioOnly: Boolean = false
+        forceAudioOnly: Boolean = false,
+        forceRedownload: Boolean = false
     ): String? {
         val existing = repository.getMediaById(clip.id)
         val ext = resolveStreamMediaExtension(
@@ -589,8 +688,10 @@ class BatchCacheManager(
         } else {
             existing?.localVideoPath?.let(::File)
         }
-        if (existingFile != null && existingFile.exists() && existingFile.length() > 0L) {
-            return existingFile.absolutePath
+        if (!forceRedownload && isValidLocalMediaFile(existingFile, clip.durationSeconds, isAudioOnly)) {
+            return existingFile!!.absolutePath
+        } else if (existingFile != null && existingFile.exists()) {
+            runCatching { existingFile.delete() }
         }
 
         val targetDir = File(
@@ -609,6 +710,22 @@ class BatchCacheManager(
             return null
         }
 
+        val validationError = validateExportedMediaFile(
+            file = outFile,
+            expectedDurationSeconds = clip.durationSeconds,
+            isAudioOnly = isAudioOnly
+        )
+        if (validationError != null) {
+            runCatching { outFile.delete() }
+            AppCache.removeClipFromCache(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+            throw IllegalStateException(validationError)
+        }
+
         val entity = repository.prepareForDownload(
             clip = clip.copy(directStreamUrl = streamHint ?: clip.directStreamUrl),
             downloadType = if (isAudioOnly) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
@@ -625,10 +742,47 @@ class BatchCacheManager(
             errorMessage = null
         )
         val folderName = if (isAudioOnly) "offline_audio" else "offline_videos"
-        repository.updateSavedLocationLabel(
-            entity.id,
-            "App Offline Storage ($folderName/${outFile.name})"
-        )
+        var savedLocationLabel = "App Offline Storage ($folderName/${outFile.name})"
+
+        when (getDefaultStorageDestination()) {
+            StorageDestination.APP_STORAGE -> Unit
+            StorageDestination.DEVICE_MEDIA -> {
+                if (isAudioOnly) {
+                    MediaExportHelper.exportAudioToDeviceMusic(appContext, outFile.absolutePath, clip.title)
+                        .onSuccess {
+                            savedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                        }
+                        .onFailure { err ->
+                            onNotify("Saved in app storage; Music export failed: ${err.localizedMessage}")
+                        }
+                } else {
+                    MediaExportHelper.exportVideoToDeviceMovies(appContext, outFile.absolutePath, clip.title)
+                        .onSuccess {
+                            savedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                        }
+                        .onFailure { err ->
+                            onNotify("Saved in app storage; Movies export failed: ${err.localizedMessage}")
+                        }
+                }
+            }
+            StorageDestination.DEVICE_DOWNLOADS -> {
+                MediaExportHelper.exportMediaToDeviceDownloads(
+                    context = appContext,
+                    sourcePath = outFile.absolutePath,
+                    displayTitle = clip.title,
+                    isAudio = isAudioOnly
+                )
+                    .onSuccess {
+                        savedLocationLabel = "Downloads/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
+                    }
+                    .onFailure { err ->
+                        onNotify("Saved in app storage; Downloads export failed: ${err.localizedMessage}")
+                    }
+            }
+            StorageDestination.CUSTOM_PICKER -> Unit
+        }
+
+        repository.updateSavedLocationLabel(entity.id, savedLocationLabel)
         if (isAudioOnly) {
             repository.updateAudioExtraction(
                 id = entity.id,

@@ -29,10 +29,12 @@ import com.example.data.media.StorageUsageBreakdown
 import com.example.data.media.SystemToneType
 import com.example.data.media.computeStorageUsageBreakdown
 import com.example.data.media.isAudioMediaExtension
+import com.example.data.media.isValidLocalMediaFile
 import com.example.data.media.maxCacheBytesForGb
 import com.example.data.media.resolveStreamMediaExtension
 import com.example.data.media.resolveUniqueLocalFile
 import com.example.data.media.sanitizeMediaFileName
+import com.example.data.media.validateExportedMediaFile
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
@@ -68,6 +70,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class LibraryFilter {
     ALL,
@@ -215,6 +218,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         getAudioQualityKbps = { userSettings.value.audioQualityKbps },
         getMaxCacheSizeGb = { userSettings.value.maxCacheSizeGb },
         getRemoveFromCacheAfterDownload = { userSettings.value.removeFromCacheAfterDownload },
+        getDefaultStorageDestination = { userSettings.value.defaultStorageDestination },
         onCacheLimitReached = { title, usedBytes, limitBytes ->
             triggerCacheLimitAlert(title, usedBytes, limitBytes)
         },
@@ -1047,14 +1051,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun watchSavedEntity(item: MediaItemEntity) {
-        val videoExists = item.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+        val durCheck = if (item.id.startsWith("local_") || item.id.startsWith("cut_")) 1L else item.durationSeconds
+        val rawVideoFile = item.localVideoPath?.let(::File)
+        val videoExists = isValidLocalMediaFile(rawVideoFile, expectedDurationSeconds = durCheck, isAudioOnly = false)
         if (videoExists) {
             playbackController.playItem(item, audioOnly = false, openFullPlayer = true)
             return
         }
-        val audioExists = item.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+        val audioExists = item.localAudioPath?.let(::File)?.let {
+            isValidLocalMediaFile(it, expectedDurationSeconds = durCheck, isAudioOnly = true)
+        } == true
         if (audioExists) {
             playbackController.playItem(item, audioOnly = true, openFullPlayer = true)
+            return
+        }
+        if (rawVideoFile != null && rawVideoFile.exists()) {
+            _snackbarEvents.tryEmit(
+                "Saved file appears incomplete (${rawVideoFile.length() / 1024} KB). Tap Repeat Download to fix it."
+            )
             return
         }
         val cleanDirectUrl = if (!item.youtubeVideoId.isNullOrBlank()) null else item.directStreamUrl
@@ -1127,8 +1141,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isClipAlreadyOffline(clip: YouTubeFeedClip): Boolean {
         val saved = allMedia.value.firstOrNull { it.id == clip.id } ?: return false
-        val fileOk = saved.localVideoPath?.let(::File)?.let { it.exists() && it.length() > 0L } == true
-        return saved.isOfflineVideoAvailable && fileOk
+        val file = saved.localVideoPath?.let(::File)
+        return saved.isOfflineVideoAvailable &&
+            isValidLocalMediaFile(file, expectedDurationSeconds = clip.durationSeconds, isAudioOnly = false)
+    }
+
+    fun repeatDownloadMediaItem(item: MediaItemEntity) {
+        repeatDownloadClip(item.toFeedClip())
+    }
+
+    fun repeatDownloadClip(clip: YouTubeFeedClip) {
+        if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) {
+            _snackbarEvents.tryEmit("Local/trimmed files cannot be re-downloaded from online.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val appContext = getApplication<Application>()
+            if (playbackController.state.value.currentItem?.id == clip.id) {
+                withContext(Dispatchers.Main) {
+                    playbackController.stopAndClear()
+                }
+            }
+            batchCacheManager.cancelClip(clip.id)
+            val existing = repository.getMediaById(clip.id)
+            existing?.localVideoPath?.let(::File)?.takeIf { it.exists() }?.let {
+                runCatching { it.delete() }
+            }
+            val wasAudioOnlyDownload = existing?.downloadType == DownloadMediaType.AUDIO_ONLY &&
+                existing.localVideoPath.isNullOrBlank()
+            if (wasAudioOnlyDownload) {
+                existing?.localAudioPath?.let(::File)?.takeIf { it.exists() }?.let {
+                    runCatching { it.delete() }
+                }
+            }
+            AppCache.removeClipFromCache(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+
+            val freshClip = clip.copy(
+                directStreamUrl = if (!clip.youtubeVideoId.isNullOrBlank()) null else clip.directStreamUrl
+            )
+            val entity = repository.prepareForDownload(
+                clip = freshClip,
+                downloadType = if (wasAudioOnlyDownload) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
+                scheduledTimeMillis = null
+            )
+            database.mediaDao().updateDownloadProgress(
+                id = entity.id,
+                status = DownloadStatus.QUEUED,
+                progress = 0,
+                downloadedBytes = 0L,
+                totalBytes = 0L,
+                localVideoPath = null,
+                localAudioPath = if (wasAudioOnlyDownload) null else existing?.localAudioPath,
+                errorMessage = null
+            )
+
+            val maxGb = userSettings.value.maxCacheSizeGb
+            if (AppCache.isCacheLimitReached(appContext, maxGb)) {
+                triggerCacheLimitAlert(clip.title)
+                return@launch
+            }
+
+            val started = batchCacheManager.enqueueClips(
+                clips = listOf(freshClip),
+                autoSaveToStorage = true,
+                autoExtractAudio = userSettings.value.autoExtractAudioOnDownload,
+                forceRedownload = true
+            )
+            if (started > 0) {
+                _snackbarEvents.tryEmit("Repeating download for \"${clip.title}\"...")
+            } else {
+                _snackbarEvents.tryEmit("\"${clip.title}\" is already downloading")
+            }
+        }
     }
 
     fun cacheClip(
@@ -1306,13 +1395,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 existing?.localVideoPath?.let(::File)
             }
-            if (existing != null && existingFile != null && existingFile.exists() && existingFile.length() > 0L) {
+            if (existing != null && isValidLocalMediaFile(existingFile, clip.durationSeconds, isAudioOnly)) {
                 if (extractAudioAfter && !isAudioOnly) {
                     extractAudioFromItem(existing)
                 } else {
                     _snackbarEvents.tryEmit("Already downloaded from cache: \"${clip.title}\"")
                 }
                 return@launch
+            } else if (existingFile != null && existingFile.exists()) {
+                runCatching { existingFile.delete() }
             }
 
             val status = AppCache.getClipCacheStatus(
@@ -1331,6 +1422,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            val cacheValidationErr = AppCache.validateCachedClip(
+                context = context,
+                clipId = clip.id,
+                expectedDurationSeconds = clip.durationSeconds,
+                isAudioOnly = isAudioOnly,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+            if (cacheValidationErr != null) {
+                AppCache.removeClipFromCache(
+                    context = context,
+                    clipId = clip.id,
+                    directStreamUrl = streamHint,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+                _snackbarEvents.tryEmit("$cacheValidationErr Cleared broken cache — tap Repeat Download or Cache again.")
+                return@launch
+            }
+
             val targetDir = File(
                 context.filesDir,
                 if (isAudioOnly) "offline_audio" else "offline_videos"
@@ -1344,7 +1454,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
             )
 
-            if (exported && outFile.exists() && outFile.length() > 0L) {
+            val exportValidationErr = if (exported && outFile.exists()) {
+                validateExportedMediaFile(outFile, clip.durationSeconds, isAudioOnly)
+            } else {
+                "Export failed."
+            }
+
+            if (exported && exportValidationErr == null) {
                 val entity = repository.prepareForDownload(
                     clip = clip.copy(directStreamUrl = streamHint ?: clip.directStreamUrl),
                     downloadType = if (isAudioOnly) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,
@@ -1437,7 +1553,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } else {
-                _snackbarEvents.tryEmit("Could not export cached media. Re-cache the clip and try again.")
+                if (outFile.exists()) {
+                    runCatching { outFile.delete() }
+                }
+                AppCache.removeClipFromCache(
+                    context = context,
+                    clipId = clip.id,
+                    directStreamUrl = streamHint,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+                _snackbarEvents.tryEmit(
+                    exportValidationErr?.let { "$it Broken cache cleared — please repeat download." }
+                        ?: "Could not export cached media. Re-cache the clip and try again."
+                )
             }
         }
     }
@@ -1476,7 +1604,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val appContext = getApplication<Application>()
             val offlineItems = repository.getAllMediaSnapshot().filter { item ->
                 item.isOfflineVideoAvailable &&
-                    item.localVideoPath?.let(::File)?.let { it.exists() && it.length() > 0L } == true
+                    isValidLocalMediaFile(
+                        file = item.localVideoPath?.let(::File),
+                        expectedDurationSeconds = item.durationSeconds,
+                        isAudioOnly = false
+                    )
             }
             var removed = 0
             offlineItems.forEach { item ->

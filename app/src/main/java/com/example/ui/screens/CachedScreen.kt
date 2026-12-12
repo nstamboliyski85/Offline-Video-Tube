@@ -77,8 +77,10 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Storage
 import com.example.data.media.StorageUsageBreakdown
+import com.example.data.media.isValidLocalMediaFile
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
+import java.io.File
 
 @Composable
 fun CachedScreen(
@@ -101,6 +103,7 @@ fun CachedScreen(
     storageUsageBreakdown: StorageUsageBreakdown = StorageUsageBreakdown(),
     onTogglePin: (YouTubeFeedClip) -> Unit = {},
     onCleanOfflineDuplicates: () -> Unit = {},
+    onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -359,6 +362,9 @@ fun CachedScreen(
                         },
                         onTogglePin = {
                             onTogglePin(item.clip)
+                        },
+                        onRepeatDownload = {
+                            onRepeatDownload(item.clip)
                         }
                     )
                 }
@@ -410,7 +416,8 @@ private fun CachedClipCard(
     onExportVideoToMovies: () -> Unit,
     onPlayNext: () -> Unit = {},
     onAddToQueue: () -> Unit = {},
-    onTogglePin: () -> Unit = {}
+    onTogglePin: () -> Unit = {},
+    onRepeatDownload: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
     var queueMenuExpanded by remember { mutableStateOf(false) }
@@ -420,8 +427,15 @@ private fun CachedClipCard(
     val job = item.cacheJob
     val isJobActive = job?.isActive == true
     val isJobFailed = job?.state == CacheJobState.FAILED
-    val isDownloadedFromCache = saved?.isOfflineVideoAvailable == true
+    val localVideoFile = remember(saved?.id, saved?.localVideoPath) {
+        saved?.localVideoPath?.let(::File)
+    }
+    val durCheck = if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) 1L else clip.durationSeconds
+    val isDownloadedFromCache = saved?.isOfflineVideoAvailable == true &&
+        isValidLocalMediaFile(localVideoFile, expectedDurationSeconds = durCheck, isAudioOnly = false)
+    val isDownloadedBroken = saved?.isOfflineVideoAvailable == true && !isDownloadedFromCache
     val isAudioAvailable = saved?.isOfflineAudioAvailable == true
+    val canRepeatDownload = !clip.id.startsWith("local_") && !clip.id.startsWith("cut_")
     val effectivePercent = when {
         isJobActive -> job?.progressPercent ?: status.progressPercent
         status.isFullyCached -> 100
@@ -430,8 +444,8 @@ private fun CachedClipCard(
     val effectiveBytes = maxOf(status.cachedBytes, job?.cachedBytes ?: 0L)
 
     val cardBorderColor = when {
+        isDownloadedBroken || isJobFailed -> MaterialTheme.colorScheme.error
         isDownloadedFromCache -> extendedColors.offlineReady
-        isJobFailed -> MaterialTheme.colorScheme.error
         isJobActive -> extendedColors.scheduledAmber
         status.isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.45f)
         else -> extendedColors.subtleBorder
@@ -446,7 +460,7 @@ private fun CachedClipCard(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isDownloadedFromCache || isJobActive) 1.5.dp else 1.dp,
+                width = if (isDownloadedFromCache || isJobActive || isDownloadedBroken) 1.5.dp else 1.dp,
                 color = cardBorderColor,
                 shape = MaterialTheme.shapes.medium
             )
@@ -479,8 +493,8 @@ private fun CachedClipCard(
                     )
                     Surface(
                         color = when {
+                            isDownloadedBroken || isJobFailed -> MaterialTheme.colorScheme.error
                             isDownloadedFromCache -> extendedColors.offlineReady
-                            isJobFailed -> MaterialTheme.colorScheme.error
                             status.isFullyCached && !isJobActive -> extendedColors.offlineReady.copy(alpha = 0.92f)
                             else -> extendedColors.scheduledAmber.copy(alpha = 0.92f)
                         },
@@ -502,6 +516,7 @@ private fun CachedClipCard(
                             )
                             Text(
                                 text = when {
+                                    isDownloadedBroken -> "INCOMPLETE"
                                     isDownloadedFromCache -> "SAVED"
                                     isJobFailed -> "FAILED"
                                     isJobActive -> "$effectivePercent%"
@@ -580,7 +595,7 @@ private fun CachedClipCard(
                     Spacer(Modifier.height(6.dp))
 
                     val badgeColor = when {
-                        isJobFailed -> MaterialTheme.colorScheme.error
+                        isDownloadedBroken || isJobFailed -> MaterialTheme.colorScheme.error
                         (isDownloadedFromCache || status.isFullyCached) && !isJobActive -> extendedColors.offlineReady
                         else -> extendedColors.scheduledAmber
                     }
@@ -607,6 +622,7 @@ private fun CachedClipCard(
                                     job?.state == CacheJobState.CACHING -> "CACHING ${job.progressPercent}%"
                                     job?.state == CacheJobState.EXPORTING -> "SAVING TO LOCAL STORAGE..."
                                     job?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING AUDIO ${job.progressPercent}%"
+                                    isDownloadedBroken -> "FILE INCOMPLETE — TAP REPEAT DOWNLOAD"
                                     isJobFailed -> job?.errorMessage ?: "CACHE FAILED"
                                     isDownloadedFromCache -> "DOWNLOADED FROM CACHE"
                                     status.isFullyCached -> "FULLY CACHED • READY TO SAVE"
@@ -702,6 +718,29 @@ private fun CachedClipCard(
                             Text("Cancel (${effectivePercent}%)")
                         }
                     }
+                    isDownloadedBroken -> {
+                        Button(
+                            onClick = onRepeatDownload,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cached_repeat_download_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Repeat Download")
+                        }
+                        OutlinedButton(
+                            onClick = onWatchClip,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cached_resume_watch_${clip.id}")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Watch")
+                        }
+                    }
                     isDownloadedFromCache -> {
                         Button(
                             onClick = { onPlayOffline(false) },
@@ -783,6 +822,17 @@ private fun CachedClipCard(
                                         onExportVideoToMovies()
                                     }
                                 )
+                                if (canRepeatDownload) {
+                                    DropdownMenuItem(
+                                        text = { Text("Repeat Download") },
+                                        leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                                        modifier = Modifier.testTag("cached_menu_repeat_download_${clip.id}"),
+                                        onClick = {
+                                            queueMenuExpanded = false
+                                            onRepeatDownload()
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -797,6 +847,18 @@ private fun CachedClipCard(
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Save from Cache")
+                        }
+                        if (canRepeatDownload) {
+                            IconButton(
+                                onClick = onRepeatDownload,
+                                modifier = Modifier.testTag("cached_repeat_download_${clip.id}")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = "Repeat download cleanly",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                         FilledTonalButton(
                             onClick = onExtractAudio,

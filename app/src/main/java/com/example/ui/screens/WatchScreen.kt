@@ -87,8 +87,10 @@ import com.example.data.local.filterSearchSuggestions
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
+import com.example.data.media.isValidLocalMediaFile
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
+import java.io.File
 import com.example.ui.WatchUiState
 import com.example.ui.components.WatchPlayerCard
 import com.example.ui.theme.LocalExtendedColors
@@ -140,6 +142,7 @@ fun WatchScreen(
     onMainPlayerStartedPlaying: () -> Unit = {},
     onRemoveRecentSearch: (String) -> Unit = {},
     onClearRecentSearches: () -> Unit = {},
+    onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
     keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -488,6 +491,7 @@ fun WatchScreen(
                     onCacheNow = { onCacheClip(activeClip) },
                     onCancelCache = { onCancelCacheJob(activeClip.id) },
                     onShareOffline = onShareOffline,
+                    onRepeatDownload = { onRepeatDownload(activeClip) },
                     pauseExternalNonce = watchState.pauseMainPlayerNonce,
                     onMainPlayerStartedPlaying = onMainPlayerStartedPlaying,
                     keepScreenAwake = keepScreenAwake
@@ -892,7 +896,8 @@ fun WatchScreen(
                         onSaveFromCache = { onSaveFromCache(clip) },
                         onCacheClip = { onCacheClip(clip) },
                         onCancelCache = { onCancelCacheJob(clip.id) },
-                        onShareOffline = { saved?.let { onShareOffline(it, false) } }
+                        onShareOffline = { saved?.let { onShareOffline(it, false) } },
+                        onRepeatDownload = { onRepeatDownload(clip) }
                     )
                 }
 
@@ -959,7 +964,8 @@ fun WatchScreen(
                         onSaveFromCache = { onSaveFromCache(asClip) },
                         onCacheClip = { onCacheClip(asClip) },
                         onCancelCache = { onCancelCacheJob(asClip.id) },
-                        onShareOffline = { onShareOffline(entity, false) }
+                        onShareOffline = { onShareOffline(entity, false) },
+                        onRepeatDownload = { onRepeatDownload(asClip) }
                     )
                 }
             }
@@ -1000,7 +1006,8 @@ fun WatchScreen(
                     onSaveFromCache = { onSaveFromCache(clip) },
                     onCacheClip = { onCacheClip(clip) },
                     onCancelCache = { onCancelCacheJob(clip.id) },
-                    onShareOffline = { saved?.let { onShareOffline(it, false) } }
+                    onShareOffline = { saved?.let { onShareOffline(it, false) } },
+                    onRepeatDownload = { onRepeatDownload(clip) }
                 )
             }
         }
@@ -1058,11 +1065,21 @@ private fun FeedClipRowCard(
     onSaveFromCache: () -> Unit,
     onCacheClip: () -> Unit,
     onCancelCache: () -> Unit,
-    onShareOffline: () -> Unit
+    onShareOffline: () -> Unit,
+    onRepeatDownload: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
-    val isOffline = savedEntity?.isOfflineVideoAvailable == true
+    val rawVideoFile = remember(savedEntity?.localVideoPath) {
+        savedEntity?.localVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+    }
+    val isVideoHealthy = remember(savedEntity?.localVideoPath, savedEntity?.durationSeconds, savedEntity?.id) {
+        val minDur = if (savedEntity?.id?.startsWith("local_") == true || savedEntity?.id?.startsWith("cut_") == true) 1L else (savedEntity?.durationSeconds ?: 0L)
+        isValidLocalMediaFile(rawVideoFile, expectedDurationSeconds = minDur, isAudioOnly = false)
+    }
+    val isOffline = savedEntity?.isOfflineVideoAvailable == true && isVideoHealthy
+    val isOfflineBroken = savedEntity?.isOfflineVideoAvailable == true && !isVideoHealthy &&
+        !clip.id.startsWith("local_") && !clip.id.startsWith("cut_")
     val isAudioOffline = savedEntity?.isOfflineAudioAvailable == true
     val isJobActive = cacheJob?.isActive == true
     val cacheStatus = remember(
@@ -1083,6 +1100,7 @@ private fun FeedClipRowCard(
 
     val cardBorderColor = when {
         isSelected -> MaterialTheme.colorScheme.primary
+        isOfflineBroken -> MaterialTheme.colorScheme.error
         isOffline -> extendedColors.offlineReady
         isJobActive -> extendedColors.scheduledAmber
         isFullyCached -> extendedColors.offlineReady.copy(alpha = 0.45f)
@@ -1090,6 +1108,7 @@ private fun FeedClipRowCard(
     }
     val cardContainerColor = when {
         isSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        isOfflineBroken -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.14f)
         isOffline -> extendedColors.offlineReady.copy(alpha = 0.08f)
         else -> MaterialTheme.colorScheme.surface
     }
@@ -1137,11 +1156,11 @@ private fun FeedClipRowCard(
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
-                    if (isOffline || isFullyCached || isPartiallyCached || isJobActive) {
-                        val badgeBg = if ((isPartiallyCached || isJobActive) && !isOffline && !isFullyCached) {
-                            extendedColors.scheduledAmber.copy(alpha = 0.92f)
-                        } else {
-                            extendedColors.offlineReady.copy(alpha = 0.92f)
+                    if (isOffline || isOfflineBroken || isFullyCached || isPartiallyCached || isJobActive) {
+                        val badgeBg = when {
+                            isOfflineBroken -> MaterialTheme.colorScheme.error.copy(alpha = 0.92f)
+                            (isPartiallyCached || isJobActive) && !isOffline && !isFullyCached -> extendedColors.scheduledAmber.copy(alpha = 0.92f)
+                            else -> extendedColors.offlineReady.copy(alpha = 0.92f)
                         }
                         Surface(
                             color = badgeBg,
@@ -1156,13 +1175,14 @@ private fun FeedClipRowCard(
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
+                                    imageVector = if (isOfflineBroken) Icons.Rounded.Refresh else Icons.Rounded.CheckCircle,
                                     contentDescription = "Cache status",
                                     tint = MaterialTheme.colorScheme.surface,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
                                     text = when {
+                                        isOfflineBroken -> "BROKEN"
                                         isOffline -> "SAVED"
                                         isJobActive -> "${cacheJob?.progressPercent ?: 0}%"
                                         isFullyCached -> "CACHED"
@@ -1217,10 +1237,10 @@ private fun FeedClipRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (isOffline || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED) {
+                    if (isOffline || isOfflineBroken || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED) {
                         Spacer(Modifier.height(4.dp))
                         val statusColor = when {
-                            cacheJob?.state == CacheJobState.FAILED -> MaterialTheme.colorScheme.error
+                            isOfflineBroken || cacheJob?.state == CacheJobState.FAILED -> MaterialTheme.colorScheme.error
                             (isPartiallyCached || isJobActive) && !isOffline && !isFullyCached -> extendedColors.scheduledAmber
                             else -> extendedColors.offlineReady
                         }
@@ -1230,6 +1250,7 @@ private fun FeedClipRowCard(
                         ) {
                             Text(
                                 text = when {
+                                    isOfflineBroken -> "INCOMPLETE FILE — TAP REPEAT DOWNLOAD"
                                     isOffline -> "✓ DOWNLOADED FROM CACHE"
                                     cacheJob?.state == CacheJobState.QUEUED -> "QUEUED FOR CACHE"
                                     cacheJob?.state == CacheJobState.RESOLVING -> "RESOLVING STREAM..."
@@ -1277,6 +1298,7 @@ private fun FeedClipRowCard(
                 IconButton(
                     onClick = {
                         when {
+                            isOfflineBroken -> onRepeatDownload()
                             isOffline -> onPlayOffline()
                             isJobActive -> onCancelCache()
                             isFullyCached -> onSaveFromCache()
@@ -1287,18 +1309,21 @@ private fun FeedClipRowCard(
                 ) {
                     Icon(
                         imageVector = when {
+                            isOfflineBroken -> Icons.Rounded.Refresh
                             isOffline -> Icons.Rounded.CheckCircle
                             isJobActive -> Icons.Rounded.Close
                             isFullyCached -> Icons.Rounded.Download
                             else -> Icons.Rounded.Cached
                         },
                         contentDescription = when {
+                            isOfflineBroken -> "Repeat download"
                             isOffline -> "Downloaded from cache"
                             isJobActive -> "Cancel caching"
                             isFullyCached -> "Download from cache"
                             else -> "Cache clip in background"
                         },
                         tint = when {
+                            isOfflineBroken -> MaterialTheme.colorScheme.error
                             isOffline -> extendedColors.offlineReady
                             isJobActive -> extendedColors.scheduledAmber
                             isFullyCached -> MaterialTheme.colorScheme.primary
@@ -1318,6 +1343,18 @@ private fun FeedClipRowCard(
                         contentDescription = "Extract or play audio",
                         tint = if (isAudioOffline) extendedColors.audioIndigo else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+                if ((isOffline || isOfflineBroken) && !clip.id.startsWith("local_") && !clip.id.startsWith("cut_")) {
+                    IconButton(
+                        onClick = onRepeatDownload,
+                        modifier = Modifier.testTag("clip_repeat_download_${clip.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = "Repeat download",
+                            tint = if (isOfflineBroken) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 if (isOffline) {
                     IconButton(

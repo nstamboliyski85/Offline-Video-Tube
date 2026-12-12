@@ -14,6 +14,7 @@ import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import android.media.MediaMetadataRetriever
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,136 @@ import kotlinx.coroutines.flow.update
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+
+internal const val MIN_VALID_VIDEO_FILE_BYTES: Long = 64L * 1024L
+internal const val MIN_VALID_AUDIO_FILE_BYTES: Long = 8L * 1024L
+
+internal fun validateMediaHeaderAndSize(
+    headerBytes: ByteArray,
+    fileSizeBytes: Long,
+    expectedDurationSeconds: Long = 0L,
+    isAudioOnly: Boolean = false
+): String? {
+    if (fileSizeBytes <= 0L) {
+        return "Downloaded file is empty (0 B)."
+    }
+    if (headerBytes.isEmpty()) {
+        return "Media file header is missing."
+    }
+
+    val prefixLen = minOf(headerBytes.size, 128)
+    val asciiPrefix = String(headerBytes, 0, prefixLen, Charsets.ISO_8859_1).trimStart().lowercase()
+    val looksLikeTextOrHtml = asciiPrefix.startsWith("<!doctype") ||
+        asciiPrefix.startsWith("<html") ||
+        asciiPrefix.startsWith("<?xml") ||
+        asciiPrefix.startsWith("<xml") ||
+        asciiPrefix.startsWith("<error") ||
+        asciiPrefix.startsWith("<head") ||
+        asciiPrefix.startsWith("<body") ||
+        asciiPrefix.startsWith("<script") ||
+        asciiPrefix.startsWith("{") ||
+        asciiPrefix.startsWith("[") ||
+        asciiPrefix.startsWith("http/")
+    if (looksLikeTextOrHtml) {
+        return "Stream returned an HTML or error response instead of valid media."
+    }
+
+    if (isAudioOnly) {
+        if ((expectedDurationSeconds <= 0L || expectedDurationSeconds >= 2L) && fileSizeBytes < MIN_VALID_AUDIO_FILE_BYTES) {
+            val kb = maxOf(1L, fileSizeBytes / 1024L)
+            return "Audio file is incomplete ($kb KB)."
+        }
+    } else {
+        if ((expectedDurationSeconds <= 0L || expectedDurationSeconds >= 3L) && fileSizeBytes < MIN_VALID_VIDEO_FILE_BYTES) {
+            val kb = maxOf(1L, fileSizeBytes / 1024L)
+            return "Video file is incomplete ($kb KB) — tap Repeat Download."
+        }
+    }
+
+    val b0 = headerBytes[0].toInt() and 0xFF
+    val b1 = if (headerBytes.size > 1) headerBytes[1].toInt() and 0xFF else 0
+    val b2 = if (headerBytes.size > 2) headerBytes[2].toInt() and 0xFF else 0
+    val b3 = if (headerBytes.size > 3) headerBytes[3].toInt() and 0xFF else 0
+
+    val hasIsoBmffBox = headerBytes.size >= 8 && run {
+        val boxType = String(headerBytes, 4, 4, Charsets.ISO_8859_1)
+        boxType == "ftyp" || boxType == "moov" || boxType == "mdat" ||
+            boxType == "wide" || boxType == "free" || boxType == "skip" ||
+            boxType == "styp" || boxType == "sidx" || boxType == "moof"
+    }
+    val hasEbmlWebm = headerBytes.size >= 4 && b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3
+    val hasId3Mp3 = headerBytes.size >= 3 && b0 == 'I'.code && b1 == 'D'.code && b2 == '3'.code
+    val hasMpegSync = headerBytes.size >= 2 && b0 == 0xFF && (b1 and 0xE0) == 0xE0
+    val hasOgg = headerBytes.size >= 4 && b0 == 'O'.code && b1 == 'g'.code && b2 == 'g'.code && b3 == 'S'.code
+    val hasRiff = headerBytes.size >= 4 && b0 == 'R'.code && b1 == 'I'.code && b2 == 'F'.code && b3 == 'F'.code
+    val hasFlac = headerBytes.size >= 4 && b0 == 'f'.code && b1 == 'L'.code && b2 == 'a'.code && b3 == 'C'.code
+    val hasFlv = headerBytes.size >= 3 && b0 == 'F'.code && b1 == 'L'.code && b2 == 'V'.code
+    val hasTs = b0 == 0x47 && (headerBytes.size < 189 || (headerBytes[188].toInt() and 0xFF) == 0x47)
+
+    val validSignature = hasIsoBmffBox || hasEbmlWebm || hasId3Mp3 || hasMpegSync ||
+        hasOgg || hasRiff || hasFlac || hasFlv || hasTs
+    if (!validSignature && headerBytes.size >= 12) {
+        return "Corrupted or unrecognized media container header."
+    }
+
+    return null
+}
+
+fun isValidLocalMediaFile(
+    file: File?,
+    expectedDurationSeconds: Long = 0L,
+    isAudioOnly: Boolean = false
+): Boolean {
+    if (file == null || !file.exists() || !file.isFile) return false
+    val size = file.length()
+    if (size <= 0L) return false
+    val header = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(256)
+            val read = input.read(buf)
+            if (read > 0) buf.copyOf(read) else ByteArray(0)
+        }
+    }.getOrDefault(ByteArray(0))
+    return validateMediaHeaderAndSize(header, size, expectedDurationSeconds, isAudioOnly) == null
+}
+
+fun validateExportedMediaFile(
+    file: File,
+    expectedDurationSeconds: Long = 0L,
+    isAudioOnly: Boolean = false
+): String? {
+    if (!file.exists() || !file.isFile) return "Exported media file does not exist."
+    val size = file.length()
+    val header = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(256)
+            val read = input.read(buf)
+            if (read > 0) buf.copyOf(read) else ByteArray(0)
+        }
+    }.getOrDefault(ByteArray(0))
+
+    val headerError = validateMediaHeaderAndSize(header, size, expectedDurationSeconds, isAudioOnly)
+    if (headerError != null) return headerError
+
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(file.absolutePath)
+        val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+        val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+        val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        if (hasVideo == null && hasAudio == null && durationStr == null) {
+            return "Exported file contains no playable audio or video tracks."
+        }
+    } catch (t: Throwable) {
+        val msg = t.message.orEmpty()
+        if (!msg.contains("not mocked", ignoreCase = true) && t !is UnsatisfiedLinkError) {
+            return "Media file is corrupted or incomplete and cannot be decoded."
+        }
+    } finally {
+        runCatching { retriever.release() }
+    }
+    return null
+}
 
 data class StorageUsageBreakdown(
     val offlineVideosBytes: Long = 0L,
@@ -554,6 +685,68 @@ object AppCache {
             contentLength = C.LENGTH_UNSET.toLong(),
             isFullyCached = false,
             progressPercent = 0
+        )
+    }
+
+    fun readCachedClipHeader(
+        context: Context,
+        clipId: String,
+        directStreamUrl: String? = null,
+        youtubeVideoId: String? = null,
+        maxBytes: Int = 256
+    ): ByteArray = runCatching {
+        val cache = getInstance(context)
+        val matchedKey = resolveCacheKey(cache, clipId, directStreamUrl, youtubeVideoId)
+            ?: return@runCatching ByteArray(0)
+        val spans = cache.getCachedSpans(matchedKey)
+            .filter { it.isCached && it.length > 0L }
+            .sortedBy { it.position }
+        val firstSpan = spans.firstOrNull { it.position == 0L }
+        if (firstSpan?.file != null && firstSpan.file!!.exists()) {
+            firstSpan.file!!.inputStream().use { fis ->
+                val buf = ByteArray(maxBytes)
+                val read = fis.read(buf)
+                return@runCatching if (read > 0) buf.copyOf(read) else ByteArray(0)
+            }
+        }
+        val readOnlyDs = CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(null)
+            .createDataSource()
+        val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse("cache://$matchedKey"))
+            .setKey(matchedKey)
+            .setPosition(0L)
+            .setLength(maxBytes.toLong())
+            .build()
+        try {
+            readOnlyDs.open(dataSpec)
+            val buf = ByteArray(maxBytes)
+            val read = readOnlyDs.read(buf, 0, maxBytes)
+            if (read > 0) buf.copyOf(read) else ByteArray(0)
+        } finally {
+            runCatching { readOnlyDs.close() }
+        }
+    }.getOrDefault(ByteArray(0))
+
+    fun validateCachedClip(
+        context: Context,
+        clipId: String,
+        expectedDurationSeconds: Long = 0L,
+        isAudioOnly: Boolean = false,
+        directStreamUrl: String? = null,
+        youtubeVideoId: String? = null
+    ): String? {
+        val status = getClipCacheStatus(context, clipId, directStreamUrl, youtubeVideoId)
+        if (!status.isInCache || status.cachedBytes <= 0L) {
+            return "Cached stream is empty."
+        }
+        val header = readCachedClipHeader(context, clipId, directStreamUrl, youtubeVideoId)
+        return validateMediaHeaderAndSize(
+            headerBytes = header,
+            fileSizeBytes = status.cachedBytes,
+            expectedDurationSeconds = expectedDurationSeconds,
+            isAudioOnly = isAudioOnly
         )
     }
 

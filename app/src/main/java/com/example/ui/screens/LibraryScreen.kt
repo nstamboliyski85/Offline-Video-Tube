@@ -90,6 +90,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.formatSavedLocationSummary
+import com.example.data.media.isValidLocalMediaFile
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
@@ -105,6 +106,7 @@ import com.example.ui.components.folderIconForKey
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatBytes
 import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun LibraryScreen(
@@ -161,6 +163,7 @@ fun LibraryScreen(
     onSaveId3Tags: (itemId: String?, mp3FilePath: String?, title: String, artist: String, album: String) -> Unit = { _, _, _, _, _ -> },
     onPlayNext: (MediaItemEntity) -> Unit = {},
     onAddToQueue: (MediaItemEntity) -> Unit = {},
+    onRepeatDownload: (MediaItemEntity) -> Unit = {},
     onScanDeviceFolders: () -> Unit = {},
     isScanningFolders: Boolean = false,
     modifier: Modifier = Modifier
@@ -604,6 +607,7 @@ fun LibraryScreen(
                                 },
                                 onPlayNext = { onPlayNext(item) },
                                 onAddToQueue = { onAddToQueue(item) },
+                                onRepeatDownload = { onRepeatDownload(item) },
                                 onDelete = { onDeleteItem(item.id) }
                             )
                         }
@@ -764,19 +768,31 @@ private fun LibraryMediaCard(
     onEditId3Tags: () -> Unit = {},
     onPlayNext: () -> Unit = {},
     onAddToQueue: () -> Unit = {},
+    onRepeatDownload: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
     var menuExpanded by remember { mutableStateOf(false) }
+
+    val durCheck = if (item.id.startsWith("local_") || item.id.startsWith("cut_")) 1L else item.durationSeconds
+    val videoFile = remember(item.id, item.localVideoPath) {
+        item.localVideoPath?.let(::File)
+    }
+    val isVideoFileHealthy = !item.isOfflineVideoAvailable ||
+        isValidLocalMediaFile(videoFile, expectedDurationSeconds = durCheck, isAudioOnly = false)
+    val canRepeatDownload = !item.id.startsWith("local_") &&
+        !item.id.startsWith("cut_") &&
+        (item.sourceUrl.isNotBlank() || !item.youtubeVideoId.isNullOrBlank())
 
     val isFromCache = item.isOfflineVideoAvailable && !item.id.startsWith("local_")
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = if (isSelected || isFromCache) 1.5.dp else 1.dp,
+                width = if (isSelected || isFromCache || !isVideoFileHealthy) 1.5.dp else 1.dp,
                 color = when {
                     isSelected -> MaterialTheme.colorScheme.primary
+                    !isVideoFileHealthy -> MaterialTheme.colorScheme.error
                     isFromCache -> extendedColors.offlineReady.copy(alpha = 0.6f)
                     else -> extendedColors.subtleBorder
                 },
@@ -857,14 +873,22 @@ private fun LibraryMediaCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (item.isOfflineVideoAvailable) {
-                            StatusBadge(
-                                text = if (isFromCache) {
-                                    "DOWNLOADED FROM CACHE • ${formatBytes(item.downloadedBytes)}"
-                                } else {
-                                    "VIDEO • ${formatBytes(item.downloadedBytes)}"
-                                },
-                                color = extendedColors.offlineReady
-                            )
+                            if (!isVideoFileHealthy) {
+                                val actualBytes = videoFile?.takeIf { it.exists() }?.length() ?: item.downloadedBytes
+                                StatusBadge(
+                                    text = "INCOMPLETE FILE (${formatBytes(actualBytes)})",
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            } else {
+                                StatusBadge(
+                                    text = if (isFromCache) {
+                                        "DOWNLOADED FROM CACHE • ${formatBytes(item.downloadedBytes)}"
+                                    } else {
+                                        "VIDEO • ${formatBytes(item.downloadedBytes)}"
+                                    },
+                                    color = extendedColors.offlineReady
+                                )
+                            }
                         }
                         if (item.isOfflineAudioAvailable) {
                             StatusBadge(
@@ -1014,6 +1038,17 @@ private fun LibraryMediaCard(
                                 }
                             )
                         }
+                        if (canRepeatDownload) {
+                            DropdownMenuItem(
+                                text = { Text("Repeat Download") },
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                                modifier = Modifier.testTag("lib_repeat_download_${item.id}"),
+                                onClick = {
+                                    menuExpanded = false
+                                    onRepeatDownload()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Add to Folder / Playlist") },
                             leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null) },
@@ -1064,7 +1099,19 @@ private fun LibraryMediaCard(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (item.isOfflineVideoAvailable && needsMp3) {
+                    if (!isVideoFileHealthy && canRepeatDownload) {
+                        Button(
+                            onClick = onRepeatDownload,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("lib_repeat_download_button_${item.id}")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Repeat Download")
+                        }
+                    }
+                    if (item.isOfflineVideoAvailable && isVideoFileHealthy && needsMp3) {
                         FilledTonalButton(
                             onClick = onExtractAudio,
                             modifier = Modifier
@@ -1076,18 +1123,32 @@ private fun LibraryMediaCard(
                             Text(if (item.isOfflineAudioAvailable) "Upgrade to MP3" else "Convert to MP3 (HQ)")
                         }
                     }
-                    FilledTonalButton(
-                        onClick = {
-                            if (item.isOfflineVideoAvailable) onShareItem(false) else onShareItem(true)
-                        },
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("lib_share_${item.id}")
-                    ) {
-                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (item.isOfflineVideoAvailable) "Share" else "Share Audio")
+                    if (isVideoFileHealthy || item.isOfflineAudioAvailable) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (item.isOfflineVideoAvailable && isVideoFileHealthy) onShareItem(false) else onShareItem(true)
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("lib_share_${item.id}")
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (item.isOfflineVideoAvailable && isVideoFileHealthy) "Share" else "Share Audio")
+                        }
                     }
+                }
+            } else if (canRepeatDownload) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onRepeatDownload,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("lib_repeat_download_button_${item.id}")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Repeat Download")
                 }
             }
         }

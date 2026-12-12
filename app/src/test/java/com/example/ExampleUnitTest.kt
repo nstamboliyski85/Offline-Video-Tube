@@ -13,6 +13,9 @@ import com.example.data.media.SpanReadSlice
 import com.example.data.media.Mp3LameEncoder
 import com.example.data.media.calculateCacheCoverage
 import com.example.data.media.computeSpanReadSlices
+import com.example.data.media.isValidLocalMediaFile
+import com.example.data.media.validateExportedMediaFile
+import com.example.data.media.validateMediaHeaderAndSize
 import com.example.data.media.computeWriterProgressPercent
 import com.example.data.media.countActiveCacheJobs
 import com.example.data.media.findFirstAudioTrackIndex
@@ -1036,5 +1039,92 @@ class ExampleUnitTest {
         // Verify both dark and light colorful palettes exist
         assertTrue(entries.count { it.isDark } >= 10)
         assertTrue(entries.count { !it.isDark } >= 5)
+    }
+
+    @Test
+    fun validateMediaHeaderAndSize_rejectsGlitched27KbAndHtmlResponses() {
+        // 0-byte empty file
+        assertTrue(validateMediaHeaderAndSize(ByteArray(0), 0L) != null)
+
+        // Valid MP4 ftyp header but glitched 27 KB size (below 64 KB threshold)
+        val mp4Header = ByteArray(256).apply {
+            this[4] = 'f'.code.toByte()
+            this[5] = 't'.code.toByte()
+            this[6] = 'y'.code.toByte()
+            this[7] = 'p'.code.toByte()
+            this[8] = 'i'.code.toByte()
+            this[9] = 's'.code.toByte()
+            this[10] = 'o'.code.toByte()
+            this[11] = 'm'.code.toByte()
+        }
+        val glitchedSize = 27L * 1024L
+        assertTrue(validateMediaHeaderAndSize(mp4Header, glitchedSize, expectedDurationSeconds = 180L, isAudioOnly = false) != null)
+        assertTrue(validateMediaHeaderAndSize(mp4Header, glitchedSize, expectedDurationSeconds = 0L, isAudioOnly = false) != null)
+
+        // HTML or JSON error page disguised as a video (even if >= 64 KB)
+        val htmlBytes = "<!DOCTYPE html><html><body>403 Forbidden</body></html>".toByteArray()
+        assertTrue(validateMediaHeaderAndSize(htmlBytes, 128L * 1024L) != null)
+        val jsonBytes = """{"error":"expired stream url"}""".toByteArray()
+        assertTrue(validateMediaHeaderAndSize(jsonBytes, 128L * 1024L) != null)
+
+        // Unrecognized garbage header >= 64 KB
+        val garbageBytes = ByteArray(64) { 0x21 }
+        assertTrue(validateMediaHeaderAndSize(garbageBytes, 128L * 1024L) != null)
+
+        // Valid MP4 >= 64 KB passes
+        assertNull(validateMediaHeaderAndSize(mp4Header, 128L * 1024L, expectedDurationSeconds = 180L, isAudioOnly = false))
+
+        // Short valid MP4 test clip (expectedDurationSeconds = 1L) passes when header is valid
+        assertNull(validateMediaHeaderAndSize(mp4Header, 27L * 1024L, expectedDurationSeconds = 1L, isAudioOnly = false))
+
+        // Valid WebM EBML header >= 64 KB passes
+        val webmHeader = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x9F.toByte(), 0x42, 0x86.toByte(), 0x81.toByte(), 0x01, 0x42, 0xF7.toByte(), 0x81.toByte())
+        assertNull(validateMediaHeaderAndSize(webmHeader, 96L * 1024L, expectedDurationSeconds = 60L, isAudioOnly = false))
+
+        // Valid MP3 ID3 header >= 8 KB passes, < 8 KB rejected
+        val mp3Header = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+        assertNull(validateMediaHeaderAndSize(mp3Header, 16L * 1024L, expectedDurationSeconds = 30L, isAudioOnly = true))
+        assertTrue(validateMediaHeaderAndSize(mp3Header, 4L * 1024L, expectedDurationSeconds = 30L, isAudioOnly = true) != null)
+    }
+
+    @Test
+    fun isValidLocalMediaFile_and_validateExportedMediaFile_validateRealTempFiles() {
+        val tempDir = createTempDirectory("media_validation_test").toFile()
+        try {
+            val truncatedMp4 = File(tempDir, "broken_27kb.mp4").apply {
+                val data = ByteArray(27 * 1024)
+                data[4] = 'f'.code.toByte()
+                data[5] = 't'.code.toByte()
+                data[6] = 'y'.code.toByte()
+                data[7] = 'p'.code.toByte()
+                writeBytes(data)
+            }
+            assertFalse(isValidLocalMediaFile(truncatedMp4, expectedDurationSeconds = 120L))
+            assertTrue(validateExportedMediaFile(truncatedMp4, expectedDurationSeconds = 120L) != null)
+
+            val htmlFakeMp4 = File(tempDir, "fake_html.mp4").apply {
+                val html = "<html><body>Access Denied</body></html>".padEnd(80 * 1024, ' ')
+                writeText(html)
+            }
+            assertFalse(isValidLocalMediaFile(htmlFakeMp4, expectedDurationSeconds = 0L))
+            assertTrue(validateExportedMediaFile(htmlFakeMp4, expectedDurationSeconds = 0L) != null)
+
+            val healthyMp4 = File(tempDir, "healthy.mp4").apply {
+                val data = ByteArray(80 * 1024)
+                data[4] = 'f'.code.toByte()
+                data[5] = 't'.code.toByte()
+                data[6] = 'y'.code.toByte()
+                data[7] = 'p'.code.toByte()
+                data[8] = 'm'.code.toByte()
+                data[9] = 'p'.code.toByte()
+                data[10] = '4'.code.toByte()
+                data[11] = '2'.code.toByte()
+                writeBytes(data)
+            }
+            assertTrue(isValidLocalMediaFile(healthyMp4, expectedDurationSeconds = 120L))
+            assertNull(validateExportedMediaFile(healthyMp4, expectedDurationSeconds = 120L))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

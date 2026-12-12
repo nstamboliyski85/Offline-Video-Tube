@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -112,9 +113,11 @@ import com.example.data.model.YouTubeFeedClip
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
+import com.example.data.media.isValidLocalMediaFile
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.theme.LocalExtendedColors
+import java.io.File
 
 enum class WebPlayerMode(val label: String, val shortLabel: String) {
     YOUTUBE_WEB("YouTube Web", "Web"),
@@ -150,6 +153,7 @@ fun WatchPlayerCard(
     onCacheOnly: () -> Unit = {},
     onCacheNow: () -> Unit = {},
     onCancelCache: () -> Unit = {},
+    onRepeatDownload: () -> Unit = {},
     onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
     pauseExternalNonce: Long = 0L,
     onMainPlayerStartedPlaying: () -> Unit = {},
@@ -158,7 +162,13 @@ fun WatchPlayerCard(
 ) {
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
-    val isDownloaded = savedEntity?.isOfflineVideoAvailable == true
+    val localVideoFile = remember(savedEntity?.id, savedEntity?.localVideoPath) {
+        savedEntity?.localVideoPath?.let(::File)
+    }
+    val durCheck = if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) 1L else clip.durationSeconds
+    val isDownloaded = savedEntity?.isOfflineVideoAvailable == true &&
+        isValidLocalMediaFile(localVideoFile, expectedDurationSeconds = durCheck, isAudioOnly = false)
+    val isDownloadedBroken = savedEntity?.isOfflineVideoAvailable == true && !isDownloaded
     val isAudioDownloaded = savedEntity?.isOfflineAudioAvailable == true
     val activeDirectStream = if (!clip.youtubeVideoId.isNullOrBlank()) {
         clip.directStreamUrl
@@ -450,14 +460,34 @@ fun WatchPlayerCard(
 
                                         override fun onPlaybackStateChanged(playbackState: Int) {
                                             if (playbackState == Player.STATE_ENDED) {
-                                                AppCache.markClipFullyBuffered(context, clip.id)
+                                                val err = AppCache.validateCachedClip(
+                                                    context = context,
+                                                    clipId = clip.id,
+                                                    expectedDurationSeconds = clip.durationSeconds,
+                                                    isAudioOnly = false,
+                                                    directStreamUrl = activeDirectStream,
+                                                    youtubeVideoId = clip.youtubeVideoId
+                                                )
+                                                if (err == null) {
+                                                    AppCache.markClipFullyBuffered(context, clip.id)
+                                                }
                                             }
                                             AppCache.notifyCacheChanged()
                                         }
 
                                         override fun onIsLoadingChanged(isLoading: Boolean) {
                                             if (!isLoading && bufferedPercentage >= 100 && duration > 0L) {
-                                                AppCache.markClipFullyBuffered(context, clip.id)
+                                                val err = AppCache.validateCachedClip(
+                                                    context = context,
+                                                    clipId = clip.id,
+                                                    expectedDurationSeconds = clip.durationSeconds,
+                                                    isAudioOnly = false,
+                                                    directStreamUrl = activeDirectStream,
+                                                    youtubeVideoId = clip.youtubeVideoId
+                                                )
+                                                if (err == null) {
+                                                    AppCache.markClipFullyBuffered(context, clip.id)
+                                                }
                                             }
                                             AppCache.notifyCacheChanged()
                                         }
@@ -483,7 +513,17 @@ fun WatchPlayerCard(
                             while (true) {
                                 delay(800L)
                                 if (inlinePlayer.bufferedPercentage >= 100 && inlinePlayer.duration > 0L) {
-                                    AppCache.markClipFullyBuffered(context, clip.id)
+                                    val err = AppCache.validateCachedClip(
+                                        context = context,
+                                        clipId = clip.id,
+                                        expectedDurationSeconds = clip.durationSeconds,
+                                        isAudioOnly = false,
+                                        directStreamUrl = activeDirectStream,
+                                        youtubeVideoId = clip.youtubeVideoId
+                                    )
+                                    if (err == null) {
+                                        AppCache.markClipFullyBuffered(context, clip.id)
+                                    }
                                 }
                                 AppCache.notifyCacheChanged()
                             }
@@ -1450,27 +1490,41 @@ fun WatchPlayerCard(
                         icon = when {
                             isDownloaded -> Icons.Rounded.PlayArrow
                             isBatchJobActive -> Icons.Rounded.Close
+                            isDownloadedBroken -> Icons.Rounded.Refresh
                             isFullyCached -> Icons.Rounded.Download
                             else -> Icons.Rounded.Download
                         },
                         label = when {
                             isDownloaded -> "Watch Offline"
                             isBatchJobActive -> "Caching ${activeCacheJob?.progressPercent ?: 0}% (Cancel)"
+                            isDownloadedBroken -> "Repeat Download"
                             isFullyCached -> "Download (From Cache)"
                             else -> "Download"
                         },
-                        highlighted = isFullyCached || isDownloaded || isBatchJobActive,
+                        highlighted = isFullyCached || isDownloaded || isBatchJobActive || isDownloadedBroken,
                         enabled = true,
                         onClick = {
                             when {
                                 isDownloaded && savedEntity != null -> onPlayOffline(savedEntity)
                                 isBatchJobActive -> onCancelCache()
+                                isDownloadedBroken -> onRepeatDownload()
                                 isFullyCached -> onSaveFromCache()
                                 else -> onCacheNow()
                             }
                         },
                         testTag = "quick_save_video_button"
                     )
+
+                    if (isDownloaded && !clip.id.startsWith("local_") && !clip.id.startsWith("cut_") && !isBatchJobActive) {
+                        QuickActionPill(
+                            icon = Icons.Rounded.Refresh,
+                            label = "Re-download",
+                            highlighted = false,
+                            enabled = true,
+                            onClick = onRepeatDownload,
+                            testTag = "quick_repeat_download_button"
+                        )
+                    }
 
                     QuickActionPill(
                         icon = Icons.Rounded.Headphones,

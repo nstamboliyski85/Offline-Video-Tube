@@ -224,6 +224,11 @@ class OfflinePlaybackController(
         }
     }
 
+    private fun isControllerConnected(player: Player?): Boolean {
+        if (player == null) return false
+        return (player as? MediaController)?.isConnected != false
+    }
+
     init {
         connectToService()
     }
@@ -234,7 +239,18 @@ class OfflinePlaybackController(
                 appContext,
                 ComponentName(appContext, PlaybackService::class.java)
             )
-            val future = MediaController.Builder(appContext, sessionToken).buildAsync()
+            val future = MediaController.Builder(appContext, sessionToken)
+                .setListener(object : MediaController.Listener {
+                    override fun onDisconnected(controller: MediaController) {
+                        if (_activePlayer.value === controller) {
+                            _activePlayer.value = null
+                        }
+                        controllerFuture = null
+                        positionJob?.cancel()
+                        _state.update { it.copy(isPlaying = false) }
+                    }
+                })
+                .buildAsync()
             controllerFuture = future
             future.addListener(
                 {
@@ -376,8 +392,13 @@ class OfflinePlaybackController(
         audioOnly: Boolean,
         playlistTitle: String?
     ): MediaItem? {
-        val localVideo = entity.localVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-        val localAudio = entity.localAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val durCheck = if (entity.id.startsWith("local_") || entity.id.startsWith("cut_")) 1L else entity.durationSeconds
+        val localVideo = entity.localVideoPath?.let { File(it) }?.takeIf {
+            isValidLocalMediaFile(it, expectedDurationSeconds = durCheck, isAudioOnly = false)
+        }
+        val localAudio = entity.localAudioPath?.let { File(it) }?.takeIf {
+            isValidLocalMediaFile(it, expectedDurationSeconds = durCheck, isAudioOnly = true)
+        }
 
         val streamUrl = if (localVideo == null && localAudio == null) {
             entity.directStreamUrl?.takeIf { it.isNotBlank() }
@@ -389,6 +410,7 @@ class OfflinePlaybackController(
         } else null
 
         val mediaUri = when {
+            audioOnly && localAudio != null -> Uri.fromFile(localAudio)
             localVideo != null -> Uri.fromFile(localVideo)
             localAudio != null -> Uri.fromFile(localAudio)
             cacheStatus?.isInCache == true && streamUrl != null -> Uri.parse(streamUrl)
@@ -429,14 +451,21 @@ class OfflinePlaybackController(
         playlistTitle: String? = null,
         openFullPlayer: Boolean = true
     ): Boolean {
-        val targetItemId = items.getOrNull(startIndex)?.id
+        val targetItem = items.getOrNull(startIndex)
+        val targetItemId = targetItem?.id
         val pairs = items.mapNotNull { entity ->
             val mediaItem = buildMediaItemForEntity(entity, audioOnly, playlistTitle) ?: return@mapNotNull null
             entity to mediaItem
         }
 
         if (pairs.isEmpty()) {
-            onPlaybackError("Offline media file was not found on device.")
+            val rawVideoFile = targetItem?.localVideoPath?.let(::File)
+            val errMsg = if (rawVideoFile != null && rawVideoFile.exists()) {
+                "Offline file appears incomplete (${rawVideoFile.length() / 1024} KB). Tap Repeat Download to fix it."
+            } else {
+                "Offline media file was not found on device."
+            }
+            onPlaybackError(errMsg)
             return false
         }
 
@@ -465,9 +494,10 @@ class OfflinePlaybackController(
         requestPauseExternalPlayers()
 
         val player = _activePlayer.value
-        if (player != null) {
+        if (isControllerConnected(player) && player != null) {
             applyQueueToPlayer(player, pending)
         } else {
+            _activePlayer.value = null
             pendingPlayback = pending
             _state.update {
                 it.copy(
@@ -521,7 +551,23 @@ class OfflinePlaybackController(
     }
 
     fun togglePlayPause() {
-        val player = _activePlayer.value ?: return
+        val player = _activePlayer.value
+        if (player == null || !isControllerConnected(player)) {
+            _activePlayer.value = null
+            val currentState = _state.value
+            if (currentState.queue.isNotEmpty()) {
+                playQueue(
+                    items = currentState.queue,
+                    audioOnly = currentState.isAudioOnlyMode,
+                    startIndex = currentState.currentIndex.coerceIn(0, currentState.queue.lastIndex),
+                    playlistTitle = currentState.playlistTitle,
+                    openFullPlayer = currentState.isFullPlayerOpen
+                )
+            } else if (controllerFuture == null) {
+                connectToService()
+            }
+            return
+        }
         if (player.isPlaying) {
             player.pause()
         } else {

@@ -701,6 +701,7 @@ fun OfflineYouTubeApp(
                                     onMainPlayerStartedPlaying = viewModel::onMainPlayerStartedPlaying,
                                     onRemoveRecentSearch = viewModel::removeRecentSearch,
                                     onClearRecentSearches = viewModel::clearRecentSearches,
+                                    onRepeatDownload = viewModel::repeatDownloadClip,
                                     keepScreenAwake = settings.keepScreenAwakeDuringPlayback
                                 )
                             }
@@ -832,7 +833,8 @@ fun OfflineYouTubeApp(
                                     onScanDeviceFolders = {
                                         viewModel.scanDeviceFoldersForOfflineMedia(treeUri = null)
                                     },
-                                    isScanningFolders = isScanningFolders
+                                    isScanningFolders = isScanningFolders,
+                                    onRepeatDownload = viewModel::repeatDownloadMediaItem
                                 )
                             }
 
@@ -916,7 +918,8 @@ fun OfflineYouTubeApp(
                                     },
                                     storageUsageBreakdown = storageUsageBreakdown,
                                     onTogglePin = viewModel::togglePinCachedClip,
-                                    onCleanOfflineDuplicates = viewModel::removeAlreadyOfflineFromCache
+                                    onCleanOfflineDuplicates = viewModel::removeAlreadyOfflineFromCache,
+                                    onRepeatDownload = viewModel::repeatDownloadClip
                                 )
                             }
                         }
@@ -1025,7 +1028,8 @@ fun OfflineYouTubeApp(
                             autoExtractAudio = settings.autoExtractAudioOnDownload
                         )
                     }
-                }
+                },
+                onRepeatDownload = viewModel::repeatDownloadMediaItem
             )
         }
     }

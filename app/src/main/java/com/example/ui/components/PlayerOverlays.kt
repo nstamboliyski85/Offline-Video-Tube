@@ -16,18 +16,23 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -104,6 +109,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.media.AppCache
 import com.example.data.media.ClipCacheJob
+import com.example.data.media.isValidLocalMediaFile
 import com.example.data.local.AudioAnimationMode
 import com.example.data.media.OfflinePlayerState
 import com.example.data.model.ExtractionStatus
@@ -327,7 +333,8 @@ fun FullOfflinePlayerScreen(
     onNextSuggestionsPage: () -> Unit = {},
     onWatchSuggestedClip: (YouTubeFeedClip) -> Unit = {},
     onCacheSuggestedClip: (YouTubeFeedClip) -> Unit = {},
-    onDownloadSuggestedClip: (YouTubeFeedClip) -> Unit = {}
+    onDownloadSuggestedClip: (YouTubeFeedClip) -> Unit = {},
+    onRepeatDownload: (MediaItemEntity) -> Unit = {}
 ) {
     val baseItem = playerState.currentItem ?: return
     val liveItem = allMediaMap[baseItem.id] ?: baseItem
@@ -340,10 +347,17 @@ fun FullOfflinePlayerScreen(
     val localAudioFile = remember(liveItem.id, liveItem.localAudioPath) {
         liveItem.localAudioPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
     }
-    val hasMp4Video = liveItem.isOfflineVideoAvailable && localVideoFile != null
+    val isVideoHealthy = remember(liveItem.id, liveItem.localVideoPath, liveItem.durationSeconds) {
+        val minDur = if (liveItem.id.startsWith("local_") || liveItem.id.startsWith("cut_")) 1L else liveItem.durationSeconds
+        isValidLocalMediaFile(localVideoFile, expectedDurationSeconds = minDur, isAudioOnly = false)
+    }
+    val hasMp4Video = liveItem.isOfflineVideoAvailable && localVideoFile != null && isVideoHealthy
+    val isBrokenMp4Video = liveItem.isOfflineVideoAvailable && localVideoFile != null && !isVideoHealthy &&
+        !liveItem.id.startsWith("local_") && !liveItem.id.startsWith("cut_")
     val hasMp3Audio = liveItem.isOfflineAudioAvailable && localAudioFile != null
     val isConvertingMp3 = liveItem.audioExtractionStatus == ExtractionStatus.EXTRACTING
     var isDriveMode by remember(liveItem.id) { mutableStateOf(false) }
+    var isExpandedVideoFullscreen by remember(liveItem.id) { mutableStateOf(false) }
 
     if (isDriveMode) {
         Surface(
@@ -352,15 +366,20 @@ fun FullOfflinePlayerScreen(
                 .testTag("drive_workout_mode_screen"),
             color = MaterialTheme.colorScheme.background
         ) {
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
             ) {
+                val driveArtworkSize = minOf(240.dp, maxHeight * 0.34f).coerceAtLeast(110.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
                 // Top Exit Bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -406,7 +425,7 @@ fun FullOfflinePlayerScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(240.dp)
+                            .size(driveArtworkSize)
                             .clip(RoundedCornerShape(24.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center
@@ -517,6 +536,7 @@ fun FullOfflinePlayerScreen(
                     }
                 }
             }
+            }
         }
         return
     }
@@ -563,6 +583,46 @@ fun FullOfflinePlayerScreen(
         return
     }
 
+    if (isExpandedVideoFullscreen && !playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
+        BackHandler { isExpandedVideoFullscreen = false }
+        Surface(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("full_player_expanded_video"),
+            color = Color.Black
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+            ) {
+                FullPlayerVideoStage(
+                    liveItem = liveItem,
+                    playerState = playerState,
+                    exoPlayer = exoPlayer,
+                    onSeekBy = onSeekBy,
+                    onSeekTo = onSeekTo,
+                    onToggleExpandedFullscreen = { isExpandedVideoFullscreen = false },
+                    modifier = Modifier.fillMaxSize()
+                )
+                IconButton(
+                    onClick = { isExpandedVideoFullscreen = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                        .testTag("full_player_expanded_close"),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.6f),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Exit expanded video")
+                }
+            }
+        }
+        return
+    }
+
     BackHandler(onBack = onCollapse)
 
     Surface(
@@ -571,701 +631,900 @@ fun FullOfflinePlayerScreen(
             .testTag("full_offline_player"),
         color = MaterialTheme.colorScheme.background
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            // Top bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onCollapse,
-                    modifier = Modifier.testTag("full_player_collapse")
-                ) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize player")
-                }
+            val isLandscape = maxWidth > maxHeight
+            val availableWidth = maxWidth
+            val availableHeight = maxHeight
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (playerState.isAudioOnlyMode) "AUDIO MODE" else "OFFLINE VIDEO",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    if (sleepTimerState.isActive) {
-                        val mins = sleepTimerState.remainingSeconds / 60
-                        val secs = sleepTimerState.remainingSeconds % 60
-                        Text(
-                            text = String.format("Sleep in %02d:%02d", mins, secs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = extendedColors.scheduledAmber
-                        )
-                    } else if (!playerState.playlistTitle.isNullOrBlank()) {
-                        Text(
-                            text = playerState.playlistTitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = extendedColors.mutedText
-                        )
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                        !playerState.isAudioOnlyMode &&
-                        liveItem.isOfflineVideoAvailable
-                    ) {
-                        IconButton(
-                            onClick = onEnterPipMode,
-                            modifier = Modifier.testTag("full_player_pip_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PictureInPictureAlt,
-                                contentDescription = "Picture in Picture",
-                                tint = extendedColors.mutedText
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = { isDriveMode = true },
-                        modifier = Modifier.testTag("full_player_drive_mode_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DirectionsCar,
-                            contentDescription = "Drive & Workout Mode",
-                            tint = extendedColors.mutedText
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenEqualizer,
-                        modifier = Modifier.testTag("full_player_equalizer")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Equalizer,
-                            contentDescription = "Equalizer",
-                            tint = if (equalizerEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenSleepTimer,
-                        modifier = Modifier.testTag("full_player_sleep_timer")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Bedtime,
-                            contentDescription = "Sleep Timer",
-                            tint = if (sleepTimerState.isActive) extendedColors.scheduledAmber else extendedColors.mutedText
-                        )
-                    }
-                    // Switch between Video & Audio-only if video exists
-                    if (liveItem.isOfflineVideoAvailable) {
-                        IconButton(
-                            onClick = { onToggleMode(!playerState.isAudioOnlyMode) },
-                            modifier = Modifier.testTag("full_player_mode_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (playerState.isAudioOnlyMode) Icons.Rounded.Videocam else Icons.Rounded.Headphones,
-                                contentDescription = if (playerState.isAudioOnlyMode) "Switch to Video" else "Switch to Audio Only"
-                            )
-                        }
-                    }
-                }
+            val renderTopBar: @Composable () -> Unit = {
+                FullPlayerTopBar(
+                    isAudioOnlyMode = playerState.isAudioOnlyMode,
+                    isOfflineVideoAvailable = liveItem.isOfflineVideoAvailable,
+                    playlistTitle = playerState.playlistTitle,
+                    sleepTimerState = sleepTimerState,
+                    equalizerEnabled = equalizerEnabled,
+                    onCollapse = onCollapse,
+                    onEnterPipMode = onEnterPipMode,
+                    onOpenDriveMode = { isDriveMode = true },
+                    onOpenEqualizer = onOpenEqualizer,
+                    onOpenSleepTimer = onOpenSleepTimer,
+                    onToggleMode = onToggleMode
+                )
             }
 
-            Spacer(Modifier.height(16.dp))
+            val renderControlsAndExtras: @Composable (Boolean) -> Unit = { compactControls ->
+                Text(
+                    text = liveItem.title,
+                    style = if (compactControls) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
+                    fontWeight = if (compactControls) FontWeight.SemiBold else FontWeight.Normal,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(Modifier.height(if (compactControls) 4.dp else 6.dp))
+                Text(
+                    text = buildString {
+                        append(liveItem.channelName)
+                        if (hasMp3Audio) {
+                            append(" • MP3 ${liveItem.audioBitrateKbps} kbps")
+                        } else if (hasMp4Video) {
+                            append(" • MP4 Video")
+                        }
+                    },
+                    style = if (compactControls) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                    color = extendedColors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
 
-            // Media Surface with Double-Tap Seek, Horizontal Scrub, Vertical Brightness & Volume Gestures
-            if (!playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
-                var gestureHudText by remember { mutableStateOf<String?>(null) }
-                var hudClearNonce by remember { mutableIntStateOf(0) }
-                var activePlayerView by remember { mutableStateOf<PlayerView?>(null) }
-                val latestPosMs by rememberUpdatedState(playerState.positionMs)
-                val latestDurationMs by rememberUpdatedState(playerState.durationMs)
+                Spacer(Modifier.height(if (compactControls) 10.dp else 16.dp))
 
-                LaunchedEffect(hudClearNonce) {
-                    if (hudClearNonce > 0) {
-                        delay(900L)
-                        gestureHudText = null
+                // Seekbar
+                val duration = playerState.durationMs.coerceAtLeast(1L).toFloat()
+                val position = playerState.positionMs.coerceIn(0L, playerState.durationMs.coerceAtLeast(0L)).toFloat()
+                Slider(
+                    value = position,
+                    onValueChange = { onSeekTo(it.toLong()) },
+                    valueRange = 0f..duration,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("full_player_seekbar")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = formatMillis(playerState.positionMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = extendedColors.mutedText
+                    )
+                    Text(
+                        text = formatMillis(playerState.durationMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = extendedColors.mutedText
+                    )
+                }
+
+                Spacer(Modifier.height(if (compactControls) 8.dp else 16.dp))
+
+                // Primary Playback Controls
+                val canGoPrevious = playerState.queue.size > 1 || playerState.positionMs > 1500L
+                val canGoNext = playerState.queue.size > 1
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onPrevious,
+                        enabled = canGoPrevious
+                    ) {
+                        Icon(
+                            Icons.Rounded.SkipPrevious,
+                            contentDescription = if (playerState.queue.size > 1) "Previous" else "Restart track",
+                            modifier = Modifier.size(if (compactControls) 26.dp else 30.dp),
+                            tint = if (canGoPrevious) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
+                        )
+                    }
+                    IconButton(onClick = { onSeekBy(-10_000L) }) {
+                        Icon(
+                            Icons.Rounded.Replay10,
+                            contentDescription = "Rewind 10 seconds",
+                            modifier = Modifier.size(if (compactControls) 26.dp else 30.dp)
+                        )
+                    }
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        modifier = Modifier
+                            .size(if (compactControls) 56.dp else 68.dp)
+                            .testTag("full_player_play_pause"),
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                            modifier = Modifier.size(if (compactControls) 30.dp else 34.dp)
+                        )
+                    }
+                    IconButton(onClick = { onSeekBy(10_000L) }) {
+                        Icon(
+                            Icons.Rounded.Forward10,
+                            contentDescription = "Forward 10 seconds",
+                            modifier = Modifier.size(if (compactControls) 26.dp else 30.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onNext,
+                        enabled = canGoNext
+                    ) {
+                        Icon(
+                            Icons.Rounded.SkipNext,
+                            contentDescription = "Next",
+                            modifier = Modifier.size(if (compactControls) 26.dp else 30.dp),
+                            tint = if (canGoNext) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
+                        )
                     }
                 }
 
-                Box(
+                Spacer(Modifier.height(if (compactControls) 10.dp else 16.dp))
+
+                // Utility Row: Speed, Shuffle, Repeat, Queue, Stop
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(MaterialTheme.shapes.large)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .pointerInput(liveItem.id) {
-                            detectTapGestures(
-                                onTap = {
-                                    activePlayerView?.let { pv ->
-                                        if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
-                                    }
-                                },
-                                onDoubleTap = { offset ->
-                                    val isLeftHalf = offset.x < size.width / 2f
-                                    onSeekBy(if (isLeftHalf) -10_000L else 10_000L)
-                                    gestureHudText = if (isLeftHalf) "Rewind -10s" else "Forward +10s"
-                                    hudClearNonce++
-                                }
-                            )
-                        }
-                        .pointerInput(liveItem.id) {
-                            var gestureAxis = 0 // 0=none, 1=horizontal seek, 2=left brightness, 3=right volume
-                            var startX = 0f
-                            var startPosMs = 0L
-                            var totalDragX = 0f
-                            var totalDragY = 0f
-                            var startFraction = 0.5f
-                            var pendingSeekMs: Long? = null
-
-                            val activity = context as? Activity
-                            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
-
-                            detectDragGestures(
-                                onDragStart = { offset ->
-                                    gestureAxis = 0
-                                    startX = offset.x
-                                    startPosMs = latestPosMs
-                                    totalDragX = 0f
-                                    totalDragY = 0f
-                                    pendingSeekMs = null
-                                },
-                                onDragEnd = {
-                                    pendingSeekMs?.let { onSeekTo(it) }
-                                    pendingSeekMs = null
-                                    hudClearNonce++
-                                },
-                                onDragCancel = {
-                                    pendingSeekMs = null
-                                    hudClearNonce++
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    totalDragX += dragAmount.x
-                                    totalDragY += dragAmount.y
-                                    if (gestureAxis == 0 && (abs(totalDragX) > 14f || abs(totalDragY) > 14f)) {
-                                        if (abs(totalDragX) > abs(totalDragY)) {
-                                            gestureAxis = 1
-                                        } else if (startX < size.width / 2f) {
-                                            gestureAxis = 2
-                                            val currentBright = activity?.window?.attributes?.screenBrightness ?: -1f
-                                            startFraction = if (currentBright < 0f) 0.5f else currentBright.coerceIn(0.05f, 1f)
-                                        } else {
-                                            gestureAxis = 3
-                                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
-                                            startFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
-                                        }
-                                    }
-
-                                    when (gestureAxis) {
-                                        1 -> {
-                                            val target = computeSeekSwipeTargetMs(
-                                                startPositionMs = startPosMs,
-                                                dragDeltaPx = totalDragX,
-                                                surfaceWidthPx = size.width.toFloat(),
-                                                durationMs = latestDurationMs
-                                            )
-                                            pendingSeekMs = target
-                                            gestureHudText = "Seek ${formatMillis(target)}"
-                                        }
-                                        2 -> {
-                                            val next = computeVerticalGestureFraction(
-                                                startFraction = startFraction,
-                                                dragDeltaY = totalDragY,
-                                                surfaceHeightPx = size.height.toFloat()
-                                            ).coerceIn(0.05f, 1f)
-                                            activity?.window?.let { w ->
-                                                val lp = w.attributes
-                                                lp.screenBrightness = next
-                                                w.attributes = lp
-                                            }
-                                            gestureHudText = "Brightness ${(next * 100).roundToInt()}%"
-                                        }
-                                        3 -> {
-                                            val next = computeVerticalGestureFraction(
-                                                startFraction = startFraction,
-                                                dragDeltaY = totalDragY,
-                                                surfaceHeightPx = size.height.toFloat()
-                                            )
-                                            val targetVol = (next * maxVol).roundToInt().coerceIn(0, maxVol)
-                                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                                            gestureHudText = "Volume ${(next * 100).roundToInt()}%"
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        .testTag("full_player_video_surface")
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                player = exoPlayer
-                                useController = true
-                                setShowPreviousButton(false)
-                                setShowNextButton(false)
-                                activePlayerView = this
-                            }
-                        },
-                        update = { view ->
-                            activePlayerView = view
-                            if (view.player !== exoPlayer) {
-                                view.player = exoPlayer
-                            }
-                            if (!view.useController) {
-                                view.useController = true
-                            }
-                            view.setShowPreviousButton(false)
-                            view.setShowNextButton(false)
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    FilledTonalButton(
+                        onClick = onCycleSpeed,
+                        modifier = Modifier.testTag("full_player_speed")
+                    ) {
+                        Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "${playerState.playbackSpeed}x",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
 
-                    gestureHudText?.let { hudText ->
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color.Black.copy(alpha = 0.72f),
+                    FilledTonalButton(
+                        onClick = onToggleShuffle,
+                        modifier = Modifier.testTag("full_player_shuffle")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Shuffle,
+                            contentDescription = null,
+                            tint = if (playerState.isShuffleEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (playerState.isShuffleEnabled) "Shuffle On" else "Shuffle",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onToggleRepeat,
+                        modifier = Modifier.testTag("full_player_repeat")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Repeat,
+                            contentDescription = null,
+                            tint = if (playerState.repeatAll) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (playerState.repeatAll) "Repeat" else "Repeat Off",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onOpenQueue,
+                        modifier = Modifier.testTag("full_player_queue_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Queue (${playerState.queue.size})",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onStop,
+                        modifier = Modifier.testTag("full_player_stop")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Stop,
+                            contentDescription = "Stop playback",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Offline Format Availability, MP3 Conversion & Share Card
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                        .testTag("full_player_formats_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Offline Files & Sharing",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+
+                        // Availability status chips for MP4 Video & MP3 Audio
+                        Row(
                             modifier = Modifier
-                                .align(Alignment.Center)
-                                .testTag("video_gesture_hud")
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = hudText,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            val mp4Color = when {
+                                isBrokenMp4Video -> MaterialTheme.colorScheme.error
+                                hasMp4Video -> extendedColors.offlineReady
+                                else -> extendedColors.mutedText
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = mp4Color.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .border(1.dp, mp4Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                    .testTag("full_player_mp4_status_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = when {
+                                            isBrokenMp4Video -> Icons.Rounded.Refresh
+                                            hasMp4Video -> Icons.Rounded.CheckCircle
+                                            else -> Icons.Rounded.Videocam
+                                        },
+                                        contentDescription = null,
+                                        tint = mp4Color,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = when {
+                                            isBrokenMp4Video && localVideoFile != null ->
+                                                "Incomplete MP4 (${formatBytes(localVideoFile.length())})"
+                                            hasMp4Video && localVideoFile != null ->
+                                                "MP4 Ready (${formatBytes(localVideoFile.length())})"
+                                            else -> "No MP4 Video"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = mp4Color
+                                    )
+                                }
+                            }
+
+                            val mp3Color = when {
+                                hasMp3Audio -> extendedColors.offlineReady
+                                isConvertingMp3 -> extendedColors.scheduledAmber
+                                else -> extendedColors.scheduledAmber
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = mp3Color.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .border(1.dp, mp3Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                    .testTag("full_player_mp3_status_badge")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (hasMp3Audio) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
+                                        contentDescription = null,
+                                        tint = mp3Color,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = when {
+                                            hasMp3Audio && localAudioFile != null ->
+                                                "MP3 Ready (${liveItem.audioBitrateKbps} kbps • ${formatBytes(localAudioFile.length())})"
+                                            isConvertingMp3 ->
+                                                "Converting MP3 (${liveItem.audioExtractionProgress}%)..."
+                                            else ->
+                                                "MP3 Not Converted"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = mp3Color
+                                    )
+                                }
+                            }
+                        }
+
+                        // Convert Video to MP3 action if video is offline and MP3 hasn't been extracted yet
+                        if (hasMp4Video && !hasMp3Audio) {
+                            if (isConvertingMp3) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    LinearProgressIndicator(
+                                        progress = { (liveItem.audioExtractionProgress / 100f).coerceIn(0f, 1f) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                    )
+                                    Text(
+                                        text = "Converting MP4 video to ${audioQualityKbps} kbps MP3 (${liveItem.audioExtractionProgress}%)...",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = extendedColors.scheduledAmber
+                                    )
+                                }
+                            } else {
+                                Button(
+                                    onClick = { onConvertToMp3(liveItem) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("full_player_convert_mp3")
+                                ) {
+                                    Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Convert Video to MP3 ($audioQualityKbps kbps)")
+                                }
+                            }
+                        }
+
+                        // Explicit Share & Export Buttons showing MP4 / MP3 choices
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (hasMp4Video) {
+                                FilledTonalButton(
+                                    onClick = { onShareItem(liveItem, false) },
+                                    modifier = Modifier.testTag("full_player_share_mp4")
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share MP4")
+                                }
+                            }
+                            if (hasMp3Audio) {
+                                FilledTonalButton(
+                                    onClick = { onShareItem(liveItem, true) },
+                                    modifier = Modifier.testTag("full_player_share_mp3")
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share MP3")
+                                }
+                            }
+                            if (hasMp4Video) {
+                                OutlinedButton(
+                                    onClick = { onExportVideo(liveItem) },
+                                    modifier = Modifier.testTag("full_player_export_video")
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Movies")
+                                }
+                            }
+                            if (hasMp3Audio) {
+                                OutlinedButton(
+                                    onClick = { onExportAudio(liveItem) },
+                                    modifier = Modifier.testTag("full_player_export_audio")
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Music")
+                                }
+                            }
+                            if (!liveItem.id.startsWith("local_") && !liveItem.id.startsWith("cut_")) {
+                                OutlinedButton(
+                                    onClick = { onRepeatDownload(liveItem) },
+                                    modifier = Modifier.testTag("full_player_repeat_download")
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Repeat Download")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider(color = extendedColors.subtleBorder)
+                Spacer(Modifier.height(14.dp))
+
+                OfflineSuggestedClipsSection(
+                    currentTitle = liveItem.title,
+                    artistName = liveItem.channelName,
+                    suggestionsState = suggestionsState,
+                    cacheJobs = cacheJobs,
+                    allMediaMap = allMediaMap,
+                    onToggleMode = onToggleSuggestionsMode,
+                    onRefresh = onRefreshSuggestions,
+                    onPrevPage = onPrevSuggestionsPage,
+                    onNextPage = onNextSuggestionsPage,
+                    onWatchClip = onWatchSuggestedClip,
+                    onCacheClip = onCacheSuggestedClip,
+                    onDownloadClip = onDownloadSuggestedClip
+                )
+            }
+
+            if (isLandscape) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("full_player_landscape_layout"),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Left Pane: Full-height Video or Audio Visualizer Stage (never clipped at bottom)
+                    Box(
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .fillMaxHeight()
+                            .testTag("full_player_landscape_media_pane"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
+                            FullPlayerVideoStage(
+                                liveItem = liveItem,
+                                playerState = playerState,
+                                exoPlayer = exoPlayer,
+                                onSeekBy = onSeekBy,
+                                onSeekTo = onSeekTo,
+                                onToggleExpandedFullscreen = { isExpandedVideoFullscreen = true },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(MaterialTheme.shapes.large)
                             )
+                        } else {
+                            val stageSize = minOf(availableWidth * 0.50f, availableHeight - 20.dp).coerceAtLeast(160.dp)
+                            Box(
+                                modifier = Modifier.size(stageSize),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                FullAudioVisualizerStage(
+                                    title = liveItem.title,
+                                    thumbnailUrl = liveItem.thumbnailUrl,
+                                    bitrateKbps = liveItem.audioBitrateKbps,
+                                    isPlaying = playerState.isPlaying,
+                                    playbackSpeed = playerState.playbackSpeed,
+                                    onTogglePlayPause = onTogglePlayPause,
+                                    animationMode = audioAnimationMode,
+                                    onAnimationModeChange = onAudioAnimationModeChange,
+                                    exoPlayer = exoPlayer,
+                                    isVideoAvailable = isVideoAvailable,
+                                    isAudioExtracted = hasMp3Audio,
+                                    onRequestConvertToMp3 = if (hasMp4Video && !hasMp3Audio && !isConvertingMp3) {
+                                        { onConvertToMp3(liveItem) }
+                                    } else {
+                                        null
+                                    },
+                                    initialStyle = audioVisualizerStyle,
+                                    onStyleChange = onAudioVisualizerStyleChange,
+                                    turntableThemeId = turntableThemeId,
+                                    onTurntableThemeChange = onTurntableThemeChange,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                    }
+
+                    // Right Pane: Top actions + Scrollable Playback Controls, Sharing & Suggestions
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .testTag("full_player_landscape_controls_pane")
+                    ) {
+                        renderTopBar()
+                        Spacer(Modifier.height(6.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            renderControlsAndExtras(true)
+                            Spacer(Modifier.height(16.dp))
                         }
                     }
                 }
             } else {
-                FullAudioVisualizerStage(
-                    title = liveItem.title,
-                    thumbnailUrl = liveItem.thumbnailUrl,
-                    bitrateKbps = liveItem.audioBitrateKbps,
-                    isPlaying = playerState.isPlaying,
-                    playbackSpeed = playerState.playbackSpeed,
-                    onTogglePlayPause = onTogglePlayPause,
-                    animationMode = audioAnimationMode,
-                    onAnimationModeChange = onAudioAnimationModeChange,
-                    exoPlayer = exoPlayer,
-                    isVideoAvailable = isVideoAvailable,
-                    isAudioExtracted = hasMp3Audio,
-                    onRequestConvertToMp3 = if (hasMp4Video && !hasMp3Audio && !isConvertingMp3) {
-                        { onConvertToMp3(liveItem) }
-                    } else {
-                        null
-                    },
-                    initialStyle = audioVisualizerStyle,
-                    onStyleChange = onAudioVisualizerStyleChange,
-                    turntableThemeId = turntableThemeId,
-                    onTurntableThemeChange = onTurntableThemeChange
-                )
-            }
-
-            Spacer(Modifier.height(20.dp))
-
-            Text(
-                text = liveItem.title,
-                style = MaterialTheme.typography.headlineSmall,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = buildString {
-                    append(liveItem.channelName)
-                    if (hasMp3Audio) {
-                        append(" • MP3 ${liveItem.audioBitrateKbps} kbps")
-                    } else if (hasMp4Video) {
-                        append(" • MP4 Video")
-                    }
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = extendedColors.mutedText
-            )
-
-            Spacer(Modifier.height(16.dp))
-
-            // Seekbar
-            val duration = playerState.durationMs.coerceAtLeast(1L).toFloat()
-            val position = playerState.positionMs.coerceIn(0L, playerState.durationMs.coerceAtLeast(0L)).toFloat()
-            Slider(
-                value = position,
-                onValueChange = { onSeekTo(it.toLong()) },
-                valueRange = 0f..duration,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("full_player_seekbar")
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = formatMillis(playerState.positionMs),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = extendedColors.mutedText
-                )
-                Text(
-                    text = formatMillis(playerState.durationMs),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = extendedColors.mutedText
-                )
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // Primary Playback Controls
-            val canGoPrevious = playerState.queue.size > 1 || playerState.positionMs > 1500L
-            val canGoNext = playerState.queue.size > 1
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onPrevious,
-                    enabled = canGoPrevious
-                ) {
-                    Icon(
-                        Icons.Rounded.SkipPrevious,
-                        contentDescription = if (playerState.queue.size > 1) "Previous" else "Restart track",
-                        modifier = Modifier.size(30.dp),
-                        tint = if (canGoPrevious) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
-                    )
-                }
-                IconButton(onClick = { onSeekBy(-10_000L) }) {
-                    Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 10 seconds", modifier = Modifier.size(30.dp))
-                }
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier
-                        .size(68.dp)
-                        .testTag("full_player_play_pause"),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                ) {
-                    Icon(
-                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                        modifier = Modifier.size(34.dp)
-                    )
-                }
-                IconButton(onClick = { onSeekBy(10_000L) }) {
-                    Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10 seconds", modifier = Modifier.size(30.dp))
-                }
-                IconButton(
-                    onClick = onNext,
-                    enabled = canGoNext
-                ) {
-                    Icon(
-                        Icons.Rounded.SkipNext,
-                        contentDescription = "Next",
-                        modifier = Modifier.size(30.dp),
-                        tint = if (canGoNext) MaterialTheme.colorScheme.onBackground else extendedColors.mutedText.copy(alpha = 0.4f)
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // Utility Row: Speed, Shuffle, Repeat, Queue, Stop
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(
-                    onClick = onCycleSpeed,
-                    modifier = Modifier.testTag("full_player_speed")
-                ) {
-                    Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "${playerState.playbackSpeed}x",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onToggleShuffle,
-                    modifier = Modifier.testTag("full_player_shuffle")
-                ) {
-                    Icon(
-                        Icons.Rounded.Shuffle,
-                        contentDescription = null,
-                        tint = if (playerState.isShuffleEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (playerState.isShuffleEnabled) "Shuffle On" else "Shuffle",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onToggleRepeat,
-                    modifier = Modifier.testTag("full_player_repeat")
-                ) {
-                    Icon(
-                        Icons.Rounded.Repeat,
-                        contentDescription = null,
-                        tint = if (playerState.repeatAll) MaterialTheme.colorScheme.primary else extendedColors.mutedText,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = if (playerState.repeatAll) "Repeat" else "Repeat Off",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-
-                FilledTonalButton(
-                    onClick = onOpenQueue,
-                    modifier = Modifier.testTag("full_player_queue_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "Queue (${playerState.queue.size})",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-
-                IconButton(
-                    onClick = onStop,
-                    modifier = Modifier.testTag("full_player_stop")
-                ) {
-                    Icon(
-                        Icons.Rounded.Stop,
-                        contentDescription = "Stop playback",
-                        tint = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // Offline Format Availability, MP3 Conversion & Share Card
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
-                    .testTag("full_player_formats_card")
-            ) {
+                // Portrait Layout
                 Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .testTag("full_player_portrait_layout"),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(
-                        text = "Offline Files & Sharing",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    // Availability status chips for MP4 Video & MP3 Audio
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val mp4Color = if (hasMp4Video) extendedColors.offlineReady else extendedColors.mutedText
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = mp4Color.copy(alpha = 0.14f),
+                    renderTopBar()
+                    Spacer(Modifier.height(16.dp))
+                    if (!playerState.isAudioOnlyMode && liveItem.isOfflineVideoAvailable) {
+                        FullPlayerVideoStage(
+                            liveItem = liveItem,
+                            playerState = playerState,
+                            exoPlayer = exoPlayer,
+                            onSeekBy = onSeekBy,
+                            onSeekTo = onSeekTo,
+                            onToggleExpandedFullscreen = { isExpandedVideoFullscreen = true },
                             modifier = Modifier
-                                .border(1.dp, mp4Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
-                                .testTag("full_player_mp4_status_badge")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (hasMp4Video) Icons.Rounded.CheckCircle else Icons.Rounded.Videocam,
-                                    contentDescription = null,
-                                    tint = mp4Color,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = if (hasMp4Video && localVideoFile != null) {
-                                        "MP4 Ready (${formatBytes(localVideoFile.length())})"
-                                    } else {
-                                        "No MP4 Video"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = mp4Color
-                                )
-                            }
-                        }
-
-                        val mp3Color = when {
-                            hasMp3Audio -> extendedColors.offlineReady
-                            isConvertingMp3 -> extendedColors.scheduledAmber
-                            else -> extendedColors.scheduledAmber
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = mp3Color.copy(alpha = 0.14f),
-                            modifier = Modifier
-                                .border(1.dp, mp3Color.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
-                                .testTag("full_player_mp3_status_badge")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (hasMp3Audio) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
-                                    contentDescription = null,
-                                    tint = mp3Color,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = when {
-                                        hasMp3Audio && localAudioFile != null ->
-                                            "MP3 Ready (${liveItem.audioBitrateKbps} kbps • ${formatBytes(localAudioFile.length())})"
-                                        isConvertingMp3 ->
-                                            "Converting MP3 (${liveItem.audioExtractionProgress}%)..."
-                                        else ->
-                                            "MP3 Not Converted"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = mp3Color
-                                )
-                            }
-                        }
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(MaterialTheme.shapes.large)
+                        )
+                    } else {
+                        FullAudioVisualizerStage(
+                            title = liveItem.title,
+                            thumbnailUrl = liveItem.thumbnailUrl,
+                            bitrateKbps = liveItem.audioBitrateKbps,
+                            isPlaying = playerState.isPlaying,
+                            playbackSpeed = playerState.playbackSpeed,
+                            onTogglePlayPause = onTogglePlayPause,
+                            animationMode = audioAnimationMode,
+                            onAnimationModeChange = onAudioAnimationModeChange,
+                            exoPlayer = exoPlayer,
+                            isVideoAvailable = isVideoAvailable,
+                            isAudioExtracted = hasMp3Audio,
+                            onRequestConvertToMp3 = if (hasMp4Video && !hasMp3Audio && !isConvertingMp3) {
+                                { onConvertToMp3(liveItem) }
+                            } else {
+                                null
+                            },
+                            initialStyle = audioVisualizerStyle,
+                            onStyleChange = onAudioVisualizerStyleChange,
+                            turntableThemeId = turntableThemeId,
+                            onTurntableThemeChange = onTurntableThemeChange
+                        )
                     }
-
-                    // Convert Video to MP3 action if video is offline and MP3 hasn't been extracted yet
-                    if (hasMp4Video && !hasMp3Audio) {
-                        if (isConvertingMp3) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                LinearProgressIndicator(
-                                    progress = { (liveItem.audioExtractionProgress / 100f).coerceIn(0f, 1f) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                )
-                                Text(
-                                    text = "Converting MP4 video to ${audioQualityKbps} kbps MP3 (${liveItem.audioExtractionProgress}%)...",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = extendedColors.scheduledAmber
-                                )
-                            }
-                        } else {
-                            Button(
-                                onClick = { onConvertToMp3(liveItem) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("full_player_convert_mp3")
-                            ) {
-                                Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Convert Video to MP3 ($audioQualityKbps kbps)")
-                            }
-                        }
-                    }
-
-                    // Explicit Share & Export Buttons showing MP4 / MP3 choices
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (hasMp4Video) {
-                            FilledTonalButton(
-                                onClick = { onShareItem(liveItem, false) },
-                                modifier = Modifier.testTag("full_player_share_mp4")
-                            ) {
-                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Share MP4")
-                            }
-                        }
-                        if (hasMp3Audio) {
-                            FilledTonalButton(
-                                onClick = { onShareItem(liveItem, true) },
-                                modifier = Modifier.testTag("full_player_share_mp3")
-                            ) {
-                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Share MP3")
-                            }
-                        }
-                        if (hasMp4Video) {
-                            OutlinedButton(
-                                onClick = { onExportVideo(liveItem) },
-                                modifier = Modifier.testTag("full_player_export_video")
-                            ) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Movies")
-                            }
-                        }
-                        if (hasMp3Audio) {
-                            OutlinedButton(
-                                onClick = { onExportAudio(liveItem) },
-                                modifier = Modifier.testTag("full_player_export_audio")
-                            ) {
-                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Music")
-                            }
-                        }
-                    }
+                    Spacer(Modifier.height(20.dp))
+                    renderControlsAndExtras(false)
+                    Spacer(Modifier.height(24.dp))
                 }
             }
+        }
+    }
+}
 
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(14.dp))
+@Composable
+private fun FullPlayerTopBar(
+    isAudioOnlyMode: Boolean,
+    isOfflineVideoAvailable: Boolean,
+    playlistTitle: String?,
+    sleepTimerState: SleepTimerState,
+    equalizerEnabled: Boolean,
+    onCollapse: () -> Unit,
+    onEnterPipMode: () -> Unit,
+    onOpenDriveMode: () -> Unit,
+    onOpenEqualizer: () -> Unit,
+    onOpenSleepTimer: () -> Unit,
+    onToggleMode: (Boolean) -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = onCollapse,
+            modifier = Modifier.testTag("full_player_collapse")
+        ) {
+            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Minimize player")
+        }
 
-            OfflineSuggestedClipsSection(
-                currentTitle = liveItem.title,
-                artistName = liveItem.channelName,
-                suggestionsState = suggestionsState,
-                cacheJobs = cacheJobs,
-                allMediaMap = allMediaMap,
-                onToggleMode = onToggleSuggestionsMode,
-                onRefresh = onRefreshSuggestions,
-                onPrevPage = onPrevSuggestionsPage,
-                onNextPage = onNextSuggestionsPage,
-                onWatchClip = onWatchSuggestedClip,
-                onCacheClip = onCacheSuggestedClip,
-                onDownloadClip = onDownloadSuggestedClip
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 4.dp)
+        ) {
+            Text(
+                text = if (isAudioOnlyMode) "AUDIO MODE" else "OFFLINE VIDEO",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+            if (sleepTimerState.isActive) {
+                val mins = sleepTimerState.remainingSeconds / 60
+                val secs = sleepTimerState.remainingSeconds % 60
+                Text(
+                    text = String.format("Sleep in %02d:%02d", mins, secs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extendedColors.scheduledAmber,
+                    maxLines = 1
+                )
+            } else if (!playlistTitle.isNullOrBlank()) {
+                Text(
+                    text = playlistTitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extendedColors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
 
-            Spacer(Modifier.height(24.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.horizontalScroll(rememberScrollState())
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !isAudioOnlyMode &&
+                isOfflineVideoAvailable
+            ) {
+                IconButton(
+                    onClick = onEnterPipMode,
+                    modifier = Modifier.testTag("full_player_pip_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PictureInPictureAlt,
+                        contentDescription = "Picture in Picture",
+                        tint = extendedColors.mutedText
+                    )
+                }
+            }
+            IconButton(
+                onClick = onOpenDriveMode,
+                modifier = Modifier.testTag("full_player_drive_mode_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DirectionsCar,
+                    contentDescription = "Drive & Workout Mode",
+                    tint = extendedColors.mutedText
+                )
+            }
+            IconButton(
+                onClick = onOpenEqualizer,
+                modifier = Modifier.testTag("full_player_equalizer")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Equalizer,
+                    contentDescription = "Equalizer",
+                    tint = if (equalizerEnabled) MaterialTheme.colorScheme.primary else extendedColors.mutedText
+                )
+            }
+            IconButton(
+                onClick = onOpenSleepTimer,
+                modifier = Modifier.testTag("full_player_sleep_timer")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bedtime,
+                    contentDescription = "Sleep Timer",
+                    tint = if (sleepTimerState.isActive) extendedColors.scheduledAmber else extendedColors.mutedText
+                )
+            }
+            if (isOfflineVideoAvailable) {
+                IconButton(
+                    onClick = { onToggleMode(!isAudioOnlyMode) },
+                    modifier = Modifier.testTag("full_player_mode_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (isAudioOnlyMode) Icons.Rounded.Videocam else Icons.Rounded.Headphones,
+                        contentDescription = if (isAudioOnlyMode) "Switch to Video" else "Switch to Audio Only"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun FullPlayerVideoStage(
+    liveItem: MediaItemEntity,
+    playerState: OfflinePlayerState,
+    exoPlayer: Player?,
+    onSeekBy: (Long) -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onToggleExpandedFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var hudClearNonce by remember { mutableIntStateOf(0) }
+    var activePlayerView by remember { mutableStateOf<PlayerView?>(null) }
+    val latestPosMs by rememberUpdatedState(playerState.positionMs)
+    val latestDurationMs by rememberUpdatedState(playerState.durationMs)
+    val latestToggleFullscreen by rememberUpdatedState(onToggleExpandedFullscreen)
+
+    LaunchedEffect(hudClearNonce) {
+        if (hudClearNonce > 0) {
+            delay(900L)
+            gestureHudText = null
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .background(Color.Black)
+            .pointerInput(liveItem.id) {
+                detectTapGestures(
+                    onTap = {
+                        activePlayerView?.let { pv ->
+                            if (pv.isControllerFullyVisible) pv.hideController() else pv.showController()
+                        }
+                    },
+                    onDoubleTap = { offset ->
+                        val isLeftHalf = offset.x < size.width / 2f
+                        onSeekBy(if (isLeftHalf) -10_000L else 10_000L)
+                        gestureHudText = if (isLeftHalf) "Rewind -10s" else "Forward +10s"
+                        hudClearNonce++
+                    }
+                )
+            }
+            .pointerInput(liveItem.id) {
+                var gestureAxis = 0 // 0=none, 1=horizontal seek, 2=left brightness, 3=right volume
+                var startX = 0f
+                var startPosMs = 0L
+                var totalDragX = 0f
+                var totalDragY = 0f
+                var startFraction = 0.5f
+                var pendingSeekMs: Long? = null
+
+                val activity = context as? Activity
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        gestureAxis = 0
+                        startX = offset.x
+                        startPosMs = latestPosMs
+                        totalDragX = 0f
+                        totalDragY = 0f
+                        pendingSeekMs = null
+                    },
+                    onDragEnd = {
+                        pendingSeekMs?.let { onSeekTo(it) }
+                        pendingSeekMs = null
+                        hudClearNonce++
+                    },
+                    onDragCancel = {
+                        pendingSeekMs = null
+                        hudClearNonce++
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        totalDragX += dragAmount.x
+                        totalDragY += dragAmount.y
+                        if (gestureAxis == 0 && (abs(totalDragX) > 14f || abs(totalDragY) > 14f)) {
+                            if (abs(totalDragX) > abs(totalDragY)) {
+                                gestureAxis = 1
+                            } else if (startX < size.width / 2f) {
+                                gestureAxis = 2
+                                val currentBright = activity?.window?.attributes?.screenBrightness ?: -1f
+                                startFraction = if (currentBright < 0f) 0.5f else currentBright.coerceIn(0.05f, 1f)
+                            } else {
+                                gestureAxis = 3
+                                val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
+                                startFraction = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                            }
+                        }
+
+                        when (gestureAxis) {
+                            1 -> {
+                                val target = computeSeekSwipeTargetMs(
+                                    startPositionMs = startPosMs,
+                                    dragDeltaPx = totalDragX,
+                                    surfaceWidthPx = size.width.toFloat(),
+                                    durationMs = latestDurationMs
+                                )
+                                pendingSeekMs = target
+                                gestureHudText = "Seek ${formatMillis(target)}"
+                            }
+                            2 -> {
+                                val next = computeVerticalGestureFraction(
+                                    startFraction = startFraction,
+                                    dragDeltaY = totalDragY,
+                                    surfaceHeightPx = size.height.toFloat()
+                                ).coerceIn(0.05f, 1f)
+                                activity?.window?.let { w ->
+                                    val lp = w.attributes
+                                    lp.screenBrightness = next
+                                    w.attributes = lp
+                                }
+                                gestureHudText = "Brightness ${(next * 100).roundToInt()}%"
+                            }
+                            3 -> {
+                                val next = computeVerticalGestureFraction(
+                                    startFraction = startFraction,
+                                    dragDeltaY = totalDragY,
+                                    surfaceHeightPx = size.height.toFloat()
+                                )
+                                val targetVol = (next * maxVol).roundToInt().coerceIn(0, maxVol)
+                                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                gestureHudText = "Volume ${(next * 100).roundToInt()}%"
+                            }
+                        }
+                    }
+                )
+            }
+            .testTag("full_player_video_surface")
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    player = exoPlayer
+                    useController = true
+                    setShowPreviousButton(false)
+                    setShowNextButton(false)
+                    setFullscreenButtonClickListener {
+                        latestToggleFullscreen()
+                    }
+                    activePlayerView = this
+                }
+            },
+            update = { view ->
+                activePlayerView = view
+                if (view.player !== exoPlayer) {
+                    view.player = exoPlayer
+                }
+                if (!view.useController) {
+                    view.useController = true
+                }
+                view.setShowPreviousButton(false)
+                view.setShowNextButton(false)
+                view.setFullscreenButtonClickListener {
+                    latestToggleFullscreen()
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        gestureHudText?.let { hudText ->
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .testTag("video_gesture_hud")
+            ) {
+                Text(
+                    text = hudText,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
         }
     }
 }
@@ -1382,148 +1641,6 @@ private fun OfflineSuggestedClipsSection(
                 }
             }
             else -> {
-                pageItems.forEach { clip ->
-                    val savedEntity = allMediaMap[clip.id]
-                    val activeJob = cacheJobs[clip.id]
-                    val cacheStatus = remember(clip.id, clip.directStreamUrl, savedEntity?.localVideoPath) {
-                        AppCache.getClipCacheStatus(
-                            context = context,
-                            clipId = clip.id,
-                            directStreamUrl = clip.directStreamUrl ?: savedEntity?.directStreamUrl,
-                            youtubeVideoId = clip.youtubeVideoId
-                        )
-                    }
-                    val isOffline = savedEntity?.isOfflineVideoAvailable == true
-                    val isCaching = activeJob?.isActive == true
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(12.dp))
-                            .clickable { onWatchClip(clip) }
-                            .testTag("offline_suggestion_${clip.id}")
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(100.dp)
-                                        .aspectRatio(16f / 9f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                ) {
-                                    AsyncImage(
-                                        model = clip.thumbnailUrl,
-                                        contentDescription = clip.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                    if (clip.durationSeconds > 0L) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
-                                            shape = RoundedCornerShape(4.dp),
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(3.dp)
-                                        ) {
-                                            Text(
-                                                text = formatDurationSeconds(clip.durationSeconds),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = clip.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = listOfNotNull(
-                                            clip.channelName.takeIf { it.isNotBlank() },
-                                            clip.publishedLabel.takeIf { it.isNotBlank() }
-                                        ).joinToString(" • "),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = extendedColors.mutedText,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            Spacer(Modifier.height(8.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = { onWatchClip(clip) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(40.dp)
-                                        .testTag("suggestion_watch_${clip.id}")
-                                ) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Watch", maxLines = 1)
-                                }
-
-                                OutlinedButton(
-                                    onClick = { onCacheClip(clip) },
-                                    enabled = !isCaching && !cacheStatus.isFullyCached,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(40.dp)
-                                        .testTag("suggestion_cache_${clip.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = if (cacheStatus.isFullyCached) Icons.Rounded.CheckCircle else Icons.Rounded.Cached,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = when {
-                                            isCaching -> "${activeJob?.progressPercent ?: 0}%"
-                                            cacheStatus.isFullyCached -> "Cached"
-                                            else -> "Cache"
-                                        },
-                                        maxLines = 1
-                                    )
-                                }
-
-                                FilledTonalButton(
-                                    onClick = { onDownloadClip(clip) },
-                                    enabled = !isCaching && !isOffline,
-                                    modifier = Modifier
-                                        .weight(1.1f)
-                                        .height(40.dp)
-                                        .testTag("suggestion_download_${clip.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = if (isOffline) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(if (isOffline) "Saved" else "Download", maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // Top pagination bar
                 SuggestionsPaginationBar(
                     safePage = safePage,
