@@ -1804,6 +1804,15 @@ class YouTubeFeedService {
                 userAgent = TV_USER_AGENT,
                 origin = "https://www.youtube.com",
                 sendAuth = signedIn
+            ),
+            InnerTubeClientConfig(
+                clientName = "WEB_EMBEDDED_PLAYER",
+                clientVersion = "1.20241120.01.00",
+                youtubeClientId = "56",
+                userAgent = DESKTOP_USER_AGENT,
+                origin = "https://www.youtube.com",
+                embedUrl = "https://www.youtube.com/",
+                sendAuth = signedIn
             )
         )
         val anonymousFriendlyClients = listOf(
@@ -1845,15 +1854,6 @@ class YouTubeFeedService {
                 embedUrl = "https://www.youtube.com/",
                 sendAuth = false
             ),
-            InnerTubeClientConfig(
-                clientName = "WEB_EMBEDDED_PLAYER",
-                clientVersion = "1.20241120.01.00",
-                youtubeClientId = "56",
-                userAgent = DESKTOP_USER_AGENT,
-                origin = "https://www.youtube.com",
-                embedUrl = "https://www.youtube.com/",
-                sendAuth = signedIn
-            ),
             // iOS typically returns HLS manifests; keep after progressive-MP4 clients
             InnerTubeClientConfig(
                 clientName = "IOS",
@@ -1869,7 +1869,6 @@ class YouTubeFeedService {
 
         if (signedIn) {
             addAll(webClients)
-            addAll(anonymousFriendlyClients)
         } else {
             addAll(anonymousFriendlyClients)
             addAll(webClients)
