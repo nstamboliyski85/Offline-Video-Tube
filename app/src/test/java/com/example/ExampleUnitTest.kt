@@ -31,7 +31,11 @@ import com.example.data.media.resolveTargetMp3SampleRate
 import com.example.data.media.resolveUniqueLocalFile
 import com.example.data.media.sanitizeMediaDisplayTitle
 import com.example.data.media.sanitizeMediaFileName
+import com.example.data.remote.CapturedStreamKind
 import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.appendPoTokenIfMissing
+import com.example.data.remote.classifyCapturedStreamCandidate
+import com.example.data.remote.extractPoTokenFromUrl
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
 import com.example.data.remote.sanitizeCapturedStreamUrl
@@ -1219,6 +1223,9 @@ class ExampleUnitTest {
                             out.write(hdr.toByteArray())
                             out.write(body)
                         }
+                        requestLine.contains("/forbidden") -> {
+                            out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        }
                         else -> {
                             out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                         }
@@ -1235,11 +1242,49 @@ class ExampleUnitTest {
             assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/html", allowHls = true))
             assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/html", allowHls = false))
             assertTrue(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/mp4", allowHls = false))
+            assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/forbidden", allowHls = false))
             assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/missing", allowHls = false))
         } finally {
             runCatching { server.close() }
             worker.join(1000L)
         }
+    }
+
+    @Test
+    fun classifyCapturedStreamCandidate_identifiesAdaptiveStreamsStripsRangesAndPreservesPoToken() {
+        val adaptiveVid = "https://rr2---sn.googlevideo.com/videoplayback?expire=2000000000&itag=136&mime=video%2Fmp4&sparams=expire%2Citag%2Cmime&sig=s1&n=n1&pot=POT_ABC_123&range=0-131071&rn=4&rbuf=15000&ump=1&srfvp=1"
+        val vidCandidate = classifyCapturedStreamCandidate(adaptiveVid)
+        assertTrue(vidCandidate != null)
+        assertEquals(CapturedStreamKind.ADAPTIVE_MP4_VIDEO, vidCandidate!!.kind)
+        assertEquals("136", vidCandidate.itag)
+        assertEquals("POT_ABC_123", vidCandidate.poToken)
+        assertEquals(
+            "https://rr2---sn.googlevideo.com/videoplayback?expire=2000000000&itag=136&mime=video%2Fmp4&sparams=expire%2Citag%2Cmime&sig=s1&n=n1&pot=POT_ABC_123",
+            vidCandidate.cleanUrl
+        )
+
+        val adaptiveAud = "https://rr2---sn.googlevideo.com/videoplayback?expire=2000000000&itag=140&mime=audio%2Fmp4&sparams=expire%2Citag&sig=s2&range=0-65535&rn=2"
+        val audCandidate = classifyCapturedStreamCandidate(adaptiveAud)
+        assertTrue(audCandidate != null)
+        assertEquals(CapturedStreamKind.ADAPTIVE_MP4_AUDIO, audCandidate!!.kind)
+        assertNull(audCandidate.poToken)
+        assertEquals(
+            "https://rr2---sn.googlevideo.com/videoplayback?expire=2000000000&itag=140&mime=audio%2Fmp4&sparams=expire%2Citag&sig=s2&pot=POT_ABC_123",
+            appendPoTokenIfMissing(audCandidate.cleanUrl, vidCandidate.poToken)
+        )
+        assertEquals("POT_ABC_123", extractPoTokenFromUrl(adaptiveVid))
+
+        // WebM adaptive VP9 + Opus
+        val webmVid = classifyCapturedStreamCandidate("https://rr3---sn.googlevideo.com/videoplayback?itag=247&mime=video%2Fwebm&range=0-999")
+        assertEquals(CapturedStreamKind.ADAPTIVE_WEBM_VIDEO, webmVid?.kind)
+        val webmAud = classifyCapturedStreamCandidate("https://rr3---sn.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm&rn=1")
+        assertEquals(CapturedStreamKind.ADAPTIVE_WEBM_AUDIO, webmAud?.kind)
+
+        // SABR / OTF / HLS / blob must be rejected
+        assertNull(classifyCapturedStreamCandidate("https://rr1---sn.googlevideo.com/videoplayback?itag=136&sabr=1"))
+        assertNull(classifyCapturedStreamCandidate("https://rr1---sn.googlevideo.com/videoplayback?itag=136&otf=1"))
+        assertNull(classifyCapturedStreamCandidate("https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"))
+        assertNull(classifyCapturedStreamCandidate("blob:https://m.youtube.com/uuid"))
     }
 }
 

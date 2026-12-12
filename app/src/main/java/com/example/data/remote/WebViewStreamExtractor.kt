@@ -23,9 +23,55 @@ import java.net.URLDecoder
 import com.example.data.media.AppCache
 
 private val PROGRESSIVE_ITAGS = setOf("18", "22", "37", "59", "78")
+private val ADAPTIVE_MP4_VIDEO_ITAGS = mapOf(
+    "136" to 720,
+    "298" to 710,
+    "135" to 480,
+    "134" to 360,
+    "137" to 350, // Prefer 720p/480p first for faster reliable mobile caching, 1080p still supported
+    "299" to 340,
+    "133" to 240,
+    "160" to 144
+)
+private val ADAPTIVE_WEBM_VIDEO_ITAGS = mapOf(
+    "247" to 720,
+    "302" to 710,
+    "244" to 480,
+    "243" to 360,
+    "248" to 350,
+    "303" to 340,
+    "242" to 240,
+    "278" to 144
+)
+private val ADAPTIVE_MP4_AUDIO_ITAGS = mapOf(
+    "140" to 256,
+    "141" to 320,
+    "139" to 128
+)
+private val ADAPTIVE_WEBM_AUDIO_ITAGS = mapOf(
+    "251" to 256,
+    "250" to 160,
+    "249" to 128
+)
 private val VOLATILE_PLAYBACK_PARAMS = setOf("range", "rn", "rbuf", "ump", "srfvp")
 private val DIRECT_MEDIA_EXTENSIONS = setOf(
     ".mp4", ".m4a", ".mp3", ".webm", ".mov", ".m4v", ".mkv", ".aac", ".ogg", ".opus", ".wav", ".flac"
+)
+
+internal enum class CapturedStreamKind {
+    PROGRESSIVE_VIDEO,
+    ADAPTIVE_MP4_VIDEO,
+    ADAPTIVE_WEBM_VIDEO,
+    ADAPTIVE_MP4_AUDIO,
+    ADAPTIVE_WEBM_AUDIO
+}
+
+internal data class CapturedPlaybackCandidate(
+    val cleanUrl: String,
+    val kind: CapturedStreamKind,
+    val itag: String? = null,
+    val qualityScore: Int = 0,
+    val poToken: String? = null
 )
 
 private fun splitRawQueryPairs(url: String): Pair<String, List<Pair<String, String>>>? {
@@ -44,6 +90,175 @@ private fun splitRawQueryPairs(url: String): Pair<String, List<Pair<String, Stri
         }
     }
     return base to pairs
+}
+
+private fun stripVolatilePlaybackParams(url: String): String? {
+    val (base, pairs) = splitRawQueryPairs(url) ?: return null
+    val signedParams = pairs.firstOrNull { it.first.equals("sparams", ignoreCase = true) }
+        ?.second
+        ?.let { encoded ->
+            runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(encoded)
+        }
+        ?.split(',')
+        ?.map { it.trim().lowercase() }
+        ?.filter { it.isNotEmpty() }
+        ?.toSet()
+        ?: emptySet()
+
+    val kept = pairs.filter { (key, _) ->
+        val keyLower = key.lowercase()
+        keyLower !in VOLATILE_PLAYBACK_PARAMS || keyLower in signedParams
+    }
+    return if (kept.isEmpty()) {
+        base
+    } else {
+        val query = kept.joinToString("&") { (k, v) ->
+            if (v.isEmpty()) k else "$k=$v"
+        }
+        "$base?$query"
+    }
+}
+
+internal fun extractPoTokenFromUrl(rawUrl: String): String? {
+    val (_, pairs) = splitRawQueryPairs(rawUrl.trim()) ?: return null
+    return pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }
+        ?.second
+        ?.takeIf { it.isNotBlank() }
+}
+
+internal fun appendPoTokenIfMissing(url: String, poToken: String?): String {
+    if (poToken.isNullOrBlank()) return url
+    if (!url.contains("googlevideo.com", ignoreCase = true)) return url
+    if (url.contains("&pot=", ignoreCase = true) || url.contains("?pot=", ignoreCase = true)) return url
+    val sep = if (url.contains('?')) '&' else '?'
+    return "$url${sep}pot=$poToken"
+}
+
+internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCandidate? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return null
+    val lower = trimmed.lowercase()
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+    if (lower.startsWith("blob:") ||
+        lower.startsWith("data:") ||
+        lower.contains(".m3u8") ||
+        lower.contains("hls_playlist") ||
+        lower.contains("source=yt_otf") ||
+        lower.contains("otf=1") ||
+        lower.contains("sabr=1")
+    ) {
+        return null
+    }
+
+    if (lower.contains("googlevideo.com") || lower.contains("/videoplayback")) {
+        val (_, pairs) = splitRawQueryPairs(trimmed) ?: return null
+        val itag = pairs.firstOrNull { it.first.equals("itag", ignoreCase = true) }?.second?.trim()
+        val mime = pairs.firstOrNull { it.first.equals("mime", ignoreCase = true) }
+            ?.second
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            ?.lowercase()
+            .orEmpty()
+        val poToken = pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }?.second?.takeIf { it.isNotBlank() }
+
+        val cleanUrl = if (lower.contains("googlevideo.com")) {
+            stripVolatilePlaybackParams(trimmed) ?: return null
+        } else {
+            trimmed
+        }
+
+        if (itag != null) {
+            when {
+                itag in PROGRESSIVE_ITAGS -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.PROGRESSIVE_VIDEO,
+                    itag = itag,
+                    qualityScore = if (itag == "22") 720 else 360,
+                    poToken = poToken
+                )
+                itag in ADAPTIVE_MP4_VIDEO_ITAGS -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_MP4_VIDEO,
+                    itag = itag,
+                    qualityScore = ADAPTIVE_MP4_VIDEO_ITAGS[itag] ?: 360,
+                    poToken = poToken
+                )
+                itag in ADAPTIVE_WEBM_VIDEO_ITAGS -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_WEBM_VIDEO,
+                    itag = itag,
+                    qualityScore = ADAPTIVE_WEBM_VIDEO_ITAGS[itag] ?: 360,
+                    poToken = poToken
+                )
+                itag in ADAPTIVE_MP4_AUDIO_ITAGS -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_MP4_AUDIO,
+                    itag = itag,
+                    qualityScore = ADAPTIVE_MP4_AUDIO_ITAGS[itag] ?: 128,
+                    poToken = poToken
+                )
+                itag in ADAPTIVE_WEBM_AUDIO_ITAGS -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_WEBM_AUDIO,
+                    itag = itag,
+                    qualityScore = ADAPTIVE_WEBM_AUDIO_ITAGS[itag] ?: 160,
+                    poToken = poToken
+                )
+            }
+        }
+
+        if (mime.isNotBlank()) {
+            when {
+                mime.startsWith("video/mp4") -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_MP4_VIDEO,
+                    itag = itag,
+                    qualityScore = 300,
+                    poToken = poToken
+                )
+                mime.startsWith("video/webm") -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_WEBM_VIDEO,
+                    itag = itag,
+                    qualityScore = 300,
+                    poToken = poToken
+                )
+                mime.startsWith("audio/mp4") -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_MP4_AUDIO,
+                    itag = itag,
+                    qualityScore = 128,
+                    poToken = poToken
+                )
+                mime.startsWith("audio/webm") -> return CapturedPlaybackCandidate(
+                    cleanUrl = cleanUrl,
+                    kind = CapturedStreamKind.ADAPTIVE_WEBM_AUDIO,
+                    itag = itag,
+                    qualityScore = 128,
+                    poToken = poToken
+                )
+            }
+        }
+
+        if (!lower.contains("googlevideo.com") && !lower.contains("videoonly=true")) {
+            return CapturedPlaybackCandidate(
+                cleanUrl = cleanUrl,
+                kind = CapturedStreamKind.PROGRESSIVE_VIDEO,
+                itag = itag,
+                qualityScore = 500,
+                poToken = poToken
+            )
+        }
+        return null
+    }
+
+    sanitizeCapturedStreamUrl(trimmed)?.let { directClean ->
+        return CapturedPlaybackCandidate(
+            cleanUrl = directClean,
+            kind = CapturedStreamKind.PROGRESSIVE_VIDEO,
+            qualityScore = 500
+        )
+    }
+    return null
 }
 
 internal fun isProgressiveVideoPlaybackUrl(url: String): Boolean {
@@ -111,30 +326,7 @@ internal fun sanitizeCapturedStreamUrl(rawUrl: String): String? {
         if (!lower.contains("googlevideo.com")) {
             return trimmed
         }
-        val (base, pairs) = splitRawQueryPairs(trimmed) ?: return null
-        val signedParams = pairs.firstOrNull { it.first.equals("sparams", ignoreCase = true) }
-            ?.second
-            ?.let { encoded ->
-                runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(encoded)
-            }
-            ?.split(',')
-            ?.map { it.trim().lowercase() }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-            ?: emptySet()
-
-        val kept = pairs.filter { (key, _) ->
-            val keyLower = key.lowercase()
-            keyLower !in VOLATILE_PLAYBACK_PARAMS || keyLower in signedParams
-        }
-        return if (kept.isEmpty()) {
-            base
-        } else {
-            val query = kept.joinToString("&") { (k, v) ->
-                if (v.isEmpty()) k else "$k=$v"
-            }
-            "$base?$query"
-        }
+        return stripVolatilePlaybackParams(trimmed)
     }
 
     if ((lower.startsWith("http://") || lower.startsWith("https://")) &&

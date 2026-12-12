@@ -1306,12 +1306,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { it.delete() }
                 }
             }
-            AppCache.removeClipFromCache(
-                context = appContext,
-                clipId = clip.id,
-                directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
-                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-            )
+            if (AppCache.hasWebPlayerCapturedStream(appContext, clip.id)) {
+                AppCache.clearBufferedCacheOnly(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+            } else {
+                AppCache.removeClipFromCache(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+            }
 
             val freshClip = clip.copy(
                 directStreamUrl = if (!clip.youtubeVideoId.isNullOrBlank()) null else clip.directStreamUrl
@@ -1515,11 +1524,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val existing = repository.getMediaById(clip.id)
             val streamHint = clip.directStreamUrl ?: existing?.directStreamUrl
                 ?: AppCache.getRegisteredStreamUrl(context, clip.id)
-            val ext = resolveStreamMediaExtension(
+            val rawExt = resolveStreamMediaExtension(
                 streamUrl = streamHint,
                 fallbackSourceUrl = clip.sourceUrl,
                 isAudioHint = clip.platformName.contains("Audio", ignoreCase = true)
             )
+            val cachedHeader = AppCache.readCachedClipHeader(
+                context = context,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
+                maxBytes = 16
+            )
+            val isEbmlWebm = cachedHeader.size >= 4 &&
+                (cachedHeader[0].toInt() and 0xFF) == 0x1A &&
+                (cachedHeader[1].toInt() and 0xFF) == 0x45 &&
+                (cachedHeader[2].toInt() and 0xFF) == 0xDF &&
+                (cachedHeader[3].toInt() and 0xFF) == 0xA3
+            val ext = when {
+                isEbmlWebm -> "webm"
+                cachedHeader.size >= 8 && String(cachedHeader, 4, 4, Charsets.ISO_8859_1) == "ftyp" ->
+                    if (isAudioMediaExtension(rawExt)) rawExt else "mp4"
+                else -> rawExt
+            }
             val isAudioOnly = isAudioMediaExtension(ext)
 
             val existingFile = if (isAudioOnly) {

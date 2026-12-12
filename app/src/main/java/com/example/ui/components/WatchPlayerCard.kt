@@ -115,7 +115,11 @@ import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
 import com.example.data.media.isValidLocalMediaFile
+import com.example.data.remote.CapturedStreamKind
 import com.example.data.remote.YouTubeFeedService
+import com.example.data.remote.appendPoTokenIfMissing
+import com.example.data.remote.classifyCapturedStreamCandidate
+import com.example.data.remote.extractPoTokenFromUrl
 import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.ui.theme.LocalExtendedColors
 import java.io.File
@@ -188,6 +192,9 @@ fun WatchPlayerCard(
     }
     val isFullyCached = cacheStatus.isFullyCached
     val isPartiallyCached = cacheStatus.isPartiallyCached
+    val hasCapturedWebStream = remember(clip.id, cacheTick) {
+        AppCache.hasWebPlayerCapturedStream(context, clip.id)
+    }
 
     var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
     var exoError by remember(clip.id, activeDirectStream, autoPlayNonce) { mutableStateOf(false) }
@@ -376,7 +383,16 @@ fun WatchPlayerCard(
                                 streamHost.endsWith(".youtube.com", true) ||
                                 streamHost.equals("googlevideo.com", true) ||
                                 streamHost.endsWith(".googlevideo.com", true)
-                            val effectiveOrigin = if (streamUserAgent?.contains("Mobile", ignoreCase = true) == true) {
+                            val isBrowserUa = streamUserAgent.isNullOrBlank() ||
+                                streamUserAgent.contains("Mozilla/5.0", ignoreCase = true) ||
+                                streamUserAgent.contains("AppleWebKit/", ignoreCase = true)
+                            val registeredReferer = AppCache.getRegisteredReferer(context, clip.id)
+                            val effectiveOrigin = registeredReferer?.let { ref ->
+                                runCatching {
+                                    val u = Uri.parse(ref)
+                                    if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else null
+                                }.getOrNull()
+                            } ?: if (streamUserAgent?.contains("Mobile", ignoreCase = true) == true) {
                                 "https://m.youtube.com"
                             } else {
                                 "https://www.youtube.com"
@@ -390,11 +406,11 @@ fun WatchPlayerCard(
                                         setUserAgent(streamUserAgent)
                                     }
                                     val headers = mutableMapOf<String, String>()
-                                    if (isYouTubeRelated) {
-                                        headers["Referer"] = "$effectiveOrigin/"
+                                    if (isYouTubeRelated && isBrowserUa) {
+                                        headers["Referer"] = registeredReferer ?: "$effectiveOrigin/"
                                         headers["Origin"] = effectiveOrigin
                                     }
-                                    if (!streamCookieHeader.isNullOrBlank()) {
+                                    if (!streamCookieHeader.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
                                         headers["Cookie"] = streamCookieHeader
                                     }
                                     if (headers.isNotEmpty()) {
@@ -777,12 +793,40 @@ fun WatchPlayerCard(
                             "${clip.id}_${webPlayerMode.name}_${targetUrl}_auth_${isYouTubeSignedIn}_nonce_${autoPlayNonce}"
                         val capturedOnce = remember(webViewKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
                         val lastInterceptedStream = remember(webViewKey) { java.util.concurrent.atomic.AtomicReference<String?>(null) }
+                        val capturedPoToken = remember(webViewKey) { java.util.concurrent.atomic.AtomicReference<String?>(null) }
+                        val capturedRequestUa = remember(webViewKey) { java.util.concurrent.atomic.AtomicReference<String?>(YouTubeFeedService.MOBILE_USER_AGENT) }
+                        val capturedReferer = remember(webViewKey) {
+                            val defaultRef = when {
+                                webPlayerMode == WebPlayerMode.YOUTUBE_WEB && !ytId.isNullOrBlank() -> "https://m.youtube.com/"
+                                !ytId.isNullOrBlank() -> "https://www.youtube.com/"
+                                else -> clip.sourceUrl
+                            }
+                            java.util.concurrent.atomic.AtomicReference<String?>(defaultRef)
+                        }
+                        val bestProgScore = remember(webViewKey) { java.util.concurrent.atomic.AtomicInteger(-1) }
+                        val bestAdaptiveVideoScore = remember(webViewKey) { java.util.concurrent.atomic.AtomicInteger(-1) }
+                        val bestAdaptiveAudioScore = remember(webViewKey) { java.util.concurrent.atomic.AtomicInteger(-1) }
 
                         val hookPlayEventsJs = remember {
                             """
                             (function() {
-                              if (window.__offlineYtPlayHooked) return;
+                              if (window.__offlineYtPlayHooked) {
+                                if (typeof window.__offlineYtScanStreams === 'function') {
+                                  window.__offlineYtScanStreams();
+                                }
+                                return;
+                              }
                               window.__offlineYtPlayHooked = true;
+                              var reportedUrls = {};
+                              function reportUrl(u) {
+                                try {
+                                  if (!u || typeof u !== 'string') return;
+                                  if (u.indexOf('http') !== 0) return;
+                                  if (reportedUrls[u]) return;
+                                  reportedUrls[u] = true;
+                                  AndroidPlaybackBridge.onNetworkUrl(u);
+                                } catch (e) {}
+                              }
                               function readVideoSrc(v) {
                                 if (!v) return '';
                                 var s = v.currentSrc || v.src || '';
@@ -792,22 +836,102 @@ fun WatchPlayerCard(
                                 }
                                 return s || '';
                               }
+                              function scanStreamingData(sd) {
+                                if (!sd) return;
+                                try {
+                                  var lists = [sd.formats, sd.adaptiveFormats];
+                                  for (var i = 0; i < lists.length; i++) {
+                                    var arr = lists[i];
+                                    if (!arr || !arr.length) continue;
+                                    for (var j = 0; j < arr.length; j++) {
+                                      var f = arr[j];
+                                      if (f && typeof f.url === 'string' && f.url.indexOf('http') === 0) {
+                                        reportUrl(f.url);
+                                      }
+                                    }
+                                  }
+                                } catch (e) {}
+                              }
+                              window.__offlineYtScanStreams = function() {
+                                try {
+                                  if (window.performance && typeof window.performance.getEntriesByType === 'function') {
+                                    var entries = window.performance.getEntriesByType('resource');
+                                    for (var i = 0; i < entries.length; i++) {
+                                      var name = entries[i] && entries[i].name;
+                                      if (name && (name.indexOf('googlevideo.com') !== -1 || name.indexOf('/videoplayback') !== -1 || name.indexOf('.mp4') !== -1)) {
+                                        reportUrl(name);
+                                      }
+                                    }
+                                  }
+                                  if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.streamingData) {
+                                    scanStreamingData(window.ytInitialPlayerResponse.streamingData);
+                                  }
+                                  var mp = document.getElementById('movie_player');
+                                  if (mp && typeof mp.getPlayerResponse === 'function') {
+                                    var pr = mp.getPlayerResponse();
+                                    if (pr && pr.streamingData) scanStreamingData(pr.streamingData);
+                                  }
+                                } catch (e) {}
+                              };
+                              if (typeof window.fetch === 'function' && !window.__offlineYtFetchHooked) {
+                                window.__offlineYtFetchHooked = true;
+                                var origFetch = window.fetch;
+                                window.fetch = function(input, init) {
+                                  try {
+                                    var u = (typeof input === 'string') ? input : (input && input.url);
+                                    if (u && (u.indexOf('googlevideo.com') !== -1 || u.indexOf('/videoplayback') !== -1)) {
+                                      reportUrl(u);
+                                    }
+                                  } catch (e) {}
+                                  return origFetch.apply(this, arguments).then(function(resp) {
+                                    try {
+                                      var ru = resp && resp.url ? resp.url : '';
+                                      if (ru.indexOf('/youtubei/v1/player') !== -1 && resp.clone) {
+                                        resp.clone().json().then(function(j) {
+                                          if (j && j.streamingData) scanStreamingData(j.streamingData);
+                                        }).catch(function(){});
+                                      }
+                                    } catch (e) {}
+                                    return resp;
+                                  });
+                                };
+                              }
+                              if (window.XMLHttpRequest && !window.__offlineYtXhrHooked) {
+                                window.__offlineYtXhrHooked = true;
+                                var origOpen = window.XMLHttpRequest.prototype.open;
+                                window.XMLHttpRequest.prototype.open = function(method, url) {
+                                  try {
+                                    if (typeof url === 'string' && (url.indexOf('googlevideo.com') !== -1 || url.indexOf('/videoplayback') !== -1)) {
+                                      reportUrl(url);
+                                    }
+                                  } catch (e) {}
+                                  return origOpen.apply(this, arguments);
+                                };
+                              }
                               document.addEventListener('play', function(ev) {
                                 try {
                                   var v = ev.target;
+                                  window.__offlineYtScanStreams();
                                   AndroidPlaybackBridge.onMediaPlay(v && v.tagName === 'VIDEO' && !v.error ? readVideoSrc(v) : '');
                                 } catch (e) {}
                               }, true);
-                              ['playing', 'canplay', 'loadeddata'].forEach(function(evtName) {
+                              ['playing', 'canplay', 'loadeddata', 'progress'].forEach(function(evtName) {
                                 document.addEventListener(evtName, function(ev) {
                                   try {
                                     var v = ev.target;
                                     if (v && v.tagName === 'VIDEO' && !v.error && v.readyState >= 1) {
+                                      window.__offlineYtScanStreams();
                                       AndroidPlaybackBridge.onStreamReady(readVideoSrc(v));
                                     }
                                   } catch (e) {}
                                 }, true);
                               });
+                              window.__offlineYtScanStreams();
+                              if (!window.__offlineYtPollTimer) {
+                                window.__offlineYtPollTimer = setInterval(function() {
+                                  window.__offlineYtScanStreams();
+                                }, 1500);
+                              }
                             })();
                             """.trimIndent()
                         }
@@ -862,33 +986,143 @@ fun WatchPlayerCard(
                                         }
                                     }
 
-                                    fun tryCaptureStream(rawUrl: String?) {
+                                    fun collectYouTubeCookies(fallbackUrl: String? = null): String? {
+                                        return runCatching {
+                                            cookieManager.flush()
+                                            if (ytId != null) {
+                                                listOfNotNull(
+                                                    cookieManager.getCookie("https://www.youtube.com"),
+                                                    cookieManager.getCookie("https://m.youtube.com"),
+                                                    cookieManager.getCookie("https://youtube.com"),
+                                                    fallbackUrl?.let { cookieManager.getCookie(it) }
+                                                ).filter { it.isNotBlank() }.distinct().joinToString("; ").ifBlank { null }
+                                            } else {
+                                                listOfNotNull(
+                                                    cookieManager.getCookie(clip.sourceUrl),
+                                                    fallbackUrl?.let { cookieManager.getCookie(it) }
+                                                ).filter { it.isNotBlank() }.distinct().joinToString("; ").ifBlank { null }
+                                            }
+                                        }.getOrNull()
+                                    }
+
+                                    fun processObservedWebUrl(
+                                        rawUrl: String?,
+                                        requestHeaders: Map<String, String>? = null
+                                    ) {
                                         if (rawUrl.isNullOrBlank()) return
-                                        val cleanUrl = sanitizeCapturedStreamUrl(rawUrl) ?: return
-                                        if (!capturedOnce.compareAndSet(false, true)) return
-                                        mainHandler.post {
-                                            runCatching { cookieManager.flush() }
-                                            val cookies = runCatching {
-                                                if (ytId != null) {
-                                                    listOfNotNull(
-                                                        cookieManager.getCookie("https://www.youtube.com"),
-                                                        cookieManager.getCookie("https://m.youtube.com"),
-                                                        cookieManager.getCookie("https://youtube.com")
-                                                    ).filter { it.isNotBlank() }.joinToString("; ").ifBlank { null }
-                                                } else {
-                                                    listOfNotNull(
-                                                        cookieManager.getCookie(clip.sourceUrl),
-                                                        cookieManager.getCookie(cleanUrl)
-                                                    ).filter { it.isNotBlank() }.distinct().joinToString("; ").ifBlank { null }
-                                                }
-                                            }.getOrNull()
-                                            onStreamCaptured(
-                                                clip.id,
-                                                cleanUrl,
-                                                settings.userAgentString,
-                                                cookies
-                                            )
+                                        extractPoTokenFromUrl(rawUrl)?.let { pot ->
+                                            capturedPoToken.set(pot)
                                         }
+                                        requestHeaders?.forEach { (k, v) ->
+                                            if (k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
+                                                capturedRequestUa.set(v)
+                                            } else if (k.equals("Referer", ignoreCase = true) && v.isNotBlank()) {
+                                                capturedReferer.set(v)
+                                            }
+                                        }
+
+                                        val candidate = classifyCapturedStreamCandidate(rawUrl) ?: return
+                                        val effectivePot = candidate.poToken ?: capturedPoToken.get()
+                                        val urlWithPot = appendPoTokenIfMissing(candidate.cleanUrl, effectivePot)
+                                        val effectiveUa = capturedRequestUa.get() ?: YouTubeFeedService.MOBILE_USER_AGENT
+                                        val effectiveRef = capturedReferer.get()
+                                        val cookies = collectYouTubeCookies(urlWithPot)
+
+                                        when (candidate.kind) {
+                                            CapturedStreamKind.PROGRESSIVE_VIDEO -> {
+                                                lastInterceptedStream.set(urlWithPot)
+                                                val prevScore = bestProgScore.get()
+                                                if (candidate.qualityScore > prevScore &&
+                                                    bestProgScore.compareAndSet(prevScore, candidate.qualityScore)
+                                                ) {
+                                                    mainHandler.post {
+                                                        AppCache.registerClipStream(
+                                                            context = context,
+                                                            clipId = clip.id,
+                                                            streamUrl = urlWithPot,
+                                                            youtubeVideoId = ytId,
+                                                            userAgent = effectiveUa,
+                                                            cookieHeader = cookies,
+                                                            refererUrl = effectiveRef,
+                                                            poToken = effectivePot
+                                                        )
+                                                        if (capturedOnce.compareAndSet(false, true) || candidate.qualityScore > prevScore) {
+                                                            onStreamCaptured(clip.id, urlWithPot, effectiveUa, cookies)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            CapturedStreamKind.ADAPTIVE_MP4_VIDEO,
+                                            CapturedStreamKind.ADAPTIVE_WEBM_VIDEO -> {
+                                                val isWebm = candidate.kind == CapturedStreamKind.ADAPTIVE_WEBM_VIDEO
+                                                val rank = (if (!isWebm) 10_000 else 0) + candidate.qualityScore
+                                                val prev = bestAdaptiveVideoScore.get()
+                                                if (rank > prev && bestAdaptiveVideoScore.compareAndSet(prev, rank)) {
+                                                    mainHandler.post {
+                                                        AppCache.registerAdaptiveWebStreams(
+                                                            context = context,
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            videoUrl = urlWithPot,
+                                                            videoIsWebm = isWebm,
+                                                            poToken = effectivePot,
+                                                            userAgent = effectiveUa,
+                                                            cookieHeader = cookies,
+                                                            refererUrl = effectiveRef
+                                                        )
+                                                    }
+                                                } else if (!effectivePot.isNullOrBlank()) {
+                                                    mainHandler.post {
+                                                        AppCache.registerAdaptiveWebStreams(
+                                                            context = context,
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            poToken = effectivePot,
+                                                            userAgent = effectiveUa,
+                                                            cookieHeader = cookies,
+                                                            refererUrl = effectiveRef
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            CapturedStreamKind.ADAPTIVE_MP4_AUDIO,
+                                            CapturedStreamKind.ADAPTIVE_WEBM_AUDIO -> {
+                                                val isWebm = candidate.kind == CapturedStreamKind.ADAPTIVE_WEBM_AUDIO
+                                                val rank = (if (!isWebm) 10_000 else 0) + candidate.qualityScore
+                                                val prev = bestAdaptiveAudioScore.get()
+                                                if (rank > prev && bestAdaptiveAudioScore.compareAndSet(prev, rank)) {
+                                                    mainHandler.post {
+                                                        AppCache.registerAdaptiveWebStreams(
+                                                            context = context,
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            audioUrl = urlWithPot,
+                                                            audioIsWebm = isWebm,
+                                                            poToken = effectivePot,
+                                                            userAgent = effectiveUa,
+                                                            cookieHeader = cookies,
+                                                            refererUrl = effectiveRef
+                                                        )
+                                                    }
+                                                } else if (!effectivePot.isNullOrBlank()) {
+                                                    mainHandler.post {
+                                                        AppCache.registerAdaptiveWebStreams(
+                                                            context = context,
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            poToken = effectivePot,
+                                                            userAgent = effectiveUa,
+                                                            cookieHeader = cookies,
+                                                            refererUrl = effectiveRef
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    fun tryCaptureStream(rawUrl: String?) {
+                                        processObservedWebUrl(rawUrl, null)
                                     }
 
                                     addJavascriptInterface(
@@ -896,6 +1130,7 @@ fun WatchPlayerCard(
                                             @JavascriptInterface
                                             fun onMediaPlay(verifiedSrc: String?) {
                                                 mainHandler.post {
+                                                    forceWebPlayer = true
                                                     val candidate = verifiedSrc?.trim()?.takeIf { it.isNotBlank() }
                                                         ?: lastInterceptedStream.get()
                                                     tryCaptureStream(candidate)
@@ -912,6 +1147,11 @@ fun WatchPlayerCard(
                                                         ?: lastInterceptedStream.get()
                                                     tryCaptureStream(candidate)
                                                 }
+                                            }
+
+                                            @JavascriptInterface
+                                            fun onNetworkUrl(url: String?) {
+                                                processObservedWebUrl(url, null)
                                             }
                                         },
                                         "AndroidPlaybackBridge"
@@ -940,6 +1180,9 @@ fun WatchPlayerCard(
                                     webViewClient = object : WebViewClient() {
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
+                                            if (!url.isNullOrBlank()) {
+                                                capturedReferer.set(url)
+                                            }
                                             view?.evaluateJavascript(hookPlayEventsJs, null)
                                             view?.evaluateJavascript(autoConsentJs, null)
                                             if (isWebViewPausedByOffline && view != null) {
@@ -949,11 +1192,7 @@ fun WatchPlayerCard(
 
                                         override fun onLoadResource(view: WebView?, url: String?) {
                                             super.onLoadResource(view, url)
-                                            url?.let { raw ->
-                                                sanitizeCapturedStreamUrl(raw)?.let { clean ->
-                                                    lastInterceptedStream.set(clean)
-                                                }
-                                            }
+                                            processObservedWebUrl(url, null)
                                         }
 
                                         override fun shouldInterceptRequest(
@@ -961,9 +1200,7 @@ fun WatchPlayerCard(
                                             request: WebResourceRequest?
                                         ): WebResourceResponse? {
                                             request?.url?.toString()?.let { raw ->
-                                                sanitizeCapturedStreamUrl(raw)?.let { clean ->
-                                                    lastInterceptedStream.set(clean)
-                                                }
+                                                processObservedWebUrl(raw, request.requestHeaders)
                                             }
                                             return super.shouldInterceptRequest(view, request)
                                         }
@@ -1127,6 +1364,23 @@ fun WatchPlayerCard(
                                                 ) {
                                                     Icon(Icons.Rounded.AccountCircle, contentDescription = "Sign in to YouTube", modifier = Modifier.size(16.dp))
                                                     Text("Sign in", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                        if (hasCapturedWebStream) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = extendedColors.offlineReady.copy(alpha = 0.88f),
+                                                contentColor = Color.Black,
+                                                modifier = Modifier.testTag("web_player_stream_captured_badge")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "Stream captured", modifier = Modifier.size(14.dp))
+                                                    Text("Captured", style = MaterialTheme.typography.labelSmall)
                                                 }
                                             }
                                         }
