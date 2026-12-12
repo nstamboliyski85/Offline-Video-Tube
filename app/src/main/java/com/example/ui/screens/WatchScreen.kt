@@ -143,6 +143,7 @@ fun WatchScreen(
     onRemoveRecentSearch: (String) -> Unit = {},
     onClearRecentSearches: () -> Unit = {},
     onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
+    onOpenCacheInfo: (String?) -> Unit = {},
     keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -494,6 +495,7 @@ fun WatchScreen(
                     onRepeatDownload = { onRepeatDownload(activeClip) },
                     pauseExternalNonce = watchState.pauseMainPlayerNonce,
                     onMainPlayerStartedPlaying = onMainPlayerStartedPlaying,
+                    onOpenCacheInfo = { onOpenCacheInfo(activeClip.id) },
                     keepScreenAwake = keepScreenAwake
                 )
             }

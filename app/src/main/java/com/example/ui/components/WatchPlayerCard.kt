@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -157,6 +158,7 @@ fun WatchPlayerCard(
     onShareOffline: (MediaItemEntity, Boolean) -> Unit = { _, _ -> },
     pauseExternalNonce: Long = 0L,
     onMainPlayerStartedPlaying: () -> Unit = {},
+    onOpenCacheInfo: () -> Unit = {},
     keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -409,14 +411,16 @@ fun WatchPlayerCard(
                                 .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
                                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-                            AppCache.registerClipStream(
-                                context = context,
-                                clipId = clip.id,
-                                streamUrl = activeDirectStream,
-                                youtubeVideoId = clip.youtubeVideoId,
-                                userAgent = streamUserAgent,
-                                cookieHeader = streamCookieHeader
-                            )
+                            if (!isHlsStream) {
+                                AppCache.registerClipStream(
+                                    context = context,
+                                    clipId = clip.id,
+                                    streamUrl = activeDirectStream,
+                                    youtubeVideoId = clip.youtubeVideoId,
+                                    userAgent = streamUserAgent,
+                                    cookieHeader = streamCookieHeader
+                                )
+                            }
 
                             val mediaItem = MediaItem.Builder()
                                 .setUri(activeDirectStream)
@@ -1415,42 +1419,63 @@ fun WatchPlayerCard(
                         }
                     }
                     val isBatchJobActive = activeCacheJob?.isActive == true
-                    if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached || isBatchJobActive) {
-                        Spacer(Modifier.width(8.dp))
-                        val badgeColor = if ((isPartiallyCached || isBatchJobActive) && !isDownloaded && !isFullyCached) {
-                            extendedColors.scheduledAmber
-                        } else {
-                            extendedColors.offlineReady
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = badgeColor.copy(alpha = 0.16f)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = "Status",
-                                    tint = badgeColor,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = when {
-                                        isDownloaded -> "SAVED FROM CACHE"
-                                        isAudioDownloaded -> "MP3/AUDIO"
-                                        isBatchJobActive && activeCacheJob?.state == CacheJobState.EXPORTING -> "SAVING MP4"
-                                        isBatchJobActive && activeCacheJob?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING MP3"
-                                        isBatchJobActive -> "CACHING ${activeCacheJob?.progressPercent ?: 0}%"
-                                        isFullyCached -> "CACHED 100%"
-                                        else -> "CACHING ${cacheStatus.progressPercent}%"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = badgeColor
-                                )
+                    val isBatchJobFailed = activeCacheJob?.state == CacheJobState.FAILED
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached || isBatchJobActive || isBatchJobFailed) {
+                            Spacer(Modifier.width(8.dp))
+                            val badgeColor = when {
+                                isBatchJobFailed -> MaterialTheme.colorScheme.error
+                                (isPartiallyCached || isBatchJobActive) && !isDownloaded && !isFullyCached -> extendedColors.scheduledAmber
+                                else -> extendedColors.offlineReady
                             }
+                            Surface(
+                                onClick = onOpenCacheInfo,
+                                shape = RoundedCornerShape(8.dp),
+                                color = badgeColor.copy(alpha = 0.16f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.CheckCircle,
+                                        contentDescription = "Status",
+                                        tint = badgeColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = when {
+                                            isBatchJobFailed -> "CACHE FAILED"
+                                            isDownloaded -> "SAVED FROM CACHE"
+                                            isAudioDownloaded -> "MP3/AUDIO"
+                                            isBatchJobActive && activeCacheJob?.state == CacheJobState.EXPORTING -> "SAVING MP4"
+                                            isBatchJobActive && activeCacheJob?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING MP3"
+                                            isBatchJobActive -> "CACHING ${activeCacheJob?.progressPercent ?: 0}%"
+                                            isFullyCached -> "CACHED 100%"
+                                            else -> "CACHING ${cacheStatus.progressPercent}%"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = badgeColor
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = onOpenCacheInfo,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("watch_card_cache_info_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = "Cache & download status info",
+                                tint = if (isBatchJobFailed) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            )
                         }
                     }
                 }

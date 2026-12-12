@@ -102,6 +102,20 @@ class BatchCacheManager(
     private val _jobs = MutableStateFlow<Map<String, ClipCacheJob>>(emptyMap())
     val jobs: StateFlow<Map<String, ClipCacheJob>> = _jobs.asStateFlow()
 
+    private val _diagnostics = MutableStateFlow<List<CacheDownloadDiagnosticEntry>>(emptyList())
+    val diagnostics: StateFlow<List<CacheDownloadDiagnosticEntry>> = _diagnostics.asStateFlow()
+
+    fun recordDiagnostic(entry: CacheDownloadDiagnosticEntry) {
+        _diagnostics.update { current ->
+            val withoutSameClip = current.filterNot { it.clipId == entry.clipId }
+            (listOf(entry) + withoutSameClip).take(40)
+        }
+    }
+
+    fun clearDiagnostics() {
+        _diagnostics.value = emptyList()
+    }
+
     fun getClipForJob(clipId: String): YouTubeFeedClip? = activeClips[clipId]
 
     fun enqueueClips(
@@ -184,6 +198,16 @@ class BatchCacheManager(
         forceRedownload: Boolean = false
     ) {
         val appContext = context.applicationContext
+        var lastSourceLabel: String? = null
+        var lastAttemptDetails: String? = null
+        recordDiagnostic(
+            CacheDownloadDiagnosticEntry(
+                clipId = clip.id,
+                title = clip.title,
+                stage = CacheDownloadStage.IN_PROGRESS,
+                statusHeadline = "Preparing cache job..."
+            )
+        )
         try {
             val existing = repository.getMediaById(clip.id)
             val existingOfflineVideo = existing?.localVideoPath?.let(::File)
@@ -216,15 +240,34 @@ class BatchCacheManager(
                         youtubeVideoId = clip.youtubeVideoId ?: existing.youtubeVideoId
                     )
                 }
+                val fileSize = existingOfflineVideo.length()
+                val savedLabel = existing.savedLocationLabel
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "App Offline Storage (offline_videos/${existingOfflineVideo.name})"
                 updateJob(clip.id) {
                     it.copy(
                         state = CacheJobState.COMPLETED,
                         progressPercent = 100,
-                        cachedBytes = existingOfflineVideo.length(),
-                        totalBytes = existingOfflineVideo.length(),
+                        cachedBytes = fileSize,
+                        totalBytes = fileSize,
                         errorMessage = null
                     )
                 }
+                recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.SUCCESS,
+                        statusHeadline = "Already downloaded offline",
+                        sourceLabel = "Local Offline File",
+                        cacheOk = !getRemoveFromCacheAfterDownload(),
+                        cachedBytes = fileSize,
+                        totalBytes = fileSize,
+                        downloadOk = true,
+                        savedLocation = savedLabel,
+                        downloadedBytes = fileSize
+                    )
+                )
                 AppCache.notifyCacheChanged()
                 return
             }
@@ -295,12 +338,25 @@ class BatchCacheManager(
                     )
                 }
 
+                recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.IN_PROGRESS,
+                        statusHeadline = "Resolving progressive MP4/audio stream...",
+                        cachedBytes = initialCacheStatus.cachedBytes,
+                        totalBytes = initialCacheStatus.contentLength
+                    )
+                )
+
                 var resolvedStream = resolvePlayableStream(
                     appContext = appContext,
                     clip = clip,
                     savedDirectUrl = if (forceRedownload) null else existing?.directStreamUrl,
                     forceFresh = forceRedownload
                 )
+                lastSourceLabel = resolvedStream.sourceLabel
+                lastAttemptDetails = resolvedStream.attemptTrace.takeIf { it.isNotEmpty() }?.joinToString("\n")
                 streamHint = resolvedStream.url
                 resolvedAudioFallback = resolvedStream.isAudioOnly
 
@@ -317,6 +373,16 @@ class BatchCacheManager(
                     youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
                     userAgent = resolvedStream.userAgent,
                     cookieHeader = resolvedStream.cookieHeader
+                )
+                recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.IN_PROGRESS,
+                        statusHeadline = "Downloading stream to cache...",
+                        sourceLabel = lastSourceLabel,
+                        attemptDetails = lastAttemptDetails
+                    )
                 )
 
                 var validationError: String? = null
@@ -402,25 +468,33 @@ class BatchCacheManager(
                 AppCache.markClipFullyBuffered(appContext, clip.id)
             }
 
+            val postCacheStatus = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = streamHint,
+                youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+            )
+
+            var exportedInfo: ExportedStorageInfo? = null
             if (autoSaveToStorage) {
                 updateJob(clip.id) {
                     it.copy(state = CacheJobState.EXPORTING, progressPercent = 100)
                 }
-                val exportedPath = ensureExportedToOfflineStorage(
+                exportedInfo = ensureExportedToOfflineStorage(
                     appContext = appContext,
                     clip = clip,
                     streamHint = streamHint,
                     forceAudioOnly = resolvedAudioFallback,
                     forceRedownload = forceRedownload
                 )
-                if (exportedPath.isNullOrBlank()) {
+                if (exportedInfo == null) {
                     throw IllegalStateException("Cached stream could not be exported to offline storage.")
                 }
 
                 if (autoExtractAudio && !resolvedAudioFallback) {
                     val item = repository.getMediaById(clip.id)
                     if (item != null && !item.isOfflineAudioAvailable) {
-                        extractAudioForItem(clip.id, item, exportedPath)
+                        extractAudioForItem(clip.id, item, exportedInfo.path)
                     }
                 }
 
@@ -449,6 +523,40 @@ class BatchCacheManager(
                     errorMessage = null
                 )
             }
+            if (exportedInfo != null) {
+                val keptInCache = !getRemoveFromCacheAfterDownload()
+                recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.SUCCESS,
+                        statusHeadline = if (keptInCache) "Cached & saved offline" else "Saved offline & cleaned cache",
+                        sourceLabel = lastSourceLabel ?: "Stream Cache",
+                        cacheOk = keptInCache,
+                        cachedBytes = maxOf(postCacheStatus.cachedBytes, finalStatus.cachedBytes),
+                        totalBytes = postCacheStatus.contentLength,
+                        downloadOk = true,
+                        savedLocation = exportedInfo.savedLocationLabel,
+                        downloadedBytes = exportedInfo.fileSizeBytes,
+                        attemptDetails = lastAttemptDetails
+                    )
+                )
+            } else {
+                recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.CACHED_ONLY,
+                        statusHeadline = "Cached 100% (ready to save offline)",
+                        sourceLabel = lastSourceLabel ?: "Stream Cache",
+                        cacheOk = true,
+                        cachedBytes = postCacheStatus.cachedBytes,
+                        totalBytes = postCacheStatus.contentLength,
+                        downloadOk = false,
+                        attemptDetails = lastAttemptDetails
+                    )
+                )
+            }
             AppCache.notifyCacheChanged()
         } catch (ce: CancellationException) {
             _jobs.update { it - clip.id }
@@ -456,23 +564,58 @@ class BatchCacheManager(
             throw ce
         } catch (t: Throwable) {
             val message = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Caching failed"
+            val traceDetails = (t as? CacheResolutionException)?.attemptDetails ?: lastAttemptDetails
+            val partialStatus = AppCache.getClipCacheStatus(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = clip.directStreamUrl,
+                youtubeVideoId = clip.youtubeVideoId
+            )
             updateJob(clip.id) {
                 it.copy(
                     state = CacheJobState.FAILED,
                     errorMessage = message
                 )
             }
+            recordDiagnostic(
+                CacheDownloadDiagnosticEntry(
+                    clipId = clip.id,
+                    title = clip.title,
+                    stage = CacheDownloadStage.FAILED,
+                    statusHeadline = "Cache / download failed",
+                    sourceLabel = lastSourceLabel,
+                    cacheOk = false,
+                    cachedBytes = partialStatus.cachedBytes,
+                    totalBytes = partialStatus.contentLength,
+                    downloadOk = false,
+                    errorMessage = message,
+                    attemptDetails = traceDetails
+                )
+            )
             AppCache.notifyCacheChanged()
             onNotify("\"${clip.title}\": $message")
         }
     }
+
+    private class CacheResolutionException(
+        message: String,
+        val attemptDetails: String? = null
+    ) : IllegalStateException(message)
+
+    private data class ExportedStorageInfo(
+        val path: String,
+        val savedLocationLabel: String,
+        val fileSizeBytes: Long
+    )
 
     private data class ResolvedCacheStream(
         val url: String,
         val userAgent: String? = null,
         val cookieHeader: String? = null,
         val fromRegisteredCache: Boolean = false,
-        val isAudioOnly: Boolean = false
+        val isAudioOnly: Boolean = false,
+        val sourceLabel: String = "Direct Stream",
+        val attemptTrace: List<String> = emptyList()
     )
 
     private suspend fun resolvePlayableStream(
@@ -499,41 +642,29 @@ class BatchCacheManager(
                         cookieHeader = AppCache.getRegisteredCookieHeader(appContext, clip.id)
                             ?: feedService.getYouTubeCookieHeader(),
                         fromRegisteredCache = true,
-                        isAudioOnly = isAudio
+                        isAudioOnly = isAudio,
+                        sourceLabel = "Registered Stream URL"
                     )
                 }
             }
 
-            val apiRes = feedService.resolveYouTubePlaybackUrl(videoId)
-            if (apiRes is YouTubeFeedService.PlaybackResolutionResult.Stream &&
-                !apiRes.isHls &&
-                !apiRes.url.contains(".m3u8", ignoreCase = true)
-            ) {
-                return ResolvedCacheStream(
-                    url = apiRes.url,
-                    userAgent = apiRes.userAgent,
-                    cookieHeader = apiRes.cookieHeader ?: feedService.getYouTubeCookieHeader()
-                )
-            }
-
-            // Fallback: try high-quality audio-only mirror stream (M4A/MP3) when video MP4 is blocked or HLS-only
-            feedService.resolveAudioFallbackForCache(videoId)?.let { audioRes ->
-                return ResolvedCacheStream(
-                    url = audioRes.url,
-                    userAgent = audioRes.userAgent,
-                    cookieHeader = null,
-                    isAudioOnly = true
-                )
-            }
-
-            when (apiRes) {
-                is YouTubeFeedService.PlaybackResolutionResult.Stream -> {
-                    throw IllegalStateException(
-                        "Stream uses adaptive HLS (.m3u8); direct MP4/audio cache unavailable."
+            when (val res = feedService.resolveProgressiveStreamForCache(videoId, preferAudioOnly = false)) {
+                is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
+                    return ResolvedCacheStream(
+                        url = res.url,
+                        userAgent = res.userAgent,
+                        cookieHeader = res.cookieHeader ?: feedService.getYouTubeCookieHeader(),
+                        isAudioOnly = res.isAudioOnly,
+                        sourceLabel = res.sourceLabel,
+                        attemptTrace = res.attemptTrace
                     )
                 }
-                is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
-                    throw IllegalStateException(apiRes.reason)
+                is YouTubeFeedService.CacheStreamResolutionResult.Unavailable -> {
+                    val details = res.attemptTrace.takeIf { it.isNotEmpty() }?.joinToString("\n")
+                    throw CacheResolutionException(
+                        message = res.reason,
+                        attemptDetails = details
+                    )
                 }
             }
         }
@@ -552,6 +683,7 @@ class BatchCacheManager(
 
         var resolvedUa: String? = AppCache.getRegisteredUserAgent(appContext, clip.id)
         var resolvedCookie: String? = AppCache.getRegisteredCookieHeader(appContext, clip.id)
+        var sourceLabel = if (registeredNonYt != null) "Registered Stream URL" else "Direct URL"
 
         if (direct.isNullOrBlank() && webViewExtractor != null) {
             val targetPage = clip.embedUrl?.takeIf { it.isNotBlank() } ?: clip.sourceUrl
@@ -560,24 +692,26 @@ class BatchCacheManager(
                     direct = webRes.url
                     resolvedUa = webRes.userAgent
                     resolvedCookie = webRes.cookieHeader
+                    sourceLabel = "WebView Extractor"
                 }
                 is YouTubeFeedService.PlaybackResolutionResult.Blocked -> {
-                    throw IllegalStateException(webRes.reason)
+                    throw CacheResolutionException(webRes.reason)
                 }
             }
         }
 
         if (direct.isNullOrBlank()) {
-            throw IllegalStateException("No direct stream URL found for \"${clip.title}\".")
+            throw CacheResolutionException("No direct stream URL found for \"${clip.title}\".")
         }
         if (direct.contains(".m3u8", ignoreCase = true)) {
-            throw IllegalStateException("HLS (.m3u8) streams cannot be batch-cached as MP4.")
+            throw CacheResolutionException("HLS (.m3u8) streams cannot be batch-cached as MP4.")
         }
         return ResolvedCacheStream(
             url = direct,
             userAgent = resolvedUa ?: YouTubeFeedService.MOBILE_USER_AGENT,
             cookieHeader = resolvedCookie ?: runCatching { CookieManager.getInstance().getCookie(direct) }.getOrNull(),
-            fromRegisteredCache = registeredNonYt != null && direct == registeredNonYt
+            fromRegisteredCache = registeredNonYt != null && direct == registeredNonYt,
+            sourceLabel = sourceLabel
         )
     }
 
@@ -674,7 +808,7 @@ class BatchCacheManager(
         streamHint: String?,
         forceAudioOnly: Boolean = false,
         forceRedownload: Boolean = false
-    ): String? {
+    ): ExportedStorageInfo? {
         val existing = repository.getMediaById(clip.id)
         val ext = resolveStreamMediaExtension(
             streamUrl = streamHint ?: clip.directStreamUrl ?: existing?.directStreamUrl,
@@ -689,7 +823,14 @@ class BatchCacheManager(
             existing?.localVideoPath?.let(::File)
         }
         if (!forceRedownload && isValidLocalMediaFile(existingFile, clip.durationSeconds, isAudioOnly)) {
-            return existingFile!!.absolutePath
+            val existingFileNonNull = existingFile!!
+            val label = existing?.savedLocationLabel?.takeIf { it.isNotBlank() }
+                ?: "App Offline Storage (${if (isAudioOnly) "offline_audio" else "offline_videos"}/${existingFileNonNull.name})"
+            return ExportedStorageInfo(
+                path = existingFileNonNull.absolutePath,
+                savedLocationLabel = label,
+                fileSizeBytes = existingFileNonNull.length()
+            )
         } else if (existingFile != null && existingFile.exists()) {
             runCatching { existingFile.delete() }
         }
@@ -792,7 +933,11 @@ class BatchCacheManager(
                 bitrateKbps = getAudioQualityKbps()
             )
         }
-        return outFile.absolutePath
+        return ExportedStorageInfo(
+            path = outFile.absolutePath,
+            savedLocationLabel = savedLocationLabel,
+            fileSizeBytes = outFile.length()
+        )
     }
 
     private suspend fun extractAudioForItem(

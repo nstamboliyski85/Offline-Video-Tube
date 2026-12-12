@@ -14,6 +14,8 @@ import com.example.data.media.AppCache
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
 import com.example.data.media.BatchCacheManager
+import com.example.data.media.CacheDownloadDiagnosticEntry
+import com.example.data.media.CacheDownloadStage
 import com.example.data.media.CacheJobState
 import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
@@ -320,6 +322,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .thenByDescending { it.cacheStatus.cachedBytes }
         )
     }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cacheDownloadDiagnostics: StateFlow<List<CacheDownloadDiagnosticEntry>> = combine(
+        batchCacheManager.diagnostics,
+        allMedia,
+        cachedClips
+    ) { sessionEntries, mediaList, cachedList ->
+        val merged = LinkedHashMap<String, CacheDownloadDiagnosticEntry>()
+        sessionEntries.forEach { entry ->
+            merged[entry.clipId] = entry
+        }
+        val mediaById = mediaList.associateBy { it.id }
+
+        cachedList.forEach { item ->
+            if (!merged.containsKey(item.clip.id)) {
+                val saved = item.savedEntity ?: mediaById[item.clip.id]
+                val file = saved?.localVideoPath?.let(::File)
+                val durCheck = if (item.clip.id.startsWith("local_") || item.clip.id.startsWith("cut_")) 1L else item.clip.durationSeconds
+                val offlineOk = saved?.isOfflineVideoAvailable == true &&
+                    isValidLocalMediaFile(file, expectedDurationSeconds = durCheck, isAudioOnly = false)
+                val offlineAudioOk = saved?.isOfflineAudioAvailable == true &&
+                    isValidLocalMediaFile(saved.localAudioPath?.let(::File), expectedDurationSeconds = durCheck, isAudioOnly = true)
+                val stage = when {
+                    item.cacheJob?.state == CacheJobState.FAILED || saved?.downloadStatus == DownloadStatus.FAILED ->
+                        CacheDownloadStage.FAILED
+                    item.cacheJob?.isActive == true ->
+                        CacheDownloadStage.IN_PROGRESS
+                    offlineOk || offlineAudioOk ->
+                        CacheDownloadStage.SUCCESS
+                    item.cacheStatus.isFullyCached ->
+                        CacheDownloadStage.CACHED_ONLY
+                    item.cacheStatus.isPartiallyCached ->
+                        CacheDownloadStage.IN_PROGRESS
+                    else ->
+                        CacheDownloadStage.FAILED
+                }
+                val sizeBytes = file?.takeIf { it.exists() }?.length()
+                    ?: saved?.downloadedBytes?.takeIf { it > 0L }
+                    ?: item.cacheStatus.cachedBytes
+                val headline = when (stage) {
+                    CacheDownloadStage.SUCCESS -> "Saved offline"
+                    CacheDownloadStage.CACHED_ONLY -> "Cached 100% (ready to save offline)"
+                    CacheDownloadStage.IN_PROGRESS -> "Caching ${item.cacheStatus.progressPercent}%"
+                    CacheDownloadStage.FAILED -> saved?.errorMessage ?: item.cacheJob?.errorMessage ?: "Download/cache incomplete"
+                }
+                merged[item.clip.id] = CacheDownloadDiagnosticEntry(
+                    clipId = item.clip.id,
+                    title = item.clip.title,
+                    stage = stage,
+                    statusHeadline = headline,
+                    sourceLabel = if (offlineOk || offlineAudioOk) "Offline Storage" else "Watch Stream Cache",
+                    cacheOk = item.cacheStatus.isFullyCached,
+                    cachedBytes = item.cacheStatus.cachedBytes,
+                    totalBytes = item.cacheStatus.contentLength,
+                    downloadOk = offlineOk || offlineAudioOk,
+                    savedLocation = saved?.savedLocationLabel,
+                    downloadedBytes = if (offlineOk || offlineAudioOk) sizeBytes else 0L,
+                    errorMessage = if (stage == CacheDownloadStage.FAILED) headline else null,
+                    timestampMs = maxOf(saved?.watchedAt ?: 0L, saved?.createdAt ?: 0L)
+                )
+            }
+        }
+
+        mediaList
+            .filter {
+                !merged.containsKey(it.id) &&
+                    (it.downloadStatus == DownloadStatus.FAILED ||
+                        it.isOfflineVideoAvailable ||
+                        it.isOfflineAudioAvailable)
+            }
+            .take(25)
+            .forEach { entity ->
+                val isFailed = entity.downloadStatus == DownloadStatus.FAILED
+                val savedFile = entity.localVideoPath?.let(::File) ?: entity.localAudioPath?.let(::File)
+                val bytes = savedFile?.takeIf { it.exists() }?.length() ?: entity.downloadedBytes
+                merged[entity.id] = CacheDownloadDiagnosticEntry(
+                    clipId = entity.id,
+                    title = entity.title,
+                    stage = if (isFailed) CacheDownloadStage.FAILED else CacheDownloadStage.SUCCESS,
+                    statusHeadline = if (isFailed) {
+                        entity.errorMessage ?: "Download failed"
+                    } else {
+                        "Saved offline"
+                    },
+                    sourceLabel = if (isFailed) "Download Manager" else "Offline Library",
+                    cacheOk = false,
+                    cachedBytes = 0L,
+                    totalBytes = entity.totalBytes,
+                    downloadOk = !isFailed,
+                    savedLocation = entity.savedLocationLabel,
+                    downloadedBytes = if (!isFailed) bytes else 0L,
+                    errorMessage = if (isFailed) (entity.errorMessage ?: "Download failed") else null,
+                    timestampMs = maxOf(entity.watchedAt, entity.createdAt)
+                )
+            }
+
+        merged.values.toList()
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun clearCacheDiagnostics() {
+        batchCacheManager.clearDiagnostics()
+    }
 
     val storageUsageBreakdown: StateFlow<StorageUsageBreakdown> = combine(
         allMedia,
@@ -856,7 +959,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _watchState.update { state ->
             val active = state.activeClip
-            if (active != null && active.id == clipId && active.directStreamUrl.isNullOrBlank()) {
+            val canUpgradeStream = active != null &&
+                active.id == clipId &&
+                (active.directStreamUrl.isNullOrBlank() || active.directStreamUrl.contains(".m3u8", ignoreCase = true))
+            if (canUpgradeStream && active != null) {
                 state.copy(
                     activeClip = active.copy(
                         directStreamUrl = sanitized,
@@ -1150,6 +1256,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repeatDownloadClip(item.toFeedClip())
     }
 
+    private fun resolveClipById(clipId: String): YouTubeFeedClip? {
+        return batchCacheManager.getClipForJob(clipId)
+            ?: _watchState.value.activeClip?.takeIf { it.id == clipId }
+            ?: _watchState.value.searchResults.firstOrNull { it.id == clipId }
+            ?: cachedClips.value.firstOrNull { it.clip.id == clipId }?.clip
+            ?: allMedia.value.firstOrNull { it.id == clipId }?.toFeedClip()
+    }
+
+    fun repeatDownloadById(clipId: String) {
+        val clip = resolveClipById(clipId)
+        if (clip != null) {
+            repeatDownloadClip(clip)
+        } else {
+            _snackbarEvents.tryEmit("Clip metadata unavailable for repeat download.")
+        }
+    }
+
+    fun saveFromCacheById(clipId: String) {
+        val clip = resolveClipById(clipId)
+        if (clip != null) {
+            requestSaveClipFromCache(clip)
+        } else {
+            _snackbarEvents.tryEmit("Clip metadata unavailable to export from cache.")
+        }
+    }
+
     fun repeatDownloadClip(clip: YouTubeFeedClip) {
         if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) {
             _snackbarEvents.tryEmit("Local/trimmed files cannot be re-downloaded from online.")
@@ -1414,11 +1546,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             if (!status.isInCache) {
-                _snackbarEvents.tryEmit("Clip is not cached yet. Tap Cache or Watch to cache it.")
+                val msg = "Clip is not cached yet. Tap Cache or Watch to cache it."
+                batchCacheManager.recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.FAILED,
+                        statusHeadline = "Save from cache failed",
+                        sourceLabel = "Save from Cache",
+                        cacheOk = false,
+                        downloadOk = false,
+                        errorMessage = msg
+                    )
+                )
+                _snackbarEvents.tryEmit(msg)
                 return@launch
             }
             if (!status.isFullyCached) {
-                _snackbarEvents.tryEmit("Clip is ${status.progressPercent}% cached. Finish caching before exporting.")
+                val msg = "Clip is ${status.progressPercent}% cached. Finish caching before exporting."
+                batchCacheManager.recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.FAILED,
+                        statusHeadline = "Cache incomplete (${status.progressPercent}%)",
+                        sourceLabel = "Save from Cache",
+                        cacheOk = false,
+                        cachedBytes = status.cachedBytes,
+                        totalBytes = status.contentLength,
+                        downloadOk = false,
+                        errorMessage = msg
+                    )
+                )
+                _snackbarEvents.tryEmit(msg)
                 return@launch
             }
 
@@ -1436,6 +1596,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clipId = clip.id,
                     directStreamUrl = streamHint,
                     youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+                batchCacheManager.recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.FAILED,
+                        statusHeadline = "Cached file validation failed",
+                        sourceLabel = "Save from Cache",
+                        cacheOk = false,
+                        cachedBytes = status.cachedBytes,
+                        totalBytes = status.contentLength,
+                        downloadOk = false,
+                        errorMessage = cacheValidationErr
+                    )
                 )
                 _snackbarEvents.tryEmit("$cacheValidationErr Cleared broken cache — tap Repeat Download or Cache again.")
                 return@launch
@@ -1552,6 +1726,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                     )
                 }
+                val keptInCache = !userSettings.value.removeFromCacheAfterDownload
+                batchCacheManager.recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.SUCCESS,
+                        statusHeadline = if (keptInCache) "Saved offline & kept in cache" else "Saved offline & cleaned cache",
+                        sourceLabel = "Save from Cache",
+                        cacheOk = keptInCache,
+                        cachedBytes = status.cachedBytes,
+                        totalBytes = status.contentLength,
+                        downloadOk = true,
+                        savedLocation = resolvedLocationLabel,
+                        downloadedBytes = outFile.length()
+                    )
+                )
             } else {
                 if (outFile.exists()) {
                     runCatching { outFile.delete() }
@@ -1561,6 +1751,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     clipId = clip.id,
                     directStreamUrl = streamHint,
                     youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
+                val failMsg = exportValidationErr ?: "Could not export cached media. Re-cache the clip and try again."
+                batchCacheManager.recordDiagnostic(
+                    CacheDownloadDiagnosticEntry(
+                        clipId = clip.id,
+                        title = clip.title,
+                        stage = CacheDownloadStage.FAILED,
+                        statusHeadline = "Export from cache failed",
+                        sourceLabel = "Save from Cache",
+                        cacheOk = false,
+                        cachedBytes = status.cachedBytes,
+                        totalBytes = status.contentLength,
+                        downloadOk = false,
+                        errorMessage = failMsg
+                    )
                 )
                 _snackbarEvents.tryEmit(
                     exportValidationErr?.let { "$it Broken cache cleared — please repeat download." }

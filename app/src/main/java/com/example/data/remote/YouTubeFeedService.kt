@@ -1423,32 +1423,49 @@ class YouTubeFeedService {
         )
     )
 
+    sealed class CacheStreamResolutionResult {
+        data class DirectStream(
+            val url: String,
+            val isAudioOnly: Boolean,
+            val userAgent: String? = null,
+            val cookieHeader: String? = null,
+            val sourceLabel: String,
+            val attemptTrace: List<String> = emptyList()
+        ) : CacheStreamResolutionResult()
+
+        data class Unavailable(
+            val reason: String,
+            val attemptTrace: List<String> = emptyList(),
+            val sawHlsOnly: Boolean = false
+        ) : CacheStreamResolutionResult()
+    }
+
     suspend fun resolveStreamForDownload(
         item: MediaItemEntity,
         preferAudioOnly: Boolean
     ): StreamResolutionResult = withContext(Dispatchers.IO) {
         val videoId = item.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
-            val innerTubeUrl = tryFetchInnerTubeProgressiveUrl(videoId, preferAudioOnly)
-            if (innerTubeUrl != null) {
-                return@withContext innerTubeUrl
+            when (val cacheRes = resolveProgressiveStreamForCache(videoId, preferAudioOnly)) {
+                is CacheStreamResolutionResult.DirectStream -> {
+                    return@withContext StreamResolutionResult.DirectUrl(
+                        url = cacheRes.url,
+                        isAudioOnly = cacheRes.isAudioOnly,
+                        userAgent = cacheRes.userAgent
+                    )
+                }
+                is CacheStreamResolutionResult.Unavailable -> {
+                    if (!item.directStreamUrl.isNullOrBlank() && !item.directStreamUrl.contains(".m3u8", true)) {
+                        val isAudio = item.directStreamUrl.endsWith(".mp3", true) || item.directStreamUrl.endsWith(".m4a", true)
+                        return@withContext StreamResolutionResult.DirectUrl(
+                            url = item.directStreamUrl,
+                            isAudioOnly = isAudio,
+                            userAgent = DESKTOP_USER_AGENT
+                        )
+                    }
+                    return@withContext StreamResolutionResult.Unavailable(cacheRes.reason)
+                }
             }
-            if (!item.directStreamUrl.isNullOrBlank() && !item.directStreamUrl.contains(".m3u8", true)) {
-                val isAudio = item.directStreamUrl.endsWith(".mp3", true) || item.directStreamUrl.endsWith(".m4a", true)
-                return@withContext StreamResolutionResult.DirectUrl(item.directStreamUrl, isAudioOnly = isAudio, userAgent = DESKTOP_USER_AGENT)
-            }
-            val playbackRes = resolveYouTubePlaybackUrl(videoId)
-            if (playbackRes is PlaybackResolutionResult.Stream && !playbackRes.url.contains(".m3u8", true)) {
-                val isAudio = preferAudioOnly || playbackRes.url.contains("mime=audio", ignoreCase = true)
-                return@withContext StreamResolutionResult.DirectUrl(
-                    url = playbackRes.url,
-                    isAudioOnly = isAudio,
-                    userAgent = playbackRes.userAgent
-                )
-            }
-            return@withContext StreamResolutionResult.Unavailable(
-                "YouTube restricts direct file downloads for this video. You can watch it online in the app, use open-access HD streams, or import local media."
-            )
         }
 
         if (!item.directStreamUrl.isNullOrBlank()) {
@@ -1482,7 +1499,8 @@ class YouTubeFeedService {
             val url: String,
             val isHls: Boolean = false,
             val userAgent: String? = null,
-            val cookieHeader: String? = null
+            val cookieHeader: String? = null,
+            val sourceLabel: String? = null
         ) : PlaybackResolutionResult()
 
         data class Blocked(
@@ -1574,7 +1592,7 @@ class YouTubeFeedService {
         var hlsFallback: PlaybackResolutionResult.Stream? = null
 
         if (!signedIn) {
-            // Fast path when not signed in: try native/embedded InnerTube clients first without blocking on HTML watch scrapes
+            // Fast path when not signed in: try native progressive InnerTube clients first (ANDROID / ANDROID_VR etc.)
             val fastAnonymousClients = buildInnerTubeClientList(signedIn = false)
                 .filter { !it.sendAuth && it.youtubeClientId == null }
             for (client in fastAnonymousClients) {
@@ -1590,8 +1608,11 @@ class YouTubeFeedService {
                     )
                 ) {
                     is PlaybackResolutionResult.Stream -> {
-                        if (!result.isHls) return@withContext result
-                        else if (hlsFallback == null) hlsFallback = result
+                        if (!result.isHls && !result.url.contains(".m3u8", ignoreCase = true)) {
+                            return@withContext result.copy(sourceLabel = "InnerTube (${client.clientName})")
+                        } else if (hlsFallback == null) {
+                            hlsFallback = result.copy(sourceLabel = "InnerTube HLS (${client.clientName})")
+                        }
                     }
                     is PlaybackResolutionResult.Blocked -> {
                         if (lastBlock == null) lastBlock = result
@@ -1599,9 +1620,16 @@ class YouTubeFeedService {
                 }
             }
 
-            // Immediately race public privacy mirrors (Piped proxies + Invidious local=true proxies)
-            fetchPublicMirrorStream(videoId, preferAudioOnly = false, allowHls = true)?.let {
-                return@withContext it
+            // Race public privacy mirrors for PROGRESSIVE MP4/WebM only (never let an .m3u8 mirror short-circuit Watch/Auto-Cache!)
+            fetchPublicMirrorStream(
+                videoId = videoId,
+                preferAudioOnly = false,
+                allowHls = false,
+                timeoutMs = 5000L
+            )?.let { mirrorRes ->
+                if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
+                    return@withContext mirrorRes
+                }
             }
         }
 
@@ -1629,10 +1657,10 @@ class YouTubeFeedService {
                 )
             ) {
                 is PlaybackResolutionResult.Stream -> {
-                    if (!result.isHls) {
-                        return@withContext result
+                    if (!result.isHls && !result.url.contains(".m3u8", ignoreCase = true)) {
+                        return@withContext result.copy(sourceLabel = "InnerTube (${client.clientName})")
                     } else if (hlsFallback == null) {
-                        hlsFallback = result
+                        hlsFallback = result.copy(sourceLabel = "InnerTube HLS (${client.clientName})")
                     }
                 }
                 is PlaybackResolutionResult.Blocked -> {
@@ -1648,7 +1676,7 @@ class YouTubeFeedService {
             }
         }
 
-        // Direct HTML ytInitialPlayerResponse fallback
+        // Direct HTML ytInitialPlayerResponse progressive fallback
         watchContext?.playerResponse?.let { playerJson ->
             extractPlayableFromPlayerJson(
                 json = playerJson,
@@ -1659,30 +1687,55 @@ class YouTubeFeedService {
                 cookieHeader = cookieHeader
             ).let { htmlResult ->
                 if (htmlResult is PlaybackResolutionResult.Stream) {
-                    if (!htmlResult.isHls) {
-                        return@withContext htmlResult
+                    if (!htmlResult.isHls && !htmlResult.url.contains(".m3u8", ignoreCase = true)) {
+                        return@withContext htmlResult.copy(sourceLabel = "YouTube Watch HTML")
                     } else if (hlsFallback == null) {
-                        hlsFallback = htmlResult
+                        hlsFallback = htmlResult.copy(sourceLabel = "YouTube Watch HTML HLS")
                     }
                 }
             }
         }
 
+        // YouTube Embed page progressive fallback — often playable without sign-in or consent gate
+        fetchEmbedPageStream(videoId, cookieHeader, allowHls = false)?.let {
+            if (!it.isHls && !it.url.contains(".m3u8", ignoreCase = true)) {
+                return@withContext it.copy(sourceLabel = "YouTube Embed")
+            }
+        }
+
+        // Progressive mirror fallback if signed-in session was throttled/expired
+        if (signedIn) {
+            fetchPublicMirrorStream(
+                videoId = videoId,
+                preferAudioOnly = false,
+                allowHls = false,
+                timeoutMs = 5000L
+            )?.let { mirrorRes ->
+                if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
+                    return@withContext mirrorRes
+                }
+            }
+        }
+
+        // All progressive MP4 options exhausted -> allow HLS fallbacks for online Watch playback
         if (hlsFallback != null) {
             return@withContext hlsFallback
         }
 
+        fetchPublicMirrorStream(
+            videoId = videoId,
+            preferAudioOnly = false,
+            allowHls = true,
+            timeoutMs = 4500L
+        )?.let { return@withContext it }
+
         // iOS Safari mobile web fallback — frequently provides un-ciphered hlsManifestUrl
-        fetchSafariMobileHlsStream(videoId, cookieHeader)?.let { return@withContext it }
+        fetchSafariMobileHlsStream(videoId, cookieHeader)?.let {
+            return@withContext it.copy(sourceLabel = "YouTube Mobile Safari HLS")
+        }
 
-        // YouTube Embed page fallback — often playable without sign-in or consent gate
-        fetchEmbedPageStream(videoId, cookieHeader)?.let { return@withContext it }
-
-        // Mirror fallback even if signed-in session was throttled/expired
-        if (signedIn) {
-            fetchPublicMirrorStream(videoId, preferAudioOnly = false, allowHls = true)?.let {
-                return@withContext it
-            }
+        fetchEmbedPageStream(videoId, cookieHeader, allowHls = true)?.let {
+            return@withContext it.copy(sourceLabel = "YouTube Embed HLS")
         }
 
         if (signedIn && lastBlock?.requiresSignIn == true) {
@@ -1730,7 +1783,7 @@ class YouTubeFeedService {
             )
         )
         val anonymousFriendlyClients = listOf(
-            // Native / embedded clients bypass browser login walls most reliably when unauthenticated
+            // Native / embedded clients prioritized for progressive MP4 streams
             InnerTubeClientConfig(
                 clientName = "ANDROID_VR",
                 clientVersion = "1.61.48",
@@ -1739,19 +1792,23 @@ class YouTubeFeedService {
                 sendAuth = false
             ),
             InnerTubeClientConfig(
-                clientName = "IOS",
-                clientVersion = "20.10.4",
-                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-                deviceMake = "Apple",
-                deviceModel = "iPhone16,2",
-                osName = "iPhone",
-                osVersion = "18.3.2.22D82",
+                clientName = "ANDROID",
+                clientVersion = "19.44.38",
+                userAgent = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+                androidSdkVersion = 34,
                 sendAuth = false
             ),
             InnerTubeClientConfig(
                 clientName = "ANDROID_MUSIC",
                 clientVersion = "7.29.52",
                 userAgent = "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip",
+                androidSdkVersion = 34,
+                sendAuth = false
+            ),
+            InnerTubeClientConfig(
+                clientName = "ANDROID_TESTSUITE",
+                clientVersion = "1.9",
+                userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
                 androidSdkVersion = 34,
                 sendAuth = false
             ),
@@ -1773,11 +1830,15 @@ class YouTubeFeedService {
                 embedUrl = "https://www.youtube.com/",
                 sendAuth = signedIn
             ),
+            // iOS typically returns HLS manifests; keep after progressive-MP4 clients
             InnerTubeClientConfig(
-                clientName = "ANDROID_TESTSUITE",
-                clientVersion = "1.9",
-                userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
-                androidSdkVersion = 34,
+                clientName = "IOS",
+                clientVersion = "20.10.4",
+                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                deviceMake = "Apple",
+                deviceModel = "iPhone16,2",
+                osName = "iPhone",
+                osVersion = "18.3.2.22D82",
                 sendAuth = false
             )
         )
@@ -1865,6 +1926,8 @@ class YouTubeFeedService {
                 val sts = extractFirstGroup(html, "\"STS\"\\s*:\\s*(\\d+)")?.toIntOrNull()
                 val apiKey = extractFirstGroup(html, "\"INNERTUBE_API_KEY\"\\s*:\\s*\"([^\"]+)\"")
                 val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                    ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
+                    ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"']+\\.js)")
                 val playerJsonStr = extractBalancedJsonAfter(
                     html,
                     listOf("var ytInitialPlayerResponse = ", "window[\"ytInitialPlayerResponse\"] = ")
@@ -1920,7 +1983,8 @@ class YouTubeFeedService {
 
     private fun fetchEmbedPageStream(
         videoId: String,
-        cookieHeader: String?
+        cookieHeader: String?,
+        allowHls: Boolean = true
     ): PlaybackResolutionResult.Stream? {
         return runCatching {
             val request = Request.Builder()
@@ -1937,6 +2001,8 @@ class YouTubeFeedService {
                 if (!resp.isSuccessful) return@use null
                 val html = resp.body?.string() ?: return@use null
                 val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                    ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
+                    ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"']+\\.js)")
                 val configStr = extractBalancedJsonAfter(
                     html,
                     listOf("yt.setConfig(", "ytcfg.set(", "\"PLAYER_CONFIG\":")
@@ -1957,7 +2023,7 @@ class YouTubeFeedService {
                 extractPlayableFromPlayerJson(
                     json = playerJson,
                     preferAudioOnly = false,
-                    allowHls = true,
+                    allowHls = allowHls,
                     userAgent = DESKTOP_USER_AGENT,
                     playerJsPath = playerJsPath,
                     cookieHeader = cookieHeader
@@ -1970,11 +2036,16 @@ class YouTubeFeedService {
         Companion.refreshLiveMirrorHostsIfNeeded(httpClient)
     }
 
-    private fun verifyStreamReachable(client: OkHttpClient, streamUrl: String): Boolean {
-        return Companion.verifyStreamReachable(client, streamUrl)
+    private fun verifyStreamReachable(
+        client: OkHttpClient,
+        streamUrl: String,
+        allowHls: Boolean = true
+    ): Boolean {
+        return Companion.verifyStreamReachable(client, streamUrl, allowHls)
     }
 
     suspend fun resolveAudioFallbackForCache(videoId: String): StreamResolutionResult.DirectUrl? {
+        tryFetchInnerTubeProgressiveUrl(videoId, preferAudioOnly = true)?.let { return it }
         val stream = fetchPublicMirrorStream(
             videoId = videoId,
             preferAudioOnly = true,
@@ -1990,7 +2061,8 @@ class YouTubeFeedService {
     private suspend fun fetchPublicMirrorStream(
         videoId: String,
         preferAudioOnly: Boolean,
-        allowHls: Boolean
+        allowHls: Boolean,
+        timeoutMs: Long = 8000L
     ): PlaybackResolutionResult.Stream? = withContext(Dispatchers.IO) {
         refreshLiveMirrorHostsIfNeeded()
 
@@ -2002,7 +2074,7 @@ class YouTubeFeedService {
         val custom = customMirrorUrl
         if (!custom.isNullOrBlank()) {
             // Try user's custom mirror across Piped / Invidious / Cobalt first
-            val customWin = withTimeoutOrNull(5500L) {
+            val customWin = withTimeoutOrNull(minOf(5500L, timeoutMs)) {
                 supervisorScope {
                     val ch = Channel<PlaybackResolutionResult.Stream?>(Channel.UNLIMITED)
                     val jobs = listOf(
@@ -2040,7 +2112,7 @@ class YouTubeFeedService {
             .take(16)
         val cobaltHosts = (cachedCobaltHosts + DEFAULT_COBALT_API_HOSTS).distinct().take(8)
 
-        withTimeoutOrNull(8000L) {
+        withTimeoutOrNull(timeoutMs) {
             supervisorScope {
                 val results = Channel<PlaybackResolutionResult.Stream?>(Channel.UNLIMITED)
                 val jobs = mutableListOf<kotlinx.coroutines.Job>()
@@ -2127,13 +2199,15 @@ class YouTubeFeedService {
                     val url = json.optString("url").trim()
                     if ((status == "tunnel" || status == "redirect" || status == "stream") &&
                         url.startsWith("http") &&
-                        verifyStreamReachable(fastClient, url)
+                        !url.contains(".m3u8", ignoreCase = true) &&
+                        verifyStreamReachable(fastClient, url, allowHls = false)
                     ) {
                         PlaybackResolutionResult.Stream(
                             url = url,
                             isHls = false,
                             userAgent = DESKTOP_USER_AGENT,
-                            cookieHeader = null
+                            cookieHeader = null,
+                            sourceLabel = "Mirror (Cobalt)"
                         )
                     } else null
                 }
@@ -2165,19 +2239,20 @@ class YouTubeFeedService {
                     for (i in 0 until audioArr.length()) {
                         val item = audioArr.optJSONObject(i) ?: continue
                         val url = item.optString("url")
-                        if (!url.startsWith("http")) continue
+                        if (!url.startsWith("http") || url.contains(".m3u8", ignoreCase = true)) continue
                         val bitrate = item.optInt("bitrate", 0)
                         val isM4a = item.optString("mimeType").contains("mp4", ignoreCase = true) ||
                             item.optString("format").contains("M4A", ignoreCase = true)
                         candidates += ((if (isM4a) 1_000_000 else 0) + bitrate) to url
                     }
                     for ((_, url) in candidates.sortedByDescending { it.first }) {
-                        if (verifyStreamReachable(fastClient, url)) {
+                        if (verifyStreamReachable(fastClient, url, allowHls = false)) {
                             return@use PlaybackResolutionResult.Stream(
                                 url = url,
                                 isHls = false,
                                 userAgent = DESKTOP_USER_AGENT,
-                                cookieHeader = null
+                                cookieHeader = null,
+                                sourceLabel = "Mirror (Piped Audio)"
                             )
                         }
                     }
@@ -2195,29 +2270,31 @@ class YouTubeFeedService {
                         !mime.contains("video/webm", ignoreCase = true)
                     ) continue
                     val url = item.optString("url")
-                    if (!url.startsWith("http")) continue
+                    if (!url.startsWith("http") || url.contains(".m3u8", ignoreCase = true)) continue
                     val qualityNum = item.optString("quality").filter { it.isDigit() }.toIntOrNull() ?: 0
                     val mp4Bonus = if (mime.contains("mp4", true) || format.contains("MPEG_4", true)) 10_000 else 0
                     candidates += (mp4Bonus + qualityNum) to url
                 }
                 for ((_, url) in candidates.sortedByDescending { it.first }) {
-                    if (verifyStreamReachable(fastClient, url)) {
+                    if (verifyStreamReachable(fastClient, url, allowHls = false)) {
                         return@use PlaybackResolutionResult.Stream(
                             url = url,
                             isHls = false,
                             userAgent = DESKTOP_USER_AGENT,
-                            cookieHeader = null
+                            cookieHeader = null,
+                            sourceLabel = "Mirror (Piped MP4)"
                         )
                     }
                 }
                 if (allowHls) {
                     val hls = json.optString("hls").trim()
-                    if (hls.startsWith("http") && verifyStreamReachable(fastClient, hls)) {
+                    if (hls.startsWith("http") && verifyStreamReachable(fastClient, hls, allowHls = true)) {
                         return@use PlaybackResolutionResult.Stream(
                             url = hls,
                             isHls = true,
                             userAgent = DESKTOP_USER_AGENT,
-                            cookieHeader = null
+                            cookieHeader = null,
+                            sourceLabel = "Mirror (Piped HLS)"
                         )
                     }
                 }
@@ -2260,12 +2337,13 @@ class YouTubeFeedService {
                     }
                     if (audioItag != null) {
                         val proxiedAudio = "$host/latest_version?id=$videoId&itag=$audioItag&local=true"
-                        if (verifyStreamReachable(fastClient, proxiedAudio)) {
+                        if (verifyStreamReachable(fastClient, proxiedAudio, allowHls = false)) {
                             return@use PlaybackResolutionResult.Stream(
                                 url = proxiedAudio,
                                 isHls = false,
                                 userAgent = DESKTOP_USER_AGENT,
-                                cookieHeader = null
+                                cookieHeader = null,
+                                sourceLabel = "Mirror (Invidious Audio)"
                             )
                         }
                     }
@@ -2285,28 +2363,30 @@ class YouTubeFeedService {
                     if (resNum >= bestRes) {
                         bestRes = resNum
                         bestItag = itag
-                        bestDirectUrl = url.takeIf { it.startsWith("http") }
+                        bestDirectUrl = url.takeIf { it.startsWith("http") && !it.contains(".m3u8", true) }
                     }
                 }
 
                 // Prefer local=true proxied URL so playback isn't IP-locked to the Invidious server
                 val targetItag = bestItag ?: "18"
                 val proxiedVideo = "$host/latest_version?id=$videoId&itag=$targetItag&local=true"
-                if (verifyStreamReachable(fastClient, proxiedVideo)) {
+                if (verifyStreamReachable(fastClient, proxiedVideo, allowHls = false)) {
                     return@use PlaybackResolutionResult.Stream(
                         url = proxiedVideo,
                         isHls = false,
                         userAgent = DESKTOP_USER_AGENT,
-                        cookieHeader = null
+                        cookieHeader = null,
+                        sourceLabel = "Mirror (Invidious Proxy)"
                     )
                 }
 
-                if (bestDirectUrl != null && verifyStreamReachable(fastClient, bestDirectUrl)) {
+                if (bestDirectUrl != null && verifyStreamReachable(fastClient, bestDirectUrl, allowHls = false)) {
                     return@use PlaybackResolutionResult.Stream(
                         url = bestDirectUrl,
                         isHls = false,
                         userAgent = DESKTOP_USER_AGENT,
-                        cookieHeader = null
+                        cookieHeader = null,
+                        sourceLabel = "Mirror (Invidious Direct)"
                     )
                 }
 
@@ -2317,12 +2397,13 @@ class YouTubeFeedService {
                             val sep = if (hlsUrl.contains('?')) '&' else '?'
                             "$hlsUrl${sep}local=true"
                         }
-                        if (verifyStreamReachable(fastClient, proxiedHls)) {
+                        if (verifyStreamReachable(fastClient, proxiedHls, allowHls = true)) {
                             return@use PlaybackResolutionResult.Stream(
                                 url = proxiedHls,
                                 isHls = true,
                                 userAgent = DESKTOP_USER_AGENT,
-                                cookieHeader = null
+                                cookieHeader = null,
+                                sourceLabel = "Mirror (Invidious HLS)"
                             )
                         }
                     }
@@ -2337,9 +2418,211 @@ class YouTubeFeedService {
         return if (m.find()) m.group(1) else null
     }
 
+    suspend fun resolveProgressiveStreamForCache(
+        videoId: String,
+        preferAudioOnly: Boolean = false
+    ): CacheStreamResolutionResult = withContext(Dispatchers.IO) {
+        val cookieHeader = getYouTubeCookieHeader()
+        val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
+        val signedIn = hasSapisidAuth || isYouTubeSignedIn()
+        val trace = mutableListOf<String>()
+        var lastBlockReason: String? = null
+        var sawHlsOnly = false
+
+        val allClients = buildInnerTubeClientList(signedIn = signedIn)
+        val fastClients = if (!signedIn) allClients.filter { !it.sendAuth && it.youtubeClientId == null } else emptyList()
+        val otherClients = if (!signedIn) allClients.filterNot { !it.sendAuth && it.youtubeClientId == null } else allClients
+
+        // 1. Fast native progressive InnerTube clients (ANDROID_VR, ANDROID, ANDROID_MUSIC, ANDROID_TESTSUITE, etc.)
+        for (client in fastClients) {
+            when (
+                val res = fetchInnerTubeStream(
+                    videoId = videoId,
+                    client = client,
+                    preferAudioOnly = preferAudioOnly,
+                    allowHls = false,
+                    cookieHeader = null,
+                    sapisidAuth = null,
+                    watchContext = null
+                )
+            ) {
+                is PlaybackResolutionResult.Stream -> {
+                    if (!res.isHls && !res.url.contains(".m3u8", ignoreCase = true)) {
+                        val isAudio = preferAudioOnly || res.url.contains("mime=audio", ignoreCase = true)
+                        return@withContext CacheStreamResolutionResult.DirectStream(
+                            url = res.url,
+                            isAudioOnly = isAudio,
+                            userAgent = res.userAgent,
+                            cookieHeader = res.cookieHeader,
+                            sourceLabel = "InnerTube (${client.clientName})",
+                            attemptTrace = trace
+                        )
+                    }
+                }
+                is PlaybackResolutionResult.Blocked -> {
+                    lastBlockReason = lastBlockReason ?: res.reason
+                    trace += "${client.clientName}: ${res.reason}"
+                }
+            }
+        }
+
+        // 2. Watch page HTML + Web/Embedded InnerTube clients with signature deciphering (progressive only)
+        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
+        for (client in otherClients) {
+            val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
+                buildSapisidAuthHeader(cookieHeader, client.origin)
+            } else {
+                null
+            }
+            when (
+                val res = fetchInnerTubeStream(
+                    videoId = videoId,
+                    client = client,
+                    preferAudioOnly = preferAudioOnly,
+                    allowHls = false,
+                    cookieHeader = cookieHeader,
+                    sapisidAuth = clientSapisidAuth,
+                    watchContext = watchContext
+                )
+            ) {
+                is PlaybackResolutionResult.Stream -> {
+                    if (!res.isHls && !res.url.contains(".m3u8", ignoreCase = true)) {
+                        val isAudio = preferAudioOnly || res.url.contains("mime=audio", ignoreCase = true)
+                        return@withContext CacheStreamResolutionResult.DirectStream(
+                            url = res.url,
+                            isAudioOnly = isAudio,
+                            userAgent = res.userAgent,
+                            cookieHeader = res.cookieHeader,
+                            sourceLabel = "InnerTube (${client.clientName})",
+                            attemptTrace = trace
+                        )
+                    }
+                }
+                is PlaybackResolutionResult.Blocked -> {
+                    lastBlockReason = lastBlockReason ?: res.reason
+                    trace += "${client.clientName}: ${res.reason}"
+                }
+            }
+        }
+
+        // 3. Direct HTML ytInitialPlayerResponse progressive formats
+        watchContext?.playerResponse?.let { playerJson ->
+            val hlsUrl = playerJson.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty()
+            if (hlsUrl.startsWith("http")) sawHlsOnly = true
+            val htmlRes = extractPlayableFromPlayerJson(
+                json = playerJson,
+                preferAudioOnly = preferAudioOnly,
+                allowHls = false,
+                userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
+                playerJsPath = watchContext.playerJsPath,
+                cookieHeader = cookieHeader
+            )
+            if (htmlRes is PlaybackResolutionResult.Stream && !htmlRes.isHls && !htmlRes.url.contains(".m3u8", true)) {
+                val isAudio = preferAudioOnly || htmlRes.url.contains("mime=audio", ignoreCase = true)
+                return@withContext CacheStreamResolutionResult.DirectStream(
+                    url = htmlRes.url,
+                    isAudioOnly = isAudio,
+                    userAgent = htmlRes.userAgent,
+                    cookieHeader = htmlRes.cookieHeader,
+                    sourceLabel = "YouTube Watch HTML",
+                    attemptTrace = trace
+                )
+            } else if (htmlRes is PlaybackResolutionResult.Blocked) {
+                trace += "Watch HTML: ${htmlRes.reason}"
+            }
+        } ?: run {
+            trace += "Watch HTML: unavailable"
+        }
+
+        // 4. YouTube Embed page progressive formats
+        fetchEmbedPageStream(videoId, cookieHeader, allowHls = false)?.let { embedRes ->
+            if (!embedRes.isHls && !embedRes.url.contains(".m3u8", ignoreCase = true)) {
+                val isAudio = preferAudioOnly || embedRes.url.contains("mime=audio", ignoreCase = true)
+                return@withContext CacheStreamResolutionResult.DirectStream(
+                    url = embedRes.url,
+                    isAudioOnly = isAudio,
+                    userAgent = embedRes.userAgent,
+                    cookieHeader = embedRes.cookieHeader,
+                    sourceLabel = "YouTube Embed HTML",
+                    attemptTrace = trace
+                )
+            }
+        }
+        trace += "Embed HTML: no progressive format"
+
+        // 5. Public privacy mirrors (progressive MP4/WebM or Cobalt only; allowHls = false)
+        fetchPublicMirrorStream(
+            videoId = videoId,
+            preferAudioOnly = preferAudioOnly,
+            allowHls = false,
+            timeoutMs = 8500L
+        )?.let { mirrorRes ->
+            if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
+                val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
+                return@withContext CacheStreamResolutionResult.DirectStream(
+                    url = mirrorRes.url,
+                    isAudioOnly = isAudio,
+                    userAgent = mirrorRes.userAgent,
+                    cookieHeader = null,
+                    sourceLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive",
+                    attemptTrace = trace
+                )
+            }
+        }
+        trace += "Public mirrors: no progressive ${if (preferAudioOnly) "audio" else "MP4"} stream"
+
+        // 6. If progressive video MP4 failed everywhere, fall back to progressive audio (M4A) via InnerTube/Watch/Mirrors
+        if (!preferAudioOnly) {
+            tryFetchInnerTubeProgressiveUrl(
+                videoId = videoId,
+                preferAudioOnly = true,
+                preloadedWatchContext = watchContext
+            )?.let { ytAudio ->
+                return@withContext CacheStreamResolutionResult.DirectStream(
+                    url = ytAudio.url,
+                    isAudioOnly = true,
+                    userAgent = ytAudio.userAgent,
+                    cookieHeader = cookieHeader,
+                    sourceLabel = "InnerTube Audio Fallback (M4A)",
+                    attemptTrace = trace
+                )
+            }
+            fetchPublicMirrorStream(
+                videoId = videoId,
+                preferAudioOnly = true,
+                allowHls = false,
+                timeoutMs = 6000L
+            )?.let { mirrorAudio ->
+                if (!mirrorAudio.isHls && !mirrorAudio.url.contains(".m3u8", ignoreCase = true)) {
+                    return@withContext CacheStreamResolutionResult.DirectStream(
+                        url = mirrorAudio.url,
+                        isAudioOnly = true,
+                        userAgent = mirrorAudio.userAgent,
+                        cookieHeader = null,
+                        sourceLabel = mirrorAudio.sourceLabel ?: "Mirror Audio Fallback (M4A)",
+                        attemptTrace = trace
+                    )
+                }
+            }
+            trace += "Audio fallback: no direct M4A/MP3 available"
+        }
+
+        val finalReason = when {
+            sawHlsOnly -> "YouTube only provided adaptive HLS (.m3u8) with no progressive MP4/M4A stream from InnerTube or mirrors."
+            !lastBlockReason.isNullOrBlank() -> "No progressive MP4/M4A stream available ($lastBlockReason)."
+            else -> "No progressive MP4/M4A stream could be resolved (all InnerTube clients, HTML, and mirrors failed)."
+        }
+        CacheStreamResolutionResult.Unavailable(
+            reason = finalReason,
+            attemptTrace = trace,
+            sawHlsOnly = sawHlsOnly
+        )
+    }
+
     private suspend fun tryFetchInnerTubeProgressiveUrl(
         videoId: String,
-        preferAudioOnly: Boolean
+        preferAudioOnly: Boolean,
+        preloadedWatchContext: WatchPageContext? = null
     ): StreamResolutionResult.DirectUrl? {
         val cookieHeader = getYouTubeCookieHeader()
         val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
@@ -2358,7 +2641,7 @@ class YouTubeFeedService {
                     sapisidAuth = null,
                     watchContext = null
                 )
-                if (resolved is PlaybackResolutionResult.Stream) {
+                if (resolved is PlaybackResolutionResult.Stream && !resolved.isHls && !resolved.url.contains(".m3u8", true)) {
                     return StreamResolutionResult.DirectUrl(
                         url = resolved.url,
                         isAudioOnly = preferAudioOnly || resolved.url.contains("mime=audio", ignoreCase = true),
@@ -2366,16 +2649,9 @@ class YouTubeFeedService {
                     )
                 }
             }
-            fetchPublicMirrorStream(videoId, preferAudioOnly = preferAudioOnly, allowHls = false)?.let { mirrorRes ->
-                return StreamResolutionResult.DirectUrl(
-                    url = mirrorRes.url,
-                    isAudioOnly = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true),
-                    userAgent = mirrorRes.userAgent
-                )
-            }
         }
 
-        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
+        val watchContext = preloadedWatchContext ?: fetchWatchPageContext(videoId, cookieHeader)
         val clients = buildInnerTubeClientList(signedIn = signedIn)
             .let { list ->
                 if (!signedIn) list.filterNot { !it.sendAuth && it.youtubeClientId == null } else list
@@ -2395,10 +2671,10 @@ class YouTubeFeedService {
                 sapisidAuth = clientSapisidAuth,
                 watchContext = watchContext
             )
-            if (resolved is PlaybackResolutionResult.Stream) {
+            if (resolved is PlaybackResolutionResult.Stream && !resolved.isHls && !resolved.url.contains(".m3u8", true)) {
                 return StreamResolutionResult.DirectUrl(
                     url = resolved.url,
-                    isAudioOnly = preferAudioOnly && resolved.url.contains("mime=audio", ignoreCase = true),
+                    isAudioOnly = preferAudioOnly || resolved.url.contains("mime=audio", ignoreCase = true),
                     userAgent = resolved.userAgent
                 )
             }
@@ -2412,29 +2688,20 @@ class YouTubeFeedService {
                 playerJsPath = watchContext.playerJsPath,
                 cookieHeader = cookieHeader
             )
-            if (htmlRes is PlaybackResolutionResult.Stream) {
+            if (htmlRes is PlaybackResolutionResult.Stream && !htmlRes.isHls && !htmlRes.url.contains(".m3u8", true)) {
                 return StreamResolutionResult.DirectUrl(
                     url = htmlRes.url,
-                    isAudioOnly = preferAudioOnly && htmlRes.url.contains("mime=audio", ignoreCase = true),
+                    isAudioOnly = preferAudioOnly || htmlRes.url.contains("mime=audio", ignoreCase = true),
                     userAgent = htmlRes.userAgent
                 )
             }
         }
-        fetchEmbedPageStream(videoId, cookieHeader)?.takeIf { !it.isHls }?.let { embedRes ->
+        fetchEmbedPageStream(videoId, cookieHeader, allowHls = false)?.takeIf { !it.isHls }?.let { embedRes ->
             return StreamResolutionResult.DirectUrl(
                 url = embedRes.url,
-                isAudioOnly = preferAudioOnly && embedRes.url.contains("mime=audio", ignoreCase = true),
+                isAudioOnly = preferAudioOnly || embedRes.url.contains("mime=audio", ignoreCase = true),
                 userAgent = embedRes.userAgent
             )
-        }
-        if (signedIn) {
-            fetchPublicMirrorStream(videoId, preferAudioOnly = preferAudioOnly, allowHls = false)?.let { mirrorRes ->
-                return StreamResolutionResult.DirectUrl(
-                    url = mirrorRes.url,
-                    isAudioOnly = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true),
-                    userAgent = mirrorRes.userAgent
-                )
-            }
         }
         return null
     }
@@ -2588,6 +2855,7 @@ class YouTubeFeedService {
                 val mime = fmt.optString("mimeType")
                 if (!mime.startsWith("audio/mp4")) continue
                 val url = resolveFormatUrl(fmt, playerJsPath) ?: continue
+                if (url.contains(".m3u8", ignoreCase = true)) continue
                 val bitrate = fmt.optInt("bitrate", 0)
                 if (bitrate > bestBitrate) {
                     bestBitrate = bitrate
@@ -2612,6 +2880,7 @@ class YouTubeFeedService {
             val mime = fmt.optString("mimeType")
             if (!mime.startsWith("video/mp4")) continue
             val url = resolveFormatUrl(fmt, playerJsPath) ?: continue
+            if (url.contains(".m3u8", ignoreCase = true)) continue
             val height = fmt.optInt("height", 0)
             if (height >= bestHeight) {
                 bestHeight = height
@@ -3226,17 +3495,51 @@ class YouTubeFeedService {
             )
         }
 
-        internal fun verifyStreamReachable(client: OkHttpClient, streamUrl: String): Boolean {
+        internal fun verifyStreamReachable(
+            client: OkHttpClient,
+            streamUrl: String,
+            allowHls: Boolean = true
+        ): Boolean {
+            if (!allowHls && streamUrl.contains(".m3u8", ignoreCase = true)) {
+                return false
+            }
             return runCatching {
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url(streamUrl)
                     .header("User-Agent", DESKTOP_USER_AGENT)
                     .header("Accept", "*/*")
-                    .build()
-                client.newCall(req).execute().use { resp ->
+                if (!streamUrl.contains(".m3u8", ignoreCase = true)) {
+                    reqBuilder.header("Range", "bytes=0-1023")
+                }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use false
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    !contentType.contains("text/html") && !contentType.contains("application/xhtml")
+                    if (contentType.contains("text/html") ||
+                        contentType.contains("application/xhtml") ||
+                        contentType.contains("application/json") ||
+                        contentType.contains("text/plain")
+                    ) {
+                        return@use false
+                    }
+                    if (!allowHls && (contentType.contains("mpegurl") || contentType.contains("m3u8"))) {
+                        return@use false
+                    }
+                    val peekBytes = resp.body?.source()?.let { source ->
+                        val peek = source.peek()
+                        val buf = ByteArray(64)
+                        val read = peek.read(buf, 0, buf.size)
+                        if (read > 0) String(buf, 0, read, Charsets.ISO_8859_1).trimStart().lowercase() else ""
+                    }.orEmpty()
+                    if (peekBytes.startsWith("<!doctype") ||
+                        peekBytes.startsWith("<html") ||
+                        peekBytes.startsWith("{")
+                    ) {
+                        return@use false
+                    }
+                    if (!allowHls && peekBytes.startsWith("#extm3u")) {
+                        return@use false
+                    }
+                    true
                 }
             }.getOrDefault(false)
         }

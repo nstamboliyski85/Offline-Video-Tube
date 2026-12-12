@@ -72,6 +72,7 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.CachedClipUiItem
 import com.example.ui.theme.LocalExtendedColors
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.PushPin
@@ -104,6 +105,7 @@ fun CachedScreen(
     onTogglePin: (YouTubeFeedClip) -> Unit = {},
     onCleanOfflineDuplicates: () -> Unit = {},
     onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
+    onOpenCacheInfo: (String?) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -183,7 +185,22 @@ fun CachedScreen(
                             color = extendedColors.mutedText
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { onOpenCacheInfo(null) },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("cached_info_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = "Cache & download diagnostics",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         if (activeJobsCount > 0) {
                             OutlinedButton(
                                 onClick = onCancelAllCacheJobs,
@@ -365,6 +382,9 @@ fun CachedScreen(
                         },
                         onRepeatDownload = {
                             onRepeatDownload(item.clip)
+                        },
+                        onShowInfo = {
+                            onOpenCacheInfo(item.clip.id)
                         }
                     )
                 }
@@ -417,7 +437,8 @@ private fun CachedClipCard(
     onPlayNext: () -> Unit = {},
     onAddToQueue: () -> Unit = {},
     onTogglePin: () -> Unit = {},
-    onRepeatDownload: () -> Unit = {}
+    onRepeatDownload: () -> Unit = {},
+    onShowInfo: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
     var queueMenuExpanded by remember { mutableStateOf(false) }
@@ -600,6 +621,7 @@ private fun CachedClipCard(
                         else -> extendedColors.scheduledAmber
                     }
                     Surface(
+                        onClick = onShowInfo,
                         shape = RoundedCornerShape(8.dp),
                         color = badgeColor.copy(alpha = 0.16f),
                         modifier = Modifier.testTag("cached_status_badge_${clip.id}")
@@ -664,6 +686,20 @@ private fun CachedClipCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onShowInfo,
+                        modifier = Modifier.testTag("cached_item_info_${clip.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = "Cache & download details",
+                            tint = if (isDownloadedBroken || isJobFailed) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                    }
                     IconButton(
                         onClick = onTogglePin,
                         modifier = Modifier.testTag("cached_pin_${clip.id}")

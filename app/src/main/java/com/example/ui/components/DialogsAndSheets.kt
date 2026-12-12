@@ -100,8 +100,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Equalizer
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
@@ -113,8 +115,14 @@ import androidx.compose.material3.Slider
 import com.example.data.local.AudioAnimationMode
 import com.example.data.local.StorageDestination
 import com.example.data.local.UserSettings
+import com.example.data.media.CacheDownloadDiagnosticEntry
+import com.example.data.media.CacheDownloadStage
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.OfflinePlayerState
+import com.example.data.media.buildDiagnosticSummaryCounts
+import com.example.data.media.formatCacheStatusLine
+import com.example.data.media.formatDiagnosticTimestamp
+import com.example.data.media.formatDownloadStatusLine
 import com.example.data.model.FolderEntity
 import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
@@ -3039,6 +3047,422 @@ fun MirrorServersSheet(
         }
     }
 }
+
+@Composable
+fun CacheDownloadDiagnosticsDialog(
+    entries: List<CacheDownloadDiagnosticEntry>,
+    focusedClipId: String? = null,
+    onRepeatDownload: (String) -> Unit,
+    onSaveFromCache: (String) -> Unit,
+    onClearLog: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val counts = remember(entries) { buildDiagnosticSummaryCounts(entries) }
+    val orderedEntries = remember(entries, focusedClipId) {
+        if (focusedClipId.isNullOrBlank()) {
+            entries
+        } else {
+            val focused = entries.filter { it.clipId == focusedClipId }
+            val others = entries.filterNot { it.clipId == focusedClipId }
+            focused + others
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 680.dp)
+                .padding(vertical = 16.dp)
+                .testTag("cache_download_diagnostics_dialog"),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = "Cache & download status",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Cache & Download Info",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Automatic stream cache, offline saves & errors",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("diagnostics_close_icon")
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close cache info")
+                    }
+                }
+
+                // Summary Pills
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DiagnosticCountBadge(
+                        label = "${counts.successCount} Saved",
+                        color = extendedColors.offlineReady
+                    )
+                    DiagnosticCountBadge(
+                        label = "${counts.cachedOnlyCount} Cached Only",
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    DiagnosticCountBadge(
+                        label = "${counts.failedCount} Failed",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    if (counts.activeCount > 0) {
+                        DiagnosticCountBadge(
+                            label = "${counts.activeCount} Active",
+                            color = extendedColors.scheduledAmber
+                        )
+                    }
+                }
+
+                if (orderedEntries.isEmpty()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = null,
+                                tint = extendedColors.mutedText,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Text(
+                                text = "No cache or download events yet",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Watch, cache, or download any video to inspect whether stream caching and offline saving succeeded or view full error diagnostics.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .heightIn(max = 440.dp)
+                            .testTag("diagnostics_entries_list"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(orderedEntries, key = { it.clipId }) { entry ->
+                            DiagnosticEntryCard(
+                                entry = entry,
+                                isFocused = focusedClipId != null && entry.clipId == focusedClipId,
+                                onRepeatDownload = { onRepeatDownload(entry.clipId) },
+                                onSaveFromCache = { onSaveFromCache(entry.clipId) }
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onClearLog,
+                        enabled = entries.isNotEmpty(),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("diagnostics_clear_button")
+                    ) {
+                        Text("Clear Log")
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("diagnostics_close_button")
+                    ) {
+                        Text("Close")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticCountBadge(
+    label: String,
+    color: Color
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = color.copy(alpha = 0.14f)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = color,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
+private fun DiagnosticEntryCard(
+    entry: CacheDownloadDiagnosticEntry,
+    isFocused: Boolean,
+    onRepeatDownload: () -> Unit,
+    onSaveFromCache: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    var showTrace by remember(entry.clipId, entry.attemptDetails) { mutableStateOf(false) }
+
+    val stageColor = when (entry.stage) {
+        CacheDownloadStage.SUCCESS -> extendedColors.offlineReady
+        CacheDownloadStage.CACHED_ONLY -> MaterialTheme.colorScheme.primary
+        CacheDownloadStage.IN_PROGRESS -> extendedColors.scheduledAmber
+        CacheDownloadStage.FAILED -> MaterialTheme.colorScheme.error
+    }
+    val stageIcon = when (entry.stage) {
+        CacheDownloadStage.SUCCESS -> Icons.Rounded.CheckCircle
+        CacheDownloadStage.CACHED_ONLY -> Icons.Rounded.Cached
+        CacheDownloadStage.IN_PROGRESS -> Icons.Rounded.Refresh
+        CacheDownloadStage.FAILED -> Icons.Rounded.ErrorOutline
+    }
+    val stageLabel = when (entry.stage) {
+        CacheDownloadStage.SUCCESS -> "SUCCESS"
+        CacheDownloadStage.CACHED_ONLY -> "CACHED"
+        CacheDownloadStage.IN_PROGRESS -> "ACTIVE"
+        CacheDownloadStage.FAILED -> "FAILED"
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = if (isFocused) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = if (isFocused || entry.stage == CacheDownloadStage.FAILED) 1.5.dp else 1.dp,
+                color = if (isFocused) {
+                    MaterialTheme.colorScheme.primary
+                } else if (entry.stage == CacheDownloadStage.FAILED) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                } else {
+                    extendedColors.subtleBorder
+                },
+                shape = MaterialTheme.shapes.medium
+            )
+            .testTag("diagnostic_card_${entry.clipId}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = stageIcon,
+                        contentDescription = stageLabel,
+                        tint = stageColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = entry.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = stageColor.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = stageLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = stageColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    val ts = formatDiagnosticTimestamp(entry.timestampMs)
+                    if (ts.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = ts,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extendedColors.mutedText
+                        )
+                    }
+                }
+            }
+
+            if (!entry.sourceLabel.isNullOrBlank()) {
+                Text(
+                    text = "Source: ${entry.sourceLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Text(
+                text = formatCacheStatusLine(entry),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = formatDownloadStatusLine(entry),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            if (!entry.errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Error: ${entry.errorMessage}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.testTag("diagnostic_error_${entry.clipId}")
+                        )
+                        if (!entry.attemptDetails.isNullOrBlank()) {
+                            TextButton(
+                                onClick = { showTrace = !showTrace },
+                                modifier = Modifier.testTag("diagnostic_toggle_trace_${entry.clipId}")
+                            ) {
+                                Text(if (showTrace) "Hide Resolution Trace" else "Show Resolution Trace")
+                            }
+                            if (showTrace) {
+                                Text(
+                                    text = entry.attemptDetails,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (!entry.attemptDetails.isNullOrBlank()) {
+                TextButton(
+                    onClick = { showTrace = !showTrace },
+                    modifier = Modifier.testTag("diagnostic_toggle_trace_${entry.clipId}")
+                ) {
+                    Text(if (showTrace) "Hide Resolution Trace" else "Show Resolution Trace")
+                }
+                if (showTrace) {
+                    Text(
+                        text = entry.attemptDetails,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = extendedColors.mutedText
+                    )
+                }
+            }
+
+            val canRetry = !entry.clipId.startsWith("local_") && !entry.clipId.startsWith("cut_")
+            if (entry.stage == CacheDownloadStage.FAILED && canRetry) {
+                Button(
+                    onClick = onRepeatDownload,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("diagnostics_repeat_${entry.clipId}")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Repeat Download")
+                }
+            } else if (entry.stage == CacheDownloadStage.CACHED_ONLY) {
+                FilledTonalButton(
+                    onClick = onSaveFromCache,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("diagnostics_save_${entry.clipId}")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save Offline from Cache")
+                }
+            }
+        }
+    }
+}
+
 
 
 

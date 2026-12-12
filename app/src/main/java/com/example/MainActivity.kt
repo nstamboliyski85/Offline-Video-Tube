@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.rounded.BrightnessAuto
@@ -96,8 +97,10 @@ import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.PasteExternalUrlSheet
 import com.example.data.media.AppCache
+import com.example.data.media.CacheDownloadStage
 import com.example.data.media.sanitizeMediaFileName
 import com.example.ui.Mp3CutDestination
+import com.example.ui.components.CacheDownloadDiagnosticsDialog
 import com.example.ui.components.QueueSheet
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.SleepTimerSheet
@@ -239,6 +242,8 @@ fun OfflineYouTubeApp(
     var showEqualizerSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showYouTubeSignInDialog by remember { mutableStateOf(false) }
+    var showCacheDiagnosticsDialog by remember { mutableStateOf(false) }
+    var focusedDiagnosticClipId by remember { mutableStateOf<String?>(null) }
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
@@ -273,6 +278,10 @@ fun OfflineYouTubeApp(
     val isRefreshingMirrors by viewModel.isRefreshingMirrors.collectAsStateWithLifecycle()
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
+    val cacheDiagnostics by viewModel.cacheDownloadDiagnostics.collectAsStateWithLifecycle()
+    val failedDiagnosticCount = remember(cacheDiagnostics) {
+        cacheDiagnostics.count { it.stage == CacheDownloadStage.FAILED }
+    }
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
     val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
@@ -401,7 +410,8 @@ fun OfflineYouTubeApp(
                     title = {
                         Text(
                             text = "Offline Video Tube",
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2
                         )
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -409,6 +419,35 @@ fun OfflineYouTubeApp(
                         titleContentColor = MaterialTheme.colorScheme.onBackground
                     ),
                     actions = {
+                        IconButton(
+                            onClick = {
+                                focusedDiagnosticClipId = watchState.activeClip?.id
+                                showCacheDiagnosticsDialog = true
+                            },
+                            modifier = Modifier.testTag("top_cache_info_button")
+                        ) {
+                            BadgedBox(
+                                badge = {
+                                    if (failedDiagnosticCount > 0) {
+                                        Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                            Text("$failedDiagnosticCount")
+                                        }
+                                    } else if (cacheDiagnostics.isNotEmpty()) {
+                                        Badge(containerColor = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = "Cache & download status info",
+                                    tint = if (failedDiagnosticCount > 0) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { showEqualizerSheet = true },
                             modifier = Modifier.testTag("top_equalizer_button")
@@ -702,6 +741,10 @@ fun OfflineYouTubeApp(
                                     onRemoveRecentSearch = viewModel::removeRecentSearch,
                                     onClearRecentSearches = viewModel::clearRecentSearches,
                                     onRepeatDownload = viewModel::repeatDownloadClip,
+                                    onOpenCacheInfo = { clipId ->
+                                        focusedDiagnosticClipId = clipId
+                                        showCacheDiagnosticsDialog = true
+                                    },
                                     keepScreenAwake = settings.keepScreenAwakeDuringPlayback
                                 )
                             }
@@ -919,7 +962,11 @@ fun OfflineYouTubeApp(
                                     storageUsageBreakdown = storageUsageBreakdown,
                                     onTogglePin = viewModel::togglePinCachedClip,
                                     onCleanOfflineDuplicates = viewModel::removeAlreadyOfflineFromCache,
-                                    onRepeatDownload = viewModel::repeatDownloadClip
+                                    onRepeatDownload = viewModel::repeatDownloadClip,
+                                    onOpenCacheInfo = { clipId ->
+                                        focusedDiagnosticClipId = clipId
+                                        showCacheDiagnosticsDialog = true
+                                    }
                                 )
                             }
                         }
@@ -1349,6 +1396,21 @@ fun OfflineYouTubeApp(
                     }
                 }
             }
+        )
+    }
+
+    if (showCacheDiagnosticsDialog) {
+        CacheDownloadDiagnosticsDialog(
+            entries = cacheDiagnostics,
+            focusedClipId = focusedDiagnosticClipId,
+            onRepeatDownload = { clipId ->
+                viewModel.repeatDownloadById(clipId)
+            },
+            onSaveFromCache = { clipId ->
+                viewModel.saveFromCacheById(clipId)
+            },
+            onClearLog = viewModel::clearCacheDiagnostics,
+            onDismiss = { showCacheDiagnosticsDialog = false }
         )
     }
 }

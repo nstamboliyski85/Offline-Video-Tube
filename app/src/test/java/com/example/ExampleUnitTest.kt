@@ -1127,4 +1127,119 @@ class ExampleUnitTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun cacheDiagnostics_countsAndFormatsStatusLinesAccurately() {
+        val entries = listOf(
+            com.example.data.media.CacheDownloadDiagnosticEntry(
+                clipId = "c1",
+                title = "Saved Video",
+                stage = com.example.data.media.CacheDownloadStage.SUCCESS,
+                statusHeadline = "Saved offline & cleaned cache",
+                sourceLabel = "InnerTube (ANDROID)",
+                cacheOk = false,
+                cachedBytes = 12_500_000L,
+                downloadOk = true,
+                savedLocation = "Movies/OfflineVideoTube/Saved_Video.mp4",
+                downloadedBytes = 12_500_000L
+            ),
+            com.example.data.media.CacheDownloadDiagnosticEntry(
+                clipId = "c2",
+                title = "Cached Only Clip",
+                stage = com.example.data.media.CacheDownloadStage.CACHED_ONLY,
+                statusHeadline = "Cached 100%",
+                cacheOk = true,
+                cachedBytes = 4_200_000L,
+                downloadOk = false
+            ),
+            com.example.data.media.CacheDownloadDiagnosticEntry(
+                clipId = "c3",
+                title = "Failed Clip",
+                stage = com.example.data.media.CacheDownloadStage.FAILED,
+                statusHeadline = "Cache / download failed",
+                cacheOk = false,
+                cachedBytes = 0L,
+                downloadOk = false,
+                errorMessage = "Only adaptive HLS (.m3u8) streams were returned."
+            ),
+            com.example.data.media.CacheDownloadDiagnosticEntry(
+                clipId = "c4",
+                title = "Active Clip",
+                stage = com.example.data.media.CacheDownloadStage.IN_PROGRESS,
+                statusHeadline = "Downloading stream to cache...",
+                cachedBytes = 512_000L
+            )
+        )
+
+        val counts = com.example.data.media.buildDiagnosticSummaryCounts(entries)
+        assertEquals(1, counts.successCount)
+        assertEquals(1, counts.cachedOnlyCount)
+        assertEquals(1, counts.failedCount)
+        assertEquals(1, counts.activeCount)
+
+        assertTrue(com.example.data.media.formatCacheStatusLine(entries[0]).contains("Saved offline & cleaned up"))
+        assertTrue(com.example.data.media.formatDownloadStatusLine(entries[0]).contains("Movies/OfflineVideoTube/Saved_Video.mp4"))
+        assertTrue(com.example.data.media.formatCacheStatusLine(entries[1]).contains("Complete"))
+        assertTrue(com.example.data.media.formatDownloadStatusLine(entries[1]).contains("Cached only"))
+        assertTrue(com.example.data.media.formatDownloadStatusLine(entries[2]).contains("Failed"))
+        assertEquals("500 KB", com.example.data.media.formatDiagnosticBytes(512_000L))
+    }
+
+    @Test
+    fun verifyStreamReachable_rejectsHlsWhenDisallowedAndRejectsHtmlErrors() {
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val worker = kotlin.concurrent.thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                socket.use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    val requestLine = reader.readLine().orEmpty()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    when {
+                        requestLine.contains("/hls") -> {
+                            val body = "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray()
+                            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            out.write(hdr.toByteArray())
+                            out.write(body)
+                        }
+                        requestLine.contains("/html") -> {
+                            val body = "<!DOCTYPE html><html><body>Forbidden</body></html>".toByteArray()
+                            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            out.write(hdr.toByteArray())
+                            out.write(body)
+                        }
+                        requestLine.contains("/mp4") -> {
+                            val body = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+                            val hdr = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            out.write(hdr.toByteArray())
+                            out.write(body)
+                        }
+                        else -> {
+                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        }
+                    }
+                    out.flush()
+                }
+            }
+        }
+
+        try {
+            val client = okhttp3.OkHttpClient()
+            assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/hls?e=1", allowHls = false))
+            assertTrue(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/hls?e=1", allowHls = true))
+            assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/html", allowHls = true))
+            assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/html", allowHls = false))
+            assertTrue(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/mp4", allowHls = false))
+            assertFalse(YouTubeFeedService.verifyStreamReachable(client, "http://127.0.0.1:$port/missing", allowHls = false))
+        } finally {
+            runCatching { server.close() }
+            worker.join(1000L)
+        }
+    }
 }
+
