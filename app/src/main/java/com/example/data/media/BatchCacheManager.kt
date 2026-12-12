@@ -703,9 +703,6 @@ class BatchCacheManager(
         if (direct.isNullOrBlank()) {
             throw CacheResolutionException("No direct stream URL found for \"${clip.title}\".")
         }
-        if (direct.contains(".m3u8", ignoreCase = true)) {
-            throw CacheResolutionException("HLS (.m3u8) streams cannot be batch-cached as MP4.")
-        }
         return ResolvedCacheStream(
             url = direct,
             userAgent = resolvedUa ?: YouTubeFeedService.MOBILE_USER_AGENT,
