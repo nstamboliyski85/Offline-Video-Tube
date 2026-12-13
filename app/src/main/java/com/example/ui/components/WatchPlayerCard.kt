@@ -845,8 +845,15 @@ fun WatchPlayerCard(
                               }
                               function extractPoTokenFromBody(body) {
                                 try {
-                                  if (!body || typeof body !== 'string') return;
-                                  var m = body.match(/"poToken"\s*:\s*"([^"]+)"/);
+                                  if (!body) return;
+                                  var text = '';
+                                  if (typeof body === 'string') {
+                                    text = body;
+                                  } else if (typeof ArrayBuffer !== 'undefined' && typeof TextDecoder !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+                                    text = new TextDecoder('utf-8').decode(body);
+                                  }
+                                  if (!text) return;
+                                  var m = text.match(/"(?:poToken|pot)"\s*:\s*"([^"]{24,})"/);
                                   if (m && m[1]) {
                                     reportPoToken(m[1]);
                                   }
@@ -956,10 +963,14 @@ fun WatchPlayerCard(
                                     if (u && (u.indexOf('googlevideo.com') !== -1 || u.indexOf('/videoplayback') !== -1)) {
                                       reportUrl(u);
                                     }
-                                    if (init && typeof init.body === 'string') {
+                                    if (init && init.body) {
                                       extractPoTokenFromBody(init.body);
-                                    } else if (input && typeof input === 'object' && typeof input.body === 'string') {
-                                      extractPoTokenFromBody(input.body);
+                                    } else if (input && typeof input === 'object') {
+                                      if (typeof input.body === 'string') {
+                                        extractPoTokenFromBody(input.body);
+                                      } else if (typeof input.clone === 'function' && (!u || u.indexOf('youtube') !== -1)) {
+                                        input.clone().text().then(extractPoTokenFromBody).catch(function(){});
+                                      }
                                     }
                                   } catch (e) {}
                                   return origFetch.apply(this, arguments).then(function(resp) {
@@ -969,6 +980,8 @@ fun WatchPlayerCard(
                                         resp.clone().json().then(function(j) {
                                           if (j && j.streamingData) emitPlayerResponse(j);
                                         }).catch(function(){});
+                                      } else if (ru.indexOf('/youtubei/v1/att/') !== -1 && resp.clone) {
+                                        resp.clone().text().then(extractPoTokenFromBody).catch(function(){});
                                       }
                                     } catch (e) {}
                                     return resp;
@@ -991,19 +1004,28 @@ fun WatchPlayerCard(
                                 window.XMLHttpRequest.prototype.send = function(body) {
                                   try {
                                     var xhr = this;
-                                    if (typeof body === 'string') {
+                                    if (body) {
                                       extractPoTokenFromBody(body);
                                     }
-                                    if (xhr.__offlineYtUrl && xhr.__offlineYtUrl.indexOf('/youtubei/v1/player') !== -1 && !xhr.__offlineYtLoadBound) {
-                                      xhr.__offlineYtLoadBound = true;
-                                      xhr.addEventListener('load', function() {
-                                        try {
-                                          if (xhr.responseText) {
-                                            var j = JSON.parse(xhr.responseText);
-                                            if (j && j.streamingData) emitPlayerResponse(j);
-                                          }
-                                        } catch (e) {}
-                                      });
+                                    if (xhr.__offlineYtUrl && !xhr.__offlineYtLoadBound) {
+                                      if (xhr.__offlineYtUrl.indexOf('/youtubei/v1/player') !== -1) {
+                                        xhr.__offlineYtLoadBound = true;
+                                        xhr.addEventListener('load', function() {
+                                          try {
+                                            if (xhr.responseText) {
+                                              var j = JSON.parse(xhr.responseText);
+                                              if (j && j.streamingData) emitPlayerResponse(j);
+                                            }
+                                          } catch (e) {}
+                                        });
+                                      } else if (xhr.__offlineYtUrl.indexOf('/youtubei/v1/att/') !== -1) {
+                                        xhr.__offlineYtLoadBound = true;
+                                        xhr.addEventListener('load', function() {
+                                          try {
+                                            if (xhr.responseText) extractPoTokenFromBody(xhr.responseText);
+                                          } catch (e) {}
+                                        });
+                                      }
                                     }
                                   } catch (e) {}
                                   return origSend.apply(this, arguments);

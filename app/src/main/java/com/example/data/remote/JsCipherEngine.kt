@@ -26,12 +26,15 @@ import kotlin.concurrent.withLock
 internal data class InstrumentedPlayerJs(
     val jsCode: String,
     val sigExpr: String?,
-    val nExpr: String?
+    val nExpr: String?,
+    val sigCandidateCount: Int = 0,
+    val nCandidateCount: Int = 0,
+    val iifeInjected: Boolean = false
 )
 
 /**
  * Hidden Chromium V8 JS runner attached to MainActivity so YouTube's modern `base.js`
- * (including `es6-tcl` lookup tables, ES6 classes/arrows, and `n`-challenge transforms)
+ * (including `es6-tcl` split/array lookup tables, ES6 classes/arrows, and `n`-challenge transforms)
  * executes natively inside Android WebView's V8 engine without external JS dependencies.
  */
 object JsCipherEngine {
@@ -59,12 +62,16 @@ object JsCipherEngine {
     @Volatile
     private var lastDiagStatus: String = "uninitialized"
 
+    @Volatile
+    private var lastRuntimeDiag: String = ""
+
     private val solvedSigCache = ConcurrentHashMap<String, String>()
     private val solvedNCache = ConcurrentHashMap<String, String>()
 
     fun isAvailable(): Boolean = hostAttached.get() && webViewRef.get() != null
 
-    fun getDiagnosticStatus(): String = lastDiagStatus
+    fun getDiagnosticStatus(): String =
+        if (lastRuntimeDiag.isBlank()) lastDiagStatus else "$lastDiagStatus, $lastRuntimeDiag"
 
     @SuppressLint("SetJavaScriptEnabled")
     fun createAndAttachWebView(context: android.content.Context): WebView? {
@@ -123,6 +130,7 @@ object JsCipherEngine {
             loadedPlayerJsPath = null
             hasSigFn = false
             hasNFn = false
+            lastRuntimeDiag = ""
             pendingPageLatch?.countDown()
         }
         runCatching {
@@ -138,6 +146,10 @@ object JsCipherEngine {
         val entries: List<String>,
         val startOffset: Int,
         val endOffset: Int
+    )
+
+    private val lhsVarAssignPattern: Pattern = Pattern.compile(
+        """(?:var\s+|let\s+|const\s+|,|;|\n|\{|\(|&&|\|\||:|^)\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*$"""
     )
 
     private fun scanJsQuotedString(js: String, quoteIdx: Int): Pair<String, Int>? {
@@ -190,19 +202,21 @@ object JsCipherEngine {
 
     internal fun extractStringTables(jsCode: String, minEntries: Int = 4): List<ParsedStringTable> {
         val tables = mutableListOf<ParsedStringTable>()
-        // Scan `.split(...)` declarations safely without regex backtracking on huge strings
+
+        // 1. Scan `.split(...)` declarations safely without regex backtracking on huge strings
         var splitSearchIdx = 0
-        while (tables.size < 8) {
+        while (tables.size < 12) {
             val splitPos = jsCode.indexOf(".split(", splitSearchIdx)
             if (splitPos < 0) break
             splitSearchIdx = splitPos + 7
-            val closeQuoteIdx = splitPos - 1
+            var closeQuoteIdx = splitPos - 1
+            while (closeQuoteIdx > 0 && jsCode[closeQuoteIdx].isWhitespace()) closeQuoteIdx--
             if (closeQuoteIdx < 10) continue
             val q = jsCode[closeQuoteIdx]
             if (q != '"' && q != '\'') continue
 
-            // Walk backwards from closeQuoteIdx to find unescaped opening quote (bounded to 120 KB)
-            val minStart = (closeQuoteIdx - 120_000).coerceAtLeast(0)
+            // Walk backwards from closeQuoteIdx to find unescaped opening quote (bounded to 150 KB)
+            val minStart = (closeQuoteIdx - 150_000).coerceAtLeast(0)
             var openQuoteIdx = -1
             var j = closeQuoteIdx - 1
             while (j >= minStart) {
@@ -222,10 +236,9 @@ object JsCipherEngine {
             }
             if (openQuoteIdx < 1) continue
 
-            // Check `varName = ` just before openQuoteIdx
-            val headerSlice = jsCode.substring((openQuoteIdx - 48).coerceAtLeast(0), openQuoteIdx)
-            val lhsMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+|,|;|\n|\{|^)\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*$""")
-                .matcher(headerSlice)
+            val headerStart = (openQuoteIdx - 48).coerceAtLeast(0)
+            val headerSlice = jsCode.substring(headerStart, openQuoteIdx)
+            val lhsMatcher = lhsVarAssignPattern.matcher(headerSlice)
             if (!lhsMatcher.find()) continue
             val varName = lhsMatcher.group(1) ?: continue
 
@@ -243,11 +256,78 @@ object JsCipherEngine {
                 tables += ParsedStringTable(
                     varName = varName,
                     entries = entries,
-                    startOffset = (openQuoteIdx - 48).coerceAtLeast(0),
+                    startOffset = headerStart,
                     endOffset = afterDelim
                 )
             }
         }
+
+        // 2. Scan JS array-literal string tables (`var W = ["a", "b", ...];`) used by newer es6-tcl builds
+        var arrSearchIdx = 0
+        while (tables.size < 16 && arrSearchIdx < jsCode.length) {
+            val openBracket = jsCode.indexOf('[', arrSearchIdx)
+            if (openBracket < 0) break
+            arrSearchIdx = openBracket + 1
+            if (openBracket < 2) continue
+
+            var p = openBracket - 1
+            while (p >= 0 && jsCode[p].isWhitespace()) p--
+            if (p < 0 || jsCode[p] != '=') continue
+
+            var qIdx = openBracket + 1
+            while (qIdx < jsCode.length && jsCode[qIdx].isWhitespace()) qIdx++
+            if (qIdx >= jsCode.length || (jsCode[qIdx] != '"' && jsCode[qIdx] != '\'')) continue
+
+            val headerStart = (openBracket - 48).coerceAtLeast(0)
+            val headerSlice = jsCode.substring(headerStart, openBracket)
+            val lhsMatcher = lhsVarAssignPattern.matcher(headerSlice)
+            if (!lhsMatcher.find()) continue
+            val varName = lhsMatcher.group(1) ?: continue
+
+            val entries = mutableListOf<String>()
+            var cur = qIdx
+            val maxEnd = (openBracket + 150_000).coerceAtMost(jsCode.length)
+            var validTable = true
+            while (cur < maxEnd && entries.size < 5000) {
+                while (cur < maxEnd && jsCode[cur].isWhitespace()) cur++
+                if (cur >= maxEnd) {
+                    validTable = false
+                    break
+                }
+                if (jsCode[cur] == ']') break
+                val parsed = scanJsQuotedString(jsCode, cur)
+                if (parsed == null) {
+                    validTable = false
+                    break
+                }
+                entries += parsed.first
+                cur = parsed.second
+                while (cur < maxEnd && jsCode[cur].isWhitespace()) cur++
+                if (cur >= maxEnd) {
+                    validTable = false
+                    break
+                }
+                if (jsCode[cur] == ',') {
+                    cur++
+                    continue
+                }
+                if (jsCode[cur] == ']') break
+                validTable = false
+                break
+            }
+            if (validTable && cur < maxEnd && jsCode[cur] == ']' && entries.size >= minEntries) {
+                if (tables.none { it.varName == varName && it.startOffset == headerStart }) {
+                    tables += ParsedStringTable(
+                        varName = varName,
+                        entries = entries,
+                        startOffset = headerStart,
+                        endOffset = cur + 1
+                    )
+                }
+                arrSearchIdx = cur + 1
+            }
+        }
+
         return tables
     }
 
@@ -260,64 +340,264 @@ object JsCipherEngine {
     }
 
     private fun isIgnoredGlobalCallable(name: String): Boolean {
+        val tail = name.substringAfterLast('.')
         return name in setOf(
-            "decodeURIComponent", "encodeURIComponent", "String", "Array",
-            "Number", "Boolean", "Object", "JSON", "parseInt", "parseFloat",
-            "Math", "RegExp", "Error", "TypeError", "Promise"
-        )
+            "decodeURIComponent", "encodeURIComponent", "decodeURI", "encodeURI",
+            "String", "Array", "Number", "Boolean", "Object", "JSON", "parseInt",
+            "parseFloat", "Math", "RegExp", "Error", "TypeError", "Promise",
+            "Boolean", "Date", "Function", "Symbol", "Map", "Set", "URL", "URLSearchParams",
+            "return", "if", "for", "while", "switch", "catch", "typeof", "void", "new", "throw"
+        ) || tail in setOf("get", "set", "has", "push", "pop", "join", "split", "splice", "reverse", "slice", "replace", "match", "test", "toString", "valueOf", "charCodeAt", "fromCharCode", "apply", "call", "bind")
     }
 
-    internal fun findSigExpression(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): String? {
-        // 1. Direct `decodeURIComponent(...)` wrapped by cipher call (1-arg or 2-arg)
-        val decodeWrappedPatterns = listOf(
-            // encodeURIComponent((0, g.FN)(42?, decodeURIComponent(...), 42?))
-            Pattern.compile("""encodeURIComponent\(\s*\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)\s*\(\s*(?:(\d+)\s*,\s*)?decodeURIComponent\([^)]+\)(?:\s*,\s*(\d+))?"""),
-            // encodeURIComponent(FN(42?, decodeURIComponent(...), 42?))
-            Pattern.compile("""encodeURIComponent\(\s*([a-zA-Z0-9_$.]+)\s*\(\s*(?:(\d+)\s*,\s*)?decodeURIComponent\([^)]+\)(?:\s*,\s*(\d+))?"""),
-            // (0, g.FN)(42?, decodeURIComponent(...), 42?)
-            Pattern.compile("""\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)\s*\(\s*(?:(\d+)\s*,\s*)?decodeURIComponent\([^)]+\)(?:\s*,\s*(\d+))?"""),
-            // FN(42?, decodeURIComponent(...), 42?)
-            Pattern.compile("""\b([a-zA-Z0-9_$.]+)\s*\(\s*(?:(\d+)\s*,\s*)?decodeURIComponent\([^)]+\)(?:\s*,\s*(\d+))?""")
-        )
-        for ((idx, p) in decodeWrappedPatterns.withIndex()) {
-            val m = p.matcher(jsCode)
-            while (m.find()) {
-                val rawFn = m.group(1)?.trim().orEmpty()
-                if (rawFn.isBlank() || isIgnoredGlobalCallable(rawFn)) continue
-                val callable = if (idx == 0 || idx == 2) "(0,$rawFn)" else rawFn
-                return wrapWithOptionalArg(callable, m.group(2), m.group(3))
+    private fun findMatchingParen(s: String, openParenIdx: Int, maxSpan: Int = 4000): Int {
+        if (openParenIdx !in s.indices || s[openParenIdx] != '(') return -1
+        var depth = 0
+        var inQuote = '\u0000'
+        var escaped = false
+        val limit = (openParenIdx + maxSpan).coerceAtMost(s.length)
+        for (i in openParenIdx until limit) {
+            val c = s[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inQuote != '\u0000') {
+                if (c == '\\') {
+                    escaped = true
+                } else if (c == inQuote) {
+                    inQuote = '\u0000'
+                }
+                continue
+            }
+            when (c) {
+                '"', '\'', '`' -> inQuote = c
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
             }
         }
+        return -1
+    }
 
-        // 2. `.set("sig"|L[sigIdx]|var, encodeURIComponent(FN(...)))`
+    private fun isIdentOrMemberChar(c: Char): Boolean =
+        c.isLetterOrDigit() || c == '_' || c == '$' || c == '.' || c == '[' || c == ']'
+
+    private fun extractCallableBeforeOpenParen(js: String, openParenIdx: Int): String? {
+        var end = openParenIdx - 1
+        while (end >= 0 && js[end].isWhitespace()) end--
+        if (end < 0) return null
+        if (js[end] == ')') {
+            var depth = 1
+            var i = end - 1
+            val minIdx = (end - 120).coerceAtLeast(0)
+            while (i >= minIdx && depth > 0) {
+                when (js[i]) {
+                    ')' -> depth++
+                    '(' -> depth--
+                }
+                if (depth == 0) break
+                i--
+            }
+            if (depth != 0) return null
+            val group = js.substring(i, end + 1)
+            val commaM = Pattern.compile("""^\(\s*0\s*,\s*([a-zA-Z0-9_$.]+(?:\[\d+\])?)\s*\)$""").matcher(group)
+            if (commaM.find()) {
+                val target = commaM.group(1)?.trim().orEmpty()
+                if (target.isNotBlank() && !isIgnoredGlobalCallable(target)) {
+                    return "(0,$target)"
+                }
+            }
+            return null
+        }
+        var start = end
+        while (start >= 0 && isIdentOrMemberChar(js[start])) start--
+        val raw = js.substring(start + 1, end + 1).trim()
+        if (raw.isBlank() || raw.startsWith('.') || raw[0].isDigit() || isIgnoredGlobalCallable(raw)) {
+            return null
+        }
+        return raw
+    }
+
+    private fun parseOptionalCallArgs(argsText: String): Triple<String?, String?, Boolean>? {
+        val trimmed = argsText.trim()
+        if (trimmed.isEmpty()) return null
+        // Split top-level arguments cleanly
+        val parts = mutableListOf<String>()
+        var depth = 0
+        var inQuote = '\u0000'
+        var escaped = false
+        var lastStart = 0
+        for (i in trimmed.indices) {
+            val c = trimmed[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inQuote != '\u0000') {
+                if (c == '\\') escaped = true else if (c == inQuote) inQuote = '\u0000'
+                continue
+            }
+            when (c) {
+                '"', '\'', '`' -> inQuote = c
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> if (depth > 0) depth--
+                ',' -> if (depth == 0) {
+                    parts += trimmed.substring(lastStart, i).trim()
+                    lastStart = i + 1
+                }
+            }
+        }
+        parts += trimmed.substring(lastStart).trim()
+
+        return when (parts.size) {
+            1 -> {
+                val a0 = parts[0]
+                if (a0.isEmpty() || a0.startsWith("\"") || a0.startsWith("'")) null
+                else Triple(null, null, true)
+            }
+            2 -> {
+                val p0 = parts[0]
+                val p1 = parts[1]
+                when {
+                    p0.all { it.isDigit() } && p0.isNotEmpty() && p1.isNotEmpty() && !p1.startsWith("\"") && !p1.startsWith("'") ->
+                        Triple(p0, null, true)
+                    p1.all { it.isDigit() } && p1.isNotEmpty() && p0.isNotEmpty() && !p0.startsWith("\"") && !p0.startsWith("'") ->
+                        Triple(null, p1, true)
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+
+    internal fun findSigCandidates(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): List<String> {
+        val tier1 = LinkedHashSet<String>() // Explicit sig .set("sig", encodeURIComponent(...)) & high-confidence decodeURIComponent
+        val tier2 = LinkedHashSet<String>() // General .set(..., encodeURIComponent(...))
+        val tier3 = LinkedHashSet<String>() // Standalone encodeURIComponent(...) & remaining decodeURIComponent(...)
+        val tier4 = LinkedHashSet<String>() // Cipher body definitions (1-arg or 2-arg split/reverse/splice/join)
+
+        val sigKeyTokens = mutableListOf("\"sig\"", "'sig'", "\"signature\"", "'signature'")
         val sigKeyRefs = mutableListOf("""["']sig["']""", """["']signature["']""")
         for (tbl in tables) {
             val qTbl = Pattern.quote(tbl.varName)
             tbl.entries.forEachIndexed { i, entry ->
                 if (entry == "sig" || entry == "signature") {
+                    sigKeyTokens += "${tbl.varName}[$i]"
                     sigKeyRefs += """$qTbl\[$i\]"""
                 }
             }
         }
-        val sigKeyUnion = sigKeyRefs.joinToString("|")
-        val setPatterns = listOf(
-            Pattern.compile("""\.set\(\s*(?:$sigKeyUnion)\s*,\s*encodeURIComponent\(\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+))\s*\(\s*(?:(\d+)\s*,\s*)?[a-zA-Z0-9_$]+(?:\s*,\s*(\d+))?\s*\)"""),
-            Pattern.compile("""\b[cs]\s*&&\s*[a-zA-Z0-9_$]+\.set\([^,)]+\s*,\s*encodeURIComponent\(\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+))\s*\(\s*(?:(\d+)\s*,\s*)?[a-zA-Z0-9_$]+(?:\s*,\s*(\d+))?\s*\)"""),
-            Pattern.compile("""\b[a-zA-Z0-9_$]+\s*&&\s*[a-zA-Z0-9_$]+\.set\([^,)]+\s*,\s*encodeURIComponent\(\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+))\s*\(\s*(?:(\d+)\s*,\s*)?[a-zA-Z0-9_$]+(?:\s*,\s*(\d+))?\s*\)""")
-        )
-        for (p in setPatterns) {
-            val m = p.matcher(jsCode)
-            while (m.find()) {
-                val gComma = m.group(1)?.trim()
-                val gDirect = m.group(2)?.trim()
-                val rawFn = gComma?.takeIf { it.isNotBlank() } ?: gDirect?.takeIf { it.isNotBlank() } ?: continue
-                if (isIgnoredGlobalCallable(rawFn)) continue
-                val callable = if (!gComma.isNullOrBlank()) "(0,$rawFn)" else rawFn
-                return wrapWithOptionalArg(callable, m.group(3), m.group(4))
+
+        // 1. Scan all `encodeURIComponent(...)` sites using balanced-paren matching
+        var encIdx = 0
+        while (encIdx < jsCode.length && (tier1.size + tier2.size + tier3.size) < 32) {
+            val found = jsCode.indexOf("encodeURIComponent(", encIdx)
+            if (found < 0) break
+            encIdx = found + 19
+            if (found > 0 && isIdentOrMemberChar(jsCode[found - 1]) && jsCode[found - 1] != '.') continue
+            val encOpen = found + "encodeURIComponent".length
+            val encClose = findMatchingParen(jsCode, encOpen, maxSpan = 1200)
+            if (encClose <= encOpen + 2) continue
+
+            val inside = jsCode.substring(encOpen + 1, encClose).trim()
+            val innerOpen = inside.indexOf('(')
+            val callOpenInInside = if (inside.startsWith("(")) {
+                val gClose = findMatchingParen(inside, 0, maxSpan = 160)
+                if (gClose > 0) inside.indexOf('(', gClose + 1) else -1
+            } else {
+                innerOpen
+            }
+            if (callOpenInInside in 1 until inside.length - 1) {
+                val callClose = findMatchingParen(inside, callOpenInInside, maxSpan = 1000)
+                if (callClose == inside.length - 1) {
+                    val callable = extractCallableBeforeOpenParen(inside, callOpenInInside)
+                    val argsText = inside.substring(callOpenInInside + 1, callClose)
+                    val parsedArgs = parseOptionalCallArgs(argsText)
+                    if (callable != null && parsedArgs != null) {
+                        val candidate = wrapWithOptionalArg(callable, parsedArgs.first, parsedArgs.second)
+                        val preSlice = jsCode.substring((found - 120).coerceAtLeast(0), found)
+                        val hasSet = preSlice.contains(".set(")
+                        val hasSigKey = sigKeyTokens.any { preSlice.contains(it) }
+                        when {
+                            hasSet && hasSigKey -> tier1 += candidate
+                            hasSet -> tier2 += candidate
+                            else -> tier3 += candidate
+                        }
+                    }
+                }
             }
         }
 
-        // 3. Cipher function body (`a = a.split("")` OR string-table `a = a[L[splitIdx]](L[emptyIdx])`)
+        // 2. Scan all `decodeURIComponent(...)` sites using balanced-paren matching (handles nested parens like `a.get("s")||""`)
+        var decIdx = 0
+        while (decIdx < jsCode.length && (tier1.size + tier2.size + tier3.size) < 40) {
+            val found = jsCode.indexOf("decodeURIComponent(", decIdx)
+            if (found < 0) break
+            decIdx = found + 19
+            if (found > 0 && (jsCode[found - 1].isLetterOrDigit() || jsCode[found - 1] == '_' || jsCode[found - 1] == '$')) continue
+            val decOpen = found + "decodeURIComponent".length
+            val decClose = findMatchingParen(jsCode, decOpen, maxSpan = 600)
+            if (decClose < 0) continue
+
+            // Look backwards from `found` for `outerOpen`
+            var p = found - 1
+            while (p >= 0 && jsCode[p].isWhitespace()) p--
+            if (p < 0) continue
+            var preArg: String? = null
+            val outerOpen: Int
+            if (jsCode[p] == ',') {
+                p--
+                while (p >= 0 && jsCode[p].isWhitespace()) p--
+                val dEnd = p
+                while (p >= 0 && jsCode[p].isDigit()) p--
+                val dStart = p + 1
+                if (dStart > dEnd) continue
+                preArg = jsCode.substring(dStart, dEnd + 1)
+                while (p >= 0 && jsCode[p].isWhitespace()) p--
+                if (p < 0 || jsCode[p] != '(') continue
+                outerOpen = p
+            } else if (jsCode[p] == '(') {
+                outerOpen = p
+            } else {
+                continue
+            }
+
+            // Look forwards from `decClose + 1` for closing `)` (with optional `, 42`)
+            var q = decClose + 1
+            while (q < jsCode.length && jsCode[q].isWhitespace()) q++
+            if (q >= jsCode.length) continue
+            var postArg: String? = null
+            if (jsCode[q] == ',') {
+                q++
+                while (q < jsCode.length && jsCode[q].isWhitespace()) q++
+                val dStart = q
+                while (q < jsCode.length && jsCode[q].isDigit()) q++
+                if (q == dStart) continue
+                postArg = jsCode.substring(dStart, q)
+                while (q < jsCode.length && jsCode[q].isWhitespace()) q++
+            }
+            if (q >= jsCode.length || jsCode[q] != ')') continue
+
+            val callable = extractCallableBeforeOpenParen(jsCode, outerOpen) ?: continue
+            val candidate = wrapWithOptionalArg(callable, preArg, postArg)
+            val ctxSlice = jsCode.substring(
+                (outerOpen - 160).coerceAtLeast(0),
+                (q + 160).coerceAtMost(jsCode.length)
+            )
+            val isSigContext = ctxSlice.contains("encodeURIComponent") ||
+                ctxSlice.contains(".set(") ||
+                sigKeyTokens.any { ctxSlice.contains(it) }
+            if (isSigContext) {
+                tier1 += candidate
+            } else {
+                tier3 += candidate
+            }
+        }
+
+        // 3. Cipher function bodies (`a = a.split("")` OR `W[split](W[empty])`) supporting 1-arg or 2-arg defs
         val splitCalls = mutableListOf("""\.split\(\s*["']{2}\s*\)""", """\[["']split["']\]\(\s*["']{2}\s*\)""")
         for (tbl in tables) {
             val qTbl = Pattern.quote(tbl.varName)
@@ -331,22 +611,112 @@ object JsCipherEngine {
             }
         }
         val splitUnion = splitCalls.joinToString("|")
-        val bodyDefPatterns = listOf(
-            Pattern.compile("""(?:var\s+|let\s+|const\s+)?([a-zA-Z0-9_$]+)\s*=\s*(?:function\s*)?\(\s*([a-zA-Z0-9_$]+)\s*\)\s*(?:=>)?\s*\{\s*\2\s*=\s*\2(?:$splitUnion)"""),
-            Pattern.compile("""function\s+([a-zA-Z0-9_$]+)\(\s*([a-zA-Z0-9_$]+)\s*\)\s*\{\s*\2\s*=\s*\2(?:$splitUnion)""")
+        val bodyPatterns = listOf(
+            // 1-arg: fn = (a) => { a = a.split("") ... } or function fn(a) { a = a.split("") ... }
+            Pattern.compile("""(?:var\s+|let\s+|const\s+)?([a-zA-Z0-9_$.]+)\s*=\s*(?:function\s*)?\(\s*([a-zA-Z0-9_$]+)\s*\)\s*(?:=>)?\s*\{\s*(?:return\s+)?\2\s*(?:=\s*\2)?(?:$splitUnion)"""),
+            Pattern.compile("""function\s+([a-zA-Z0-9_$]+)\(\s*([a-zA-Z0-9_$]+)\s*\)\s*\{\s*(?:return\s+)?\2\s*(?:=\s*\2)?(?:$splitUnion)""")
         )
-        for (p in bodyDefPatterns) {
+        for (p in bodyPatterns) {
             val m = p.matcher(jsCode)
-            if (m.find()) {
+            while (m.find() && tier4.size < 8) {
                 val candidate = m.group(1)?.trim()?.takeIf { it.isNotBlank() && !isIgnoredGlobalCallable(it) }
-                if (candidate != null) return candidate
+                if (candidate != null) tier4 += candidate
             }
         }
-        return null
+        // 2-arg cipher body where 2nd arg is split: `(k, a) => { a = a.split("")... }`
+        val twoArgBody = Pattern.compile(
+            """(?:var\s+|let\s+|const\s+)?([a-zA-Z0-9_$.]+)\s*=\s*(?:function\s*)?\(\s*[a-zA-Z0-9_$]+\s*,\s*([a-zA-Z0-9_$]+)\s*\)\s*(?:=>)?\s*\{\s*\2\s*=\s*\2(?:$splitUnion)"""
+        ).matcher(jsCode)
+        while (twoArgBody.find() && tier4.size < 12) {
+            val fnName = twoArgBody.group(1)?.trim()?.takeIf { it.isNotBlank() && !isIgnoredGlobalCallable(it) }
+            if (fnName != null) {
+                tier4 += "function(__s){return $fnName(0,__s);}"
+            }
+        }
+
+        val combined = LinkedHashSet<String>(24)
+        for (set in listOf(tier1, tier2, tier3, tier4)) {
+            for (item in set) {
+                if (combined.size >= 24) break
+                combined += item
+            }
+        }
+        return combined.toList()
     }
 
-    internal fun findNExpression(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): String? {
-        val nKeyRefs = mutableListOf("""["']n["']""")
+    internal fun findSigExpression(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): String? =
+        findSigCandidates(jsCode, tables).firstOrNull()
+
+    private fun extractEnclosingFunctionsForMarkers(
+        jsCode: String,
+        markerPositions: List<Int>,
+        out: MutableSet<String>,
+        maxOut: Int = 16
+    ) {
+        val fnAssign = Pattern.compile(
+            """([a-zA-Z0-9_$.]+)\s*=\s*(\[)?\s*(?:function\s*\(\s*[a-zA-Z0-9_$]+(?:\s*,\s*[a-zA-Z0-9_$]+)?\s*\)|\(\s*[a-zA-Z0-9_$]+(?:\s*,\s*[a-zA-Z0-9_$]+)?\s*\)\s*=>|[a-zA-Z0-9_$]+\s*=>)\s*\{"""
+        )
+        val fnDecl = Pattern.compile(
+            """\bfunction\s+([a-zA-Z0-9_$]+)\s*\(\s*[a-zA-Z0-9_$]+(?:\s*,\s*[a-zA-Z0-9_$]+)?\s*\)\s*\{"""
+        )
+        val arrayHolderPat = Pattern.compile("""([a-zA-Z0-9_$.]+)\s*=\s*\[\s*([a-zA-Z0-9_$]+)\s*\]""")
+
+        for (markerIdx in markerPositions) {
+            if (out.size >= maxOut) break
+            val lookbackStart = (markerIdx - 24_000).coerceAtLeast(0)
+            val slice = jsCode.substring(lookbackStart, markerIdx)
+
+            // Record `(offsetInSlice, expr, rawName)` for both assignments & declarations
+            val foundDefs = mutableListOf<Triple<Int, String, String>>()
+            val m1 = fnAssign.matcher(slice)
+            while (m1.find()) {
+                val name = m1.group(1)?.trim().orEmpty()
+                if (name.isBlank() || isIgnoredGlobalCallable(name)) continue
+                val isArr = !m1.group(2).isNullOrBlank()
+                val expr = if (isArr) "${name}[0]" else name
+                foundDefs += Triple(m1.start(), expr, name)
+            }
+            val m2 = fnDecl.matcher(slice)
+            while (m2.find()) {
+                val name = m2.group(1)?.trim().orEmpty()
+                if (name.isBlank() || isIgnoredGlobalCallable(name)) continue
+                foundDefs += Triple(m2.start(), name, name)
+            }
+            if (foundDefs.isEmpty()) continue
+
+            val lookAheadEnd = (markerIdx + 8000).coerceAtMost(jsCode.length)
+            val aheadSlice = jsCode.substring(markerIdx, lookAheadEnd)
+            val holderMap = mutableMapOf<String, String>()
+            val hm = arrayHolderPat.matcher(aheadSlice)
+            while (hm.find()) {
+                val holder = hm.group(1)?.trim().orEmpty()
+                val inner = hm.group(2)?.trim().orEmpty()
+                if (holder.isNotBlank() && inner.isNotBlank()) {
+                    holderMap[inner] = "${holder}[0]"
+                }
+            }
+
+            // Walk nearest-first (and try arrayHolder wrapper + direct fn expression, up to 8 enclosing defs per marker)
+            val sortedNearest = foundDefs.sortedByDescending { it.first }.take(8)
+            for ((_, expr, rawName) in sortedNearest) {
+                holderMap[rawName]?.let { if (out.size < maxOut) out += it }
+                if (out.size < maxOut) out += expr
+            }
+        }
+    }
+
+    internal fun findNCandidates(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): List<String> {
+        val tier1 = LinkedHashSet<String>() // Explicit .get("n") / .set("n", ...) patterns
+        val tier2 = LinkedHashSet<String>() // Window calls around .get(nKey) / .set(nKey, ...) / String.fromCharCode(110)
+        val tier3 = LinkedHashSet<String>() // Enclosing functions around `enhanced_except_` (direct or string table)
+        val tier4 = LinkedHashSet<String>() // Window around `alr` & structural `catch(e){return ... + a}` fallback
+
+        val nKeyRefs = mutableListOf(
+            """["']n["']""",
+            """["']\\x6e["']""",
+            """["']\\u006e["']""",
+            """String\.fromCharCode\(\s*110\s*\)"""
+        )
         for (tbl in tables) {
             val qTbl = Pattern.quote(tbl.varName)
             tbl.entries.forEachIndexed { i, entry ->
@@ -357,99 +727,201 @@ object JsCipherEngine {
         }
         val nKeyUnion = nKeyRefs.joinToString("|")
 
+        // 1. Classic & modern `.get("n")` / `.set("n", ...)` patterns
         val getNPatterns = listOf(
-            // .get("n")) && (b = (0, g.FN)(42?, b, 42?)
             Pattern.compile("""\.get\(\s*(?:$nKeyUnion)\s*\)\s*\)\s*&&\s*\(\s*([a-zA-Z0-9_$]+)\s*=\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?\1(?:\s*,\s*(\d+))?\s*\)"""),
-            // (b = a.get("n")) && (b = (0, g.FN)(42?, b, 42?)
             Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*[a-zA-Z0-9_$]+\.get\(\s*(?:$nKeyUnion)\s*\)\s*\)\s*&&\s*\(\s*\1\s*=\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?\1(?:\s*,\s*(\d+))?\s*\)""", Pattern.DOTALL),
-            // .get("n") followed within 120 chars by `.set("n", b)`
-            Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*[a-zA-Z0-9_$]+\.get\(\s*(?:$nKeyUnion)\s*\)[\s\S]{0,80}?\1\s*=\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?\1(?:\s*,\s*(\d+))?\s*\)[\s\S]{0,60}?\.set\(\s*(?:$nKeyUnion)\s*,\s*\1""")
+            Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*[a-zA-Z0-9_$]+\.get\(\s*(?:$nKeyUnion)\s*\)[\s\S]{0,120}?\1\s*=\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?\1(?:\s*,\s*(\d+))?\s*\)[\s\S]{0,80}?\.set\(\s*(?:$nKeyUnion)\s*,\s*\1"""),
+            // Direct `.set("n", FN(b))` or `.set("n", (0,g.FN)(42, b))`
+            Pattern.compile("""\.set\(\s*(?:$nKeyUnion)\s*,\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?[a-zA-Z0-9_$]+(?:\s*,\s*(\d+))?\s*\)\s*\)""")
         )
-        for (p in getNPatterns) {
+        for ((idx, p) in getNPatterns.withIndex()) {
             val m = p.matcher(jsCode)
-            if (m.find()) {
-                val gComma = m.group(2)?.trim()
-                val gDirect = m.group(3)?.trim()
-                val rawFn = gComma?.takeIf { it.isNotBlank() } ?: gDirect?.takeIf { it.isNotBlank() } ?: continue
+            while (m.find() && tier1.size < 8) {
+                val (gComma, gDirect, preArg, postArg) = if (idx == 3) {
+                    listOf(m.group(1), m.group(2), m.group(3), m.group(4))
+                } else {
+                    listOf(m.group(2), m.group(3), m.group(4), m.group(5))
+                }
+                val rawFn = gComma?.trim()?.takeIf { it.isNotBlank() }
+                    ?: gDirect?.trim()?.takeIf { it.isNotBlank() }
+                    ?: continue
                 if (isIgnoredGlobalCallable(rawFn)) continue
                 val callable = if (!gComma.isNullOrBlank()) "(0,$rawFn)" else rawFn
-                return wrapWithOptionalArg(callable, m.group(4), m.group(5))
+                tier1 += wrapWithOptionalArg(callable, preArg, postArg)
             }
         }
 
-        // Fallback: locate `enhanced_except_` marker inside JS function body (skipping top-level string-table declarations!)
-        val candidatePositions = mutableListOf<Int>()
+        // 2. Window scan around `.get(nKey)` and `.set(nKey,` for arbitrary call forms (e.g. `a.set(nKey, FN(a.get(nKey)))` or `FN(42, b)`)
+        val nSiteMatcher = Pattern.compile("""\.(?:get|set)\(\s*(?:$nKeyUnion)\b""").matcher(jsCode)
+        while (nSiteMatcher.find() && tier2.size < 12) {
+            val wStart = (nSiteMatcher.start() - 60).coerceAtLeast(0)
+            val wEnd = (nSiteMatcher.end() + 340).coerceAtMost(jsCode.length)
+            val slice = jsCode.substring(wStart, wEnd)
+            val callMatcher = Pattern.compile("""(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+(?:\[\d+\])?)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(""").matcher(slice)
+            while (callMatcher.find() && tier2.size < 12) {
+                val gComma = callMatcher.group(1)?.trim()
+                val gDirect = callMatcher.group(2)?.trim()
+                val rawFn = gComma?.takeIf { it.isNotBlank() } ?: gDirect?.takeIf { it.isNotBlank() } ?: continue
+                if (isIgnoredGlobalCallable(rawFn)) continue
+                val openIdx = callMatcher.end() - 1
+                val closeIdx = findMatchingParen(slice, openIdx, maxSpan = 220)
+                if (closeIdx <= openIdx) continue
+                val argsText = slice.substring(openIdx + 1, closeIdx)
+                val parsedArgs = parseOptionalCallArgs(argsText) ?: continue
+                val callable = if (!gComma.isNullOrBlank()) "(0,$rawFn)" else rawFn
+                tier2 += wrapWithOptionalArg(callable, parsedArgs.first, parsedArgs.second)
+            }
+        }
+
+        // 3. `enhanced_except_` marker scan (outside string tables + array/split table references)
+        val enhPositions = mutableListOf<Int>()
         var searchFrom = 0
         while (searchFrom < jsCode.length) {
             val idx = jsCode.indexOf("enhanced_except_", searchFrom)
             if (idx < 0) break
             val insideStringTable = tables.any { idx in it.startOffset..it.endOffset }
             if (!insideStringTable) {
-                candidatePositions += idx
+                enhPositions += idx
             }
             searchFrom = idx + 16
         }
-        // Also search for string-table references L[enhIdx] if "enhanced_except_" was in a string table
         for (tbl in tables) {
             val qTbl = Pattern.quote(tbl.varName)
             tbl.entries.forEachIndexed { idx, entry ->
-                if (entry.startsWith("enhanced_except_")) {
+                if (entry.contains("enhanced_except_")) {
                     val refM = Pattern.compile("""$qTbl\[$idx\]""").matcher(jsCode)
-                    while (refM.find()) {
-                        candidatePositions += refM.start()
+                    while (refM.find() && enhPositions.size < 8) {
+                        enhPositions += refM.start()
                     }
                 }
             }
         }
+        if (enhPositions.isNotEmpty()) {
+            extractEnclosingFunctionsForMarkers(jsCode, enhPositions, tier3, maxOut = 16)
+        }
 
-        for (enhancedIdx in candidatePositions) {
-            val lookbackStart = (enhancedIdx - 16_000).coerceAtLeast(0)
-            val slice = jsCode.substring(lookbackStart, enhancedIdx)
-            val fnAssign = Pattern.compile(
-                """([a-zA-Z0-9_$]+)\s*=\s*(\[)?\s*(?:function\s*\(\s*[a-zA-Z0-9_$]+(?:\s*,\s*[a-zA-Z0-9_$]+)?\s*\)|\(\s*[a-zA-Z0-9_$]+(?:\s*,\s*[a-zA-Z0-9_$]+)?\s*\)\s*=>|[a-zA-Z0-9_$]+\s*=>)\s*\{"""
-            )
-            val m = fnAssign.matcher(slice)
-            var lastMatchName: String? = null
-            var isArrayBracket = false
-            while (m.find()) {
-                lastMatchName = m.group(1)
-                isArrayBracket = !m.group(2).isNullOrBlank()
-            }
-            val arrayHolder = Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*\[\s*([a-zA-Z0-9_$]+)\s*\]""")
-                .matcher(jsCode.substring(enhancedIdx, minOf(jsCode.length, enhancedIdx + 4000)))
-            if (arrayHolder.find() && arrayHolder.group(2) == lastMatchName) {
-                return "${arrayHolder.group(1)}[0]"
-            }
-            if (!lastMatchName.isNullOrBlank()) {
-                return if (isArrayBracket) "${lastMatchName}[0]" else lastMatchName
+        // 4. `alr` URL-builder window & structural `catch(e){return ... + param}` fallback
+        val alrKeys = mutableListOf("""["']alr["']""")
+        for (tbl in tables) {
+            val qTbl = Pattern.quote(tbl.varName)
+            tbl.entries.forEachIndexed { i, entry ->
+                if (entry == "alr") alrKeys += """$qTbl\[$i\]"""
             }
         }
-        return null
+        val alrM = Pattern.compile("""\.set\(\s*(?:${alrKeys.joinToString("|")})\s*,""").matcher(jsCode)
+        while (alrM.find() && tier4.size < 10) {
+            val wStart = (alrM.start() - 500).coerceAtLeast(0)
+            val wEnd = (alrM.end() + 500).coerceAtMost(jsCode.length)
+            val slice = jsCode.substring(wStart, wEnd)
+            val getAssign = Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*[a-zA-Z0-9_$]+\.get\([^)]+\)[\s\S]{0,120}?\1\s*=\s*(?:\(\s*0\s*,\s*([a-zA-Z0-9_$.]+)\s*\)|([a-zA-Z0-9_$.]+(?:\[\d+\])?))\s*\(\s*(?:(\d+)\s*,\s*)?\1(?:\s*,\s*(\d+))?\s*\)""")
+                .matcher(slice)
+            while (getAssign.find() && tier4.size < 10) {
+                val gComma = getAssign.group(2)?.trim()
+                val gDirect = getAssign.group(3)?.trim()
+                val rawFn = gComma?.takeIf { it.isNotBlank() } ?: gDirect?.takeIf { it.isNotBlank() } ?: continue
+                if (isIgnoredGlobalCallable(rawFn)) continue
+                val callable = if (!gComma.isNullOrBlank()) "(0,$rawFn)" else rawFn
+                tier4 += wrapWithOptionalArg(callable, getAssign.group(4), getAssign.group(5))
+            }
+        }
+
+        val catchPositions = mutableListOf<Int>()
+        val catchM = Pattern.compile("""\}\s*catch\s*\(\s*[a-zA-Z0-9_$]+\s*\)\s*\{\s*return\s+[^;}{]{1,90}\+\s*[a-zA-Z0-9_$]+\s*[;\}]""")
+            .matcher(jsCode)
+        while (catchM.find() && catchPositions.size < 6) {
+            catchPositions += catchM.start()
+        }
+        if (catchPositions.isNotEmpty()) {
+            extractEnclosingFunctionsForMarkers(jsCode, catchPositions, tier4, maxOut = 14)
+        }
+
+        val combined = LinkedHashSet<String>(24)
+        for (set in listOf(tier1, tier2, tier3, tier4)) {
+            for (item in set) {
+                if (combined.size >= 24) break
+                combined += item
+            }
+        }
+        return combined.toList()
+    }
+
+    internal fun findNExpression(jsCode: String, tables: List<ParsedStringTable> = extractStringTables(jsCode)): String? =
+        findNCandidates(jsCode, tables).firstOrNull()
+
+    private fun quoteJsString(s: String): String = buildString(s.length + 8) {
+        append('"')
+        for (c in s) {
+            when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '<' -> append("\\u003C")
+                '>' -> append("\\u003E")
+                else -> append(c)
+            }
+        }
+        append('"')
     }
 
     internal fun instrumentPlayerJs(jsCode: String): InstrumentedPlayerJs {
         val tables = extractStringTables(jsCode)
-        val sigExpr = findSigExpression(jsCode, tables)
-        val nExpr = findNExpression(jsCode, tables)
+        val sigCandidates = findSigCandidates(jsCode, tables)
+        val nCandidates = findNCandidates(jsCode, tables)
+        val sigExpr = sigCandidates.firstOrNull()
+        val nExpr = nCandidates.firstOrNull()
         if (sigExpr == null && nExpr == null) {
-            return InstrumentedPlayerJs(jsCode, null, null)
+            return InstrumentedPlayerJs(jsCode, null, null, 0, 0, false)
         }
 
         val exportSnippet = buildString {
-            append(";try{")
-            if (sigExpr != null) {
-                append("if(!window.__ytSigFn){var _sf=$sigExpr;if(typeof _sf==='function')window.__ytSigFn=_sf;}")
+            if (sigCandidates.isNotEmpty()) {
+                val thunks = sigCandidates.joinToString(",") { expr -> "function(){return $expr;}" }
+                val names = sigCandidates.joinToString(",") { expr -> quoteJsString(expr) }
+                append(";try{(function(){")
+                append("var __ts=\"A1b2C3d4E5f6G7h8I9j0K_L-M.N1O2P3Q4R5S6T7U8V9W0X_Y-Z.a1b2c3d4e5f6g7h8i9j0k_l-m.n1o\";")
+                append("var __c=[$thunks];")
+                append("var __n=[$names];")
+                append("var __fb=null,__fbn=null;")
+                append("for(var __i=0;__i<__c.length;__i++){try{")
+                append("var __f=__c[__i]();if(typeof __f!=='function')continue;")
+                append("var __o=__f(__ts);")
+                append("if(!__fb&&typeof __o==='string'&&__o.length>0){__fb=__f;__fbn=__n[__i];}")
+                append("if(typeof __o==='string'&&__o.length>=40&&__o.length<=__ts.length&&__o!==__ts){")
+                append("var __ok=true;for(var __k=0;__k<__o.length;__k++){if(__ts.indexOf(__o.charAt(__k))===-1){__ok=false;break;}}")
+                append("if(__ok){window.__ytSigFn=__f;window.__ytSigExprUsed=__n[__i];return;}")
+                append("}")
+                append("}catch(__e){}}")
+                append("if(__fb){window.__ytSigFn=__fb;window.__ytSigExprUsed=__fbn+'(unverified)';}")
+                append("})();}catch(__ovt_e1){window.__ytExportErr=(window.__ytExportErr?window.__ytExportErr+';':'')+String(__ovt_e1);}")
             }
-            if (nExpr != null) {
-                append("if(!window.__ytNFn){var _nf=$nExpr;if(typeof _nf==='function')window.__ytNFn=_nf;}")
+            if (nCandidates.isNotEmpty()) {
+                val thunks = nCandidates.joinToString(",") { expr -> "function(){return $expr;}" }
+                val names = nCandidates.joinToString(",") { expr -> quoteJsString(expr) }
+                append(";try{(function(){")
+                append("var __tn=\"aBcDeFgHiJkLmNoP\";")
+                append("var __c=[$thunks];")
+                append("var __n=[$names];")
+                append("var __fb=null,__fbn=null;")
+                append("for(var __i=0;__i<__c.length;__i++){try{")
+                append("var __f=__c[__i]();if(typeof __f!=='function')continue;")
+                append("var __o=__f(__tn);")
+                append("if(!__fb&&typeof __o==='string'&&__o.length>0&&__o.indexOf('enhanced_except_')===-1){__fb=__f;__fbn=__n[__i];}")
+                append("if(typeof __o==='string'&&__o.length>=6&&__o.length<=48&&__o!==__tn&&__o.indexOf('enhanced_except_')===-1&&/^[A-Za-z0-9_.-]+$/.test(__o)){")
+                append("window.__ytNFn=__f;window.__ytNExprUsed=__n[__i];return;")
+                append("}")
+                append("}catch(__e){}}")
+                append("if(__fb){window.__ytNFn=__fb;window.__ytNExprUsed=__fbn+'(unverified)';}")
+                append("})();}catch(__ovt_e2){window.__ytExportErr=(window.__ytExportErr?window.__ytExportErr+';':'')+String(__ovt_e2);}")
             }
-            append("}catch(__ovt_e){window.__ytExportErr=String(__ovt_e);}")
         }
 
         val iifeClosing = Pattern.compile(
-            """\}\s*\)\s*\(\s*(?:this\.)?(?:window\.)?_yt_player\s*\)|\}\s*\(\s*(?:this\.)?(?:window\.)?_yt_player\s*\)\s*\)|\}\s*\.(?:call|apply)\(\s*this\s*,\s*(?:\[\s*)?(?:this\.)?(?:window\.)?_yt_player(?:\s*\])?\s*\)\s*\)?"""
+            """\}\s*\)\s*\(\s*(?:this\.)?(?:window\.)?_yt_player(?:\s*\|\|\s*\{\s*\})?\s*\)|\}\s*\(\s*(?:this\.)?(?:window\.)?_yt_player(?:\s*\|\|\s*\{\s*\})?\s*\)\s*\)|\}\s*\.(?:call|apply)\(\s*this\s*,\s*(?:\[\s*)?(?:this\.)?(?:window\.)?_yt_player(?:\s*\|\|\s*\{\s*\})?(?:\s*\])?\s*\)\s*\)?"""
         )
-        val tailStart = (jsCode.length - 4096).coerceAtLeast(0)
+        val tailStart = (jsCode.length - 8192).coerceAtLeast(0)
         val tailMatcher = iifeClosing.matcher(jsCode.substring(tailStart))
         var lastIifeStart = -1
         while (tailMatcher.find()) {
@@ -462,7 +934,8 @@ object JsCipherEngine {
             }
         }
 
-        val patched = if (lastIifeStart > 0) {
+        val iifeFound = lastIifeStart > 0
+        val patched = if (iifeFound) {
             StringBuilder(jsCode.length + exportSnippet.length + 16)
                 .append(jsCode, 0, lastIifeStart)
                 .append(exportSnippet)
@@ -475,7 +948,10 @@ object JsCipherEngine {
         return InstrumentedPlayerJs(
             jsCode = patched,
             sigExpr = sigExpr,
-            nExpr = nExpr
+            nExpr = nExpr,
+            sigCandidateCount = sigCandidates.size,
+            nCandidateCount = nCandidates.size,
+            iifeInjected = iifeFound
         )
     }
 
@@ -497,6 +973,7 @@ object JsCipherEngine {
             if (loadedPlayerJsPath == playerJsPath && (hasSigFn || hasNFn)) {
                 return true
             }
+            lastRuntimeDiag = ""
             val instrumented = instrumentPlayerJs(rawJsCode)
             if (instrumented.sigExpr == null && instrumented.nExpr == null) {
                 lastDiagStatus = "instrument failed (sigExpr=null, nExpr=null, jsLen=${rawJsCode.length})"
@@ -518,6 +995,8 @@ object JsCipherEngine {
                       window.__ytExportErr = null;
                       window.__ytSigFn = null;
                       window.__ytNFn = null;
+                      window.__ytSigExprUsed = null;
+                      window.__ytNExprUsed = null;
                       window.yt = window.yt || {};
                       window.ytglobal = window.ytglobal || {};
                       window.ytcfg = window.ytcfg || {
@@ -573,22 +1052,29 @@ object JsCipherEngine {
             val loaded = runCatching { latch.await(5000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             pendingScriptBytes = ByteArray(0)
             if (!loaded) {
-                lastDiagStatus = "page load timeout (sigExpr=${instrumented.sigExpr}, nExpr=${instrumented.nExpr})"
+                lastDiagStatus = "page load timeout (sigCands=${instrumented.sigCandidateCount}, nCands=${instrumented.nCandidateCount})"
                 return false
             }
 
             val statusRaw = evalJsLocked(
                 wv,
-                """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
+                """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
                 timeoutMs = 1500L
             )
             val statusJson = statusRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
             hasSigFn = statusJson?.optBoolean("sig", false) == true
             hasNFn = statusJson?.optBoolean("n", false) == true
+            val sigUsed = statusJson?.optString("sigUsed").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+                ?: instrumented.sigExpr
+                ?: "none"
+            val nUsed = statusJson?.optString("nUsed").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+                ?: instrumented.nExpr
+                ?: "none"
             val loadErr = statusJson?.optString("err").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             val expErr = statusJson?.optString("expErr").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             loadedPlayerJsPath = if (hasSigFn || hasNFn) playerJsPath else null
-            lastDiagStatus = "sig=$hasSigFn(expr=${instrumented.sigExpr ?: "none"}), n=$hasNFn(expr=${instrumented.nExpr ?: "none"})" +
+            lastDiagStatus = "sig=$hasSigFn(expr=$sigUsed/${instrumented.sigCandidateCount}), " +
+                "n=$hasNFn(expr=$nUsed/${instrumented.nCandidateCount}), iife=${instrumented.iifeInjected}" +
                 (loadErr?.let { ", loadErr=$it" } ?: "") +
                 (expErr?.let { ", expErr=$it" } ?: "")
             return hasSigFn || hasNFn
@@ -609,13 +1095,18 @@ object JsCipherEngine {
             }
             val result = evalJsLocked(
                 wv,
-                "(function(){try{return window.__ytSigFn ? String(window.__ytSigFn(${JSONObject.quote(signature)})) : null;}catch(e){return null;}})()",
+                "(function(){try{return window.__ytSigFn ? String(window.__ytSigFn(${JSONObject.quote(signature)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
                 timeoutMs = 1500L
-            )?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
-            if (result != null) {
-                solvedSigCache[cacheKey] = result
+            )
+            if (result != null && result.startsWith("ERR:")) {
+                lastRuntimeDiag = "sigCallErr=${result.removePrefix("ERR:")}"
+                return null
             }
-            return result
+            val clean = result?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+            if (clean != null) {
+                solvedSigCache[cacheKey] = clean
+            }
+            return clean
         }
     }
 
@@ -648,16 +1139,27 @@ object JsCipherEngine {
             val arrJson = JSONArray(stillMissing).toString()
             val resultJson = evalJsLocked(
                 wv,
-                "(function(list){try{if(!window.__ytSigFn)return null;var r=[];for(var i=0;i<list.length;i++){try{r.push(String(window.__ytSigFn(list[i])));}catch(e){r.push(null);}}return JSON.stringify(r);}catch(e){return null;}})($arrJson)",
+                "(function(list){try{if(!window.__ytSigFn)return null;var r=[],err=null;for(var i=0;i<list.length;i++){try{var v=window.__ytSigFn(list[i]);r.push((v===null||v===undefined)?null:String(v));}catch(e){err=String(e);r.push(null);}}return JSON.stringify({r:r,err:err});}catch(e){return JSON.stringify({r:[],err:String(e)});}})($arrJson)",
                 timeoutMs = 2000L
-            ) ?: return out
-            val parsed = runCatching { JSONArray(resultJson) }.getOrNull() ?: return out
-            for (i in 0 until minOf(stillMissing.size, parsed.length())) {
-                val solved = parsed.optString(i).takeIf { !parsed.isNull(i) && it.isNotBlank() } ?: continue
-                val orig = stillMissing[i]
-                solvedSigCache["$playerJsPath|$orig"] = solved
-                out[orig] = solved
+            )
+            if (resultJson == null) {
+                lastRuntimeDiag = "batchEval=timeout"
+                return out
             }
+            val obj = runCatching { JSONObject(resultJson) }.getOrNull()
+            val parsed = obj?.optJSONArray("r")
+            val errMsg = obj?.optString("err").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+            var solvedInBatch = 0
+            if (parsed != null) {
+                for (i in 0 until minOf(stillMissing.size, parsed.length())) {
+                    val solved = parsed.optString(i).takeIf { !parsed.isNull(i) && it.isNotBlank() } ?: continue
+                    val orig = stillMissing[i]
+                    solvedSigCache["$playerJsPath|$orig"] = solved
+                    out[orig] = solved
+                    solvedInBatch++
+                }
+            }
+            lastRuntimeDiag = "batch=$solvedInBatch/${stillMissing.size}" + (errMsg?.let { "(err=$it)" } ?: "")
             return out
         }
     }
@@ -676,18 +1178,23 @@ object JsCipherEngine {
             }
             val result = evalJsLocked(
                 wv,
-                "(function(){try{return window.__ytNFn ? String(window.__ytNFn(${JSONObject.quote(nValue)})) : null;}catch(e){return null;}})()",
+                "(function(){try{return window.__ytNFn ? String(window.__ytNFn(${JSONObject.quote(nValue)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
                 timeoutMs = 2000L
-            )?.takeIf {
+            )
+            if (result != null && result.startsWith("ERR:")) {
+                lastRuntimeDiag = (if (lastRuntimeDiag.isBlank()) "" else "$lastRuntimeDiag, ") + "nErr=${result.removePrefix("ERR:")}"
+                return null
+            }
+            val clean = result?.takeIf {
                 it.isNotBlank() &&
                     it != "null" &&
                     it != "undefined" &&
                     !it.startsWith("enhanced_except_")
             }
-            if (result != null) {
-                solvedNCache[cacheKey] = result
+            if (clean != null) {
+                solvedNCache[cacheKey] = clean
             }
-            return result
+            return clean
         }
     }
 

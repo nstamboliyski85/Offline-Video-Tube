@@ -3504,8 +3504,10 @@ class YouTubeFeedService {
         val engineOk = if (engineAvail) JsCipherEngine.ensureLoaded(normPath, rawJs) else false
         val regexOpsCount = getOrFetchCipherOps(normPath)?.size ?: 0
         val sd = json.optJSONObject("streamingData")
+        var sampleNDiag = ""
         if (engineOk && sd != null) {
             val sList = mutableListOf<String>()
+            var sampleDirectUrl: String? = null
             listOf(sd.optJSONArray("formats"), sd.optJSONArray("adaptiveFormats")).forEach { arr ->
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
@@ -3513,6 +3515,9 @@ class YouTubeFeedService {
                         val cipherRaw = fmt.optString("signatureCipher").ifBlank { fmt.optString("cipher") }.trim()
                         if (cipherRaw.isNotBlank()) {
                             parseQueryParams(cipherRaw)["s"]?.let { sList += it }
+                        } else if (sampleDirectUrl == null) {
+                            val u = fmt.optString("url").trim()
+                            if (u.startsWith("http") && u.contains("n=")) sampleDirectUrl = u
                         }
                     }
                 }
@@ -3520,9 +3525,13 @@ class YouTubeFeedService {
             if (sList.isNotEmpty()) {
                 JsCipherEngine.decipherBatch(normPath, rawJs, sList)
             }
+            sampleDirectUrl?.let { u ->
+                val transformed = maybeTransformNParam(u, normPath)
+                sampleNDiag = if (transformed != u) ", nTx=ok" else ", nTx=unchanged"
+            }
         }
         return "JsCipher[${normPath.takeLast(28)}]: fetch=$lastPlayerJsFetchDiag, avail=$engineAvail, " +
-            "engine={${JsCipherEngine.getDiagnosticStatus()}}, regexOps=$regexOpsCount"
+            "engine={${JsCipherEngine.getDiagnosticStatus()}}$sampleNDiag, regexOps=$regexOpsCount"
     }
 
     private fun preWarmAdaptiveSignatures(adaptive: JSONArray, playerJsPath: String?) {
@@ -4367,6 +4376,32 @@ class YouTubeFeedService {
                         return@use false to "rejected UMP payload (allowUmp=false)"
                     }
                     if (resp.isSuccessful || resp.code == 405 || resp.code == 416 || resp.code == 206) {
+                        // Guard against unauthenticated ANDROID streams that allow bytes 0..2MB and HTTP 403 at 2MB+
+                        val isGoogleVideoWithoutPot = streamUrl.contains("googlevideo.com", ignoreCase = true) &&
+                            !streamUrl.contains(".m3u8", ignoreCase = true) &&
+                            extractPoTokenFromUrl(streamUrl).isNullOrBlank()
+                        if (isGoogleVideoWithoutPot) {
+                            val deepReqBuilder = Request.Builder()
+                                .url(streamUrl)
+                                .header("User-Agent", effectiveUa)
+                                .header("Accept", "*/*")
+                                .header("Range", "bytes=2200000-2201023")
+                            if (isYouTubeRelated && isBrowserUa) {
+                                deepReqBuilder.header("Origin", origin)
+                                deepReqBuilder.header("Referer", refererUrl?.takeIf { it.isNotBlank() } ?: "$origin/")
+                            }
+                            if (!cookieHeader.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
+                                deepReqBuilder.header("Cookie", cookieHeader)
+                            }
+                            val deepBlockedCode = runCatching {
+                                client.newCall(deepReqBuilder.build()).execute().use { deepResp ->
+                                    if (deepResp.code == 403 || deepResp.code == 401) deepResp.code else null
+                                }
+                            }.getOrNull()
+                            if (deepBlockedCode != null) {
+                                return@use false to "HTTP $deepBlockedCode at 2.2MB offset (2MB-capped without pot)"
+                            }
+                        }
                         val containerTag = when {
                             UmpDemuxer.looksLikeRawContainer(peekRaw) -> "raw-media"
                             isUmpPayload -> "ump-stream"

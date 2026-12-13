@@ -1520,4 +1520,55 @@ class ExampleUnitTest {
         assertEquals(-1L, com.example.data.media.parseContentRangeTotalBytes("bytes 0-1023/*"))
         assertEquals(-1L, com.example.data.media.parseContentRangeTotalBytes(null))
     }
+
+    @Test
+    fun jsCipherEngine_extractsArrayTablesNestedDecodeParensAndMultiCandidates() {
+        val modernEs6TclJs = """
+            (function(g) {
+                var A = ["url", "split", "sig", "n", "enhanced_except_arr_", "alr"];
+                var wd = function(x) { return x; };
+                var decoy = wd(decodeURIComponent(foo));
+                var realSig = function(k, a) {
+                    a = a[A[1]]("");
+                    return a.reverse().join("");
+                };
+                function realNFn(a) {
+                    try {
+                        return a.split("").reverse().join("");
+                    } catch (err) {
+                        return A[4] + a;
+                    }
+                }
+                d.set(A[2], encodeURIComponent((0, realSig)(42, decodeURIComponent(c.get("s") || ""))));
+                if (b = c.get(String.fromCharCode(110))) {
+                    c.set(A[3], realNFn(b));
+                }
+            })(this._yt_player || {});
+        """.trimIndent()
+
+        val tables = com.example.data.remote.JsCipherEngine.extractStringTables(modernEs6TclJs)
+        assertEquals(1, tables.size)
+        assertEquals("A", tables[0].varName)
+        assertEquals("enhanced_except_arr_", tables[0].entries[4])
+
+        val sigCands = com.example.data.remote.JsCipherEngine.findSigCandidates(modernEs6TclJs, tables)
+        assertTrue(
+            "Expected realSig wrapper to outrank decoy wd: $sigCands",
+            sigCands.firstOrNull() == "function(__s){return (0,realSig)(42,__s);}"
+        )
+
+        val nCands = com.example.data.remote.JsCipherEngine.findNCandidates(modernEs6TclJs, tables)
+        assertTrue("Expected realNFn in nCands: $nCands", nCands.contains("realNFn"))
+
+        val instrumented = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(modernEs6TclJs)
+        assertTrue(instrumented.iifeInjected)
+        assertTrue(instrumented.sigCandidateCount >= 2)
+        assertTrue(instrumented.nCandidateCount >= 1)
+        assertTrue(instrumented.jsCode.contains("window.__ytSigExprUsed"))
+        assertTrue(instrumented.jsCode.contains("window.__ytNExprUsed"))
+
+        val exportPos = instrumented.jsCode.indexOf("window.__ytSigExprUsed")
+        val iifeEndPos = instrumented.jsCode.lastIndexOf("})(this._yt_player || {})")
+        assertTrue("Exports must be inside (this._yt_player || {}) IIFE", exportPos in 1 until iifeEndPos)
+    }
 }
