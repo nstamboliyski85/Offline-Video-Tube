@@ -30,8 +30,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.remote.JsCipherEngine
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.ContentCut
@@ -401,6 +405,24 @@ fun OfflineYouTubeApp(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 700.dp
+
+        val appContextForJs = LocalContext.current
+        val jsCipherWebView = remember(appContextForJs) {
+            JsCipherEngine.createAndAttachWebView(appContextForJs)
+        }
+        if (jsCipherWebView != null) {
+            DisposableEffect(jsCipherWebView) {
+                onDispose {
+                    JsCipherEngine.detachWebView(jsCipherWebView)
+                }
+            }
+            AndroidView(
+                factory = { jsCipherWebView },
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0f)
+            )
+        }
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,

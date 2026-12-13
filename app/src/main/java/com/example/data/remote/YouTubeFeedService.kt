@@ -81,6 +81,7 @@ class YouTubeFeedService {
         .build()
 
     private val cipherCache = ConcurrentHashMap<String, List<CipherOp>>()
+    private val playerJsRawCache = ConcurrentHashMap<String, String>()
     @Volatile
     private var customMirrorUrl: String? = null
 
@@ -1871,6 +1872,7 @@ class YouTubeFeedService {
 
         if (signedIn) {
             addAll(webClients)
+            addAll(anonymousFriendlyClients)
         } else {
             addAll(anonymousFriendlyClients)
             addAll(webClients)
@@ -1950,9 +1952,11 @@ class YouTubeFeedService {
                 val visitorData = extractFirstGroup(html, "\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
                 val sts = extractFirstGroup(html, "\"STS\"\\s*:\\s*(\\d+)")?.toIntOrNull()
                 val apiKey = extractFirstGroup(html, "\"INNERTUBE_API_KEY\"\\s*:\\s*\"([^\"]+)\"")
-                val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
-                    ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
-                    ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"']+\\.js)")
+                val playerJsPath = normalizePlayerJsPath(
+                    extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                        ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
+                        ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"'\\\\\\s]+\\.js)")
+                )
                 val playerJsonStr = extractBalancedJsonAfter(
                     html,
                     listOf("var ytInitialPlayerResponse = ", "window[\"ytInitialPlayerResponse\"] = ")
@@ -1992,7 +1996,7 @@ class YouTubeFeedService {
                     listOf("var ytInitialPlayerResponse = ", "window[\"ytInitialPlayerResponse\"] = ")
                 ) ?: return@use null
                 val playerJson = JSONObject(playerJsonStr)
-                val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                val playerJsPath = normalizePlayerJsPath(extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\""))
                 val result = extractPlayableFromPlayerJson(
                     json = playerJson,
                     preferAudioOnly = false,
@@ -2025,9 +2029,11 @@ class YouTubeFeedService {
             httpClient.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val html = resp.body?.string() ?: return@use null
-                val playerJsPath = extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
-                    ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
-                    ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"']+\\.js)")
+                val playerJsPath = normalizePlayerJsPath(
+                    extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                        ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
+                        ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"'\\\\\\s]+\\.js)")
+                )
                 val configStr = extractBalancedJsonAfter(
                     html,
                     listOf("yt.setConfig(", "ytcfg.set(", "\"PLAYER_CONFIG\":")
@@ -3447,9 +3453,18 @@ class YouTubeFeedService {
         )
     }
 
+    private fun normalizePlayerJsPath(raw: String?): String? {
+        return raw?.trim()
+            ?.replace("\\/", "/")
+            ?.takeIf { it.isNotBlank() }
+    }
+
     private fun resolveFormatUrl(fmt: JSONObject, playerJsPath: String?): String? {
+        val normPath = normalizePlayerJsPath(playerJsPath)
         val direct = fmt.optString("url").trim()
-        if (direct.startsWith("http")) return direct
+        if (direct.startsWith("http")) {
+            return maybeTransformNParam(direct, normPath)
+        }
 
         val cipherRaw = fmt.optString("signatureCipher")
             .ifBlank { fmt.optString("cipher") }
@@ -3458,13 +3473,44 @@ class YouTubeFeedService {
 
         val params = parseQueryParams(cipherRaw)
         val baseUrl = params["url"] ?: return null
-        val sParam = params["s"] ?: return baseUrl
+        val sParam = params["s"] ?: return maybeTransformNParam(baseUrl, normPath)
         val spParam = params["sp"]?.ifBlank { "sig" } ?: "sig"
-        val path = playerJsPath ?: return null
-        val ops = getOrFetchCipherOps(path) ?: return null
-        val deciphered = applyCipherOps(sParam, ops)
+        val path = normPath ?: return null
+
+        val ops = getOrFetchCipherOps(path)
+        val deciphered = if (!ops.isNullOrEmpty()) {
+            applyCipherOps(sParam, ops)
+        } else if (JsCipherEngine.isAvailable()) {
+            val rawJs = fetchPlayerJsCode(path)
+            JsCipherEngine.decipherSignature(path, rawJs, sParam)
+        } else {
+            null
+        } ?: return null
+
         val sep = if (baseUrl.contains('?')) '&' else '?'
-        return "$baseUrl$sep$spParam=${URLEncoder.encode(deciphered, "UTF-8")}"
+        val signedUrl = "$baseUrl$sep$spParam=${URLEncoder.encode(deciphered, "UTF-8")}"
+        return maybeTransformNParam(signedUrl, path)
+    }
+
+    private fun maybeTransformNParam(streamUrl: String, playerJsPath: String?): String {
+        val path = normalizePlayerJsPath(playerJsPath) ?: return streamUrl
+        if (!JsCipherEngine.isAvailable()) return streamUrl
+        val nMatcher = Pattern.compile("""([?&]n=)([^&]+)""").matcher(streamUrl)
+        if (!nMatcher.find()) return streamUrl
+        val rawN = nMatcher.group(2) ?: return streamUrl
+        val decodedN = runCatching { URLDecoder.decode(rawN, "UTF-8") }.getOrDefault(rawN)
+        if (decodedN.isBlank()) return streamUrl
+
+        val rawJs = fetchPlayerJsCode(path) ?: return streamUrl
+        val transformedN = JsCipherEngine.transformNParam(path, rawJs, decodedN) ?: return streamUrl
+        if (transformedN == decodedN) return streamUrl
+
+        val encodedNew = URLEncoder.encode(transformedN, "UTF-8")
+        return buildString(streamUrl.length + 16) {
+            append(streamUrl, 0, nMatcher.start(2))
+            append(encodedNew)
+            append(streamUrl, nMatcher.end(2), streamUrl.length)
+        }
     }
 
     internal fun parseQueryParams(rawQuery: String): Map<String, String> {
@@ -3486,9 +3532,15 @@ class YouTubeFeedService {
         data class Swap(val index: Int) : CipherOp()
     }
 
-    private fun getOrFetchCipherOps(playerJsPath: String): List<CipherOp>? {
-        cipherCache[playerJsPath]?.let { return it }
-        val jsUrl = if (playerJsPath.startsWith("http")) playerJsPath else "https://www.youtube.com$playerJsPath"
+    private fun fetchPlayerJsCode(playerJsPath: String): String? {
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: return null
+        playerJsRawCache[normPath]?.let { return it }
+        val jsUrl = when {
+            normPath.startsWith("http://", ignoreCase = true) || normPath.startsWith("https://", ignoreCase = true) -> normPath
+            normPath.startsWith("//") -> "https:$normPath"
+            normPath.startsWith("/") -> "https://www.youtube.com$normPath"
+            else -> "https://www.youtube.com/$normPath"
+        }
         val cookie = getYouTubeCookieHeader()
         val jsCode = runCatching {
             val reqBuilder = Request.Builder()
@@ -3504,19 +3556,92 @@ class YouTubeFeedService {
             }
         }.getOrNull() ?: return null
 
+        if (playerJsRawCache.size >= 4) {
+            playerJsRawCache.keys.firstOrNull()?.let { playerJsRawCache.remove(it) }
+        }
+        playerJsRawCache[normPath] = jsCode
+        return jsCode
+    }
+
+    private fun getOrFetchCipherOps(playerJsPath: String): List<CipherOp>? {
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: return null
+        cipherCache[normPath]?.let { return it }
+        val jsCode = fetchPlayerJsCode(normPath) ?: return null
+
         val ops = parsePlayerCipherOps(jsCode)
         if (!ops.isNullOrEmpty()) {
-            cipherCache[playerJsPath] = ops
+            cipherCache[normPath] = ops
         }
         return ops
     }
 
+    private fun resolveStringTableReferences(fragment: String, fullJsCode: String): String {
+        val refMatcher = Pattern.compile("""\b([a-zA-Z_$][a-zA-Z0-9_$]*)\[(\d+)\]""").matcher(fragment)
+        val tableNames = linkedSetOf<String>()
+        while (refMatcher.find()) {
+            val tbl = refMatcher.group(1) ?: continue
+            if (tbl.length <= 4) tableNames += tbl
+        }
+        if (tableNames.isEmpty()) return fragment
+
+        val resolvedTables = mutableMapOf<String, List<String>>()
+        for (tbl in tableNames) {
+            val qTbl = Pattern.quote(tbl)
+            val splitMatcher = Pattern.compile(
+                """(?:var\s+|let\s+|const\s+)?$qTbl\s*=\s*(?:"([^"\\]{8,})"|'([^'\\]{8,})')\.split\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\)"""
+            ).matcher(fullJsCode)
+            if (splitMatcher.find()) {
+                val raw = splitMatcher.group(1) ?: splitMatcher.group(2) ?: ""
+                val delim = splitMatcher.group(3) ?: splitMatcher.group(4) ?: ""
+                if (raw.isNotEmpty() && delim.isNotEmpty()) {
+                    resolvedTables[tbl] = raw.split(delim)
+                    continue
+                }
+            }
+            val arrMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+)?$qTbl\s*=\s*\[([^\]]{8,12000})\]""").matcher(fullJsCode)
+            if (arrMatcher.find()) {
+                val inner = arrMatcher.group(1).orEmpty()
+                val itemM = Pattern.compile(""""([^"\\]*)"|'([^'\\]*)'""").matcher(inner)
+                val list = mutableListOf<String>()
+                while (itemM.find()) {
+                    list += itemM.group(1) ?: itemM.group(2) ?: ""
+                }
+                if (list.isNotEmpty()) resolvedTables[tbl] = list
+            }
+        }
+        if (resolvedTables.isEmpty()) return fragment
+
+        val sb = StringBuffer()
+        val m2 = Pattern.compile("""\b([a-zA-Z_$][a-zA-Z0-9_$]*)\[(\d+)\]""").matcher(fragment)
+        while (m2.find()) {
+            val tbl = m2.group(1)
+            val idx = m2.group(2)?.toIntOrNull()
+            val table = tbl?.let { resolvedTables[it] }
+            val value = if (table != null && idx != null && idx in table.indices) table[idx] else null
+            if (value != null) {
+                val safe = value.replace("\\", "\\\\").replace("\"", "\\\"")
+                m2.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement("\"$safe\""))
+            }
+        }
+        m2.appendTail(sb)
+        return sb.toString()
+            .replace("""["split"]""", ".split")
+            .replace("""['split']""", ".split")
+            .replace("""["reverse"]""", ".reverse")
+            .replace("""['reverse']""", ".reverse")
+            .replace("""["splice"]""", ".splice")
+            .replace("""['splice']""", ".splice")
+            .replace("""["join"]""", ".join")
+            .replace("""['join']""", ".join")
+    }
+
     internal fun parsePlayerCipherOps(jsCode: String): List<CipherOp>? {
         val fnNamePatterns = listOf(
-            Pattern.compile("""\b[cs]\s*&&\s*[adf]\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("""),
-            Pattern.compile("""\b[a-zA-Z0-9$]+\s*&&\s*[a-zA-Z0-9$]+\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("""),
-            Pattern.compile("""([a-zA-Z0-9$]+)\s*=\s*function\(\s*a\s*\)\s*\{\s*a\s*=\s*a\.split\(\s*["']{2}\s*\)"""),
-            Pattern.compile("""function\s+([a-zA-Z0-9$]+)\(\s*a\s*\)\s*\{\s*a\s*=\s*a\.split\(\s*["']{2}\s*\)""")
+            Pattern.compile("""\b[cs]\s*&&\s*[adf]\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9_$]+)\("""),
+            Pattern.compile("""\b[a-zA-Z0-9_$]+\s*&&\s*[a-zA-Z0-9_$]+\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9_$]+)\("""),
+            Pattern.compile("""encodeURIComponent\(\s*(?:\(\s*0\s*,\s*)?([a-zA-Z0-9_$]+)\s*\)?\s*\(\s*decodeURIComponent\("""),
+            Pattern.compile("""([a-zA-Z0-9_$]+)\s*=\s*(?:function\s*)?\(\s*([a-zA-Z0-9_$]+)\s*\)\s*(?:=>)?\s*\{\s*\2\s*=\s*\2(?:\.split|\[\s*[a-zA-Z0-9_$]+\[\d+\]\s*\]|\["split"])"""),
+            Pattern.compile("""function\s+([a-zA-Z0-9_$]+)\(\s*([a-zA-Z0-9_$]+)\s*\)\s*\{\s*\2\s*=\s*\2(?:\.split|\[\s*[a-zA-Z0-9_$]+\[\d+\]\s*\]|\["split"])""")
         )
         var fnName: String? = null
         for (p in fnNamePatterns) {
@@ -3529,47 +3654,85 @@ class YouTubeFeedService {
         if (fnName.isNullOrBlank()) return null
 
         val escapedFn = Pattern.quote(fnName)
-        val bodyMatcher = Pattern.compile("""(?:(?:var\s+|let\s+|const\s+)?$escapedFn\s*=\s*function|function\s+$escapedFn)\(\s*a\s*\)\s*\{\s*a\s*=\s*a\.split\(\s*["']{2}\s*\)\s*;([^}]+)\}""")
-            .matcher(jsCode)
-        if (!bodyMatcher.find()) return null
-        val fnBody = bodyMatcher.group(1) ?: return null
-
-        val helperMatcher = Pattern.compile("""([a-zA-Z0-9$]+)(?:\.[a-zA-Z0-9$]+|\["[a-zA-Z0-9$]+"]|\['[a-zA-Z0-9$]+'])\(a,\d+\)""").matcher(fnBody)
-        if (!helperMatcher.find()) return null
-        val helperName = helperMatcher.group(1) ?: return null
-
-        val escapedHelper = Pattern.quote(helperName)
-        val helperDefMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+|,|;|\n|^)$escapedHelper\s*=\s*\{""").matcher(jsCode)
-        val helperBlock = if (helperDefMatcher.find()) {
-            val startBrace = jsCode.indexOf('{', helperDefMatcher.start())
-            if (startBrace >= 0) extractBalancedJsonAfter(jsCode, listOf(jsCode.substring(helperDefMatcher.start(), startBrace))) else null
-        } else {
-            extractBalancedJsonAfter(jsCode, listOf("var $helperName=", "$helperName="))
-        } ?: return null
-
-        val methodTypes = mutableMapOf<String, String>()
-        val methodRegex = Pattern.compile("""([a-zA-Z0-9$]+)\s*:\s*function\([^)]*\)\{([^}]*)\}""")
-        val methodMatcher = methodRegex.matcher(helperBlock)
-        while (methodMatcher.find()) {
-            val mName = methodMatcher.group(1) ?: continue
-            val mBody = methodMatcher.group(2) ?: continue
-            when {
-                mBody.contains("reverse()") -> methodTypes[mName] = "reverse"
-                mBody.contains("splice(") -> methodTypes[mName] = "splice"
-                mBody.contains("%") || mBody.contains("a[0]=") -> methodTypes[mName] = "swap"
+        val bodyMatcher = Pattern.compile(
+            """(?:(?:var\s+|let\s+|const\s+)?$escapedFn\s*=\s*(?:function\s*\(\s*([a-zA-Z0-9_$]+)\s*\)|\(\s*([a-zA-Z0-9_$]+)\s*\)\s*=>|([a-zA-Z0-9_$]+)\s*=>)|function\s+$escapedFn\s*\(\s*([a-zA-Z0-9_$]+)\s*\))\s*\{([^}]+)\}"""
+        ).matcher(jsCode)
+        var paramName: String? = null
+        var rawFnBody: String? = null
+        while (bodyMatcher.find()) {
+            val p = bodyMatcher.group(1) ?: bodyMatcher.group(2) ?: bodyMatcher.group(3) ?: bodyMatcher.group(4)
+            val body = bodyMatcher.group(5)
+            if (p != null && body != null && (body.contains(".split") || body.contains("split\"") || body.contains("["))) {
+                paramName = p
+                rawFnBody = body
+                break
             }
         }
-        if (methodTypes.isEmpty()) return null
+        if (paramName.isNullOrBlank() || rawFnBody.isNullOrBlank()) return null
+
+        val fnBody = resolveStringTableReferences(rawFnBody, jsCode)
+        val qParam = Pattern.quote(paramName)
+
+        val helperMatcher = Pattern.compile(
+            """([a-zA-Z0-9_$]+)(?:\.[a-zA-Z0-9_$]+|\["[^"]+"]|\['[^']+'])\(\s*$qParam\s*(?:,\s*\d+\s*)?\)"""
+        ).matcher(fnBody)
+        var helperName: String? = null
+        while (helperMatcher.find()) {
+            val cand = helperMatcher.group(1)
+            if (cand != null && cand != paramName) {
+                helperName = cand
+                break
+            }
+        }
 
         val ops = mutableListOf<CipherOp>()
-        val callMatcher = Pattern.compile("""$escapedHelper(?:\.([a-zA-Z0-9$]+)|\["([a-zA-Z0-9$]+)"]|\['([a-zA-Z0-9$]+)'])?\(a(?:,(\d+))?\)""").matcher(fnBody)
-        while (callMatcher.find()) {
-            val mName = callMatcher.group(1) ?: callMatcher.group(2) ?: callMatcher.group(3) ?: continue
-            val arg = callMatcher.group(4)?.toIntOrNull() ?: 0
-            when (methodTypes[mName]) {
-                "reverse" -> ops.add(CipherOp.Reverse)
-                "splice" -> ops.add(CipherOp.Splice(arg))
-                "swap" -> ops.add(CipherOp.Swap(arg))
+        if (helperName != null) {
+            val escapedHelper = Pattern.quote(helperName)
+            val helperDefMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+|,|;|\n|^)$escapedHelper\s*=\s*\{""").matcher(jsCode)
+            val rawHelperBlock = if (helperDefMatcher.find()) {
+                val startBrace = jsCode.indexOf('{', helperDefMatcher.start())
+                if (startBrace >= 0) extractBalancedJsonAfter(jsCode, listOf(jsCode.substring(helperDefMatcher.start(), startBrace))) else null
+            } else {
+                extractBalancedJsonAfter(jsCode, listOf("var $helperName=", "$helperName="))
+            } ?: return null
+
+            val helperBlock = resolveStringTableReferences(rawHelperBlock, jsCode)
+            val methodTypes = mutableMapOf<String, String>()
+            val methodPatterns = listOf(
+                // Classic `name: function(a, b) { ... }` or `["name"]: function(...) { ... }`
+                Pattern.compile("""(?:([a-zA-Z0-9_$]+)|\["([^"]+)"]|\['([^']+)'])\s*:\s*(?:function\s*\([^)]*\)|(?:\([^)]*\)|[a-zA-Z0-9_$]+)\s*=>)\s*\{([^}]*)\}"""),
+                // ES6 shorthand `name(a, b) { ... }` or `["name"](a, b) { ... }`
+                Pattern.compile("""(?:^|[,{;\s])(?:([a-zA-Z0-9_$]+)|\["([^"]+)"]|\['([^']+)'])\s*\([^)]*\)\s*\{([^}]*)\}""")
+            )
+            for (mp in methodPatterns) {
+                val methodMatcher = mp.matcher(helperBlock)
+                while (methodMatcher.find()) {
+                    val mName = methodMatcher.group(1) ?: methodMatcher.group(2) ?: methodMatcher.group(3) ?: continue
+                    if (mName == "if" || mName == "for" || mName == "while" || mName == "switch" || mName == "catch" || mName == "function") {
+                        continue
+                    }
+                    val mBody = methodMatcher.group(4) ?: continue
+                    if (methodTypes.containsKey(mName)) continue
+                    when {
+                        mBody.contains("reverse()") -> methodTypes[mName] = "reverse"
+                        mBody.contains("splice(") -> methodTypes[mName] = "splice"
+                        mBody.contains("%") || mBody.contains("[0]=") -> methodTypes[mName] = "swap"
+                    }
+                }
+            }
+            if (methodTypes.isEmpty()) return null
+
+            val callMatcher = Pattern.compile(
+                """$escapedHelper(?:\.([a-zA-Z0-9_$]+)|\["([^"]+)"]|\['([^']+)'])\(\s*$qParam\s*(?:,\s*(\d+)\s*)?\)"""
+            ).matcher(fnBody)
+            while (callMatcher.find()) {
+                val mName = callMatcher.group(1) ?: callMatcher.group(2) ?: callMatcher.group(3) ?: continue
+                val arg = callMatcher.group(4)?.toIntOrNull() ?: 0
+                when (methodTypes[mName]) {
+                    "reverse" -> ops.add(CipherOp.Reverse)
+                    "splice" -> ops.add(CipherOp.Splice(arg))
+                    "swap" -> ops.add(CipherOp.Swap(arg))
+                }
             }
         }
         return ops.takeIf { it.isNotEmpty() }

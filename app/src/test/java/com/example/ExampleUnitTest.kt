@@ -1390,5 +1390,88 @@ class ExampleUnitTest {
         assertTrue(fullReport.contains("Entry 1/1"))
         assertTrue(fullReport.contains("java.io.IOException: HTTP 403"))
     }
+
+    @Test
+    fun parsePlayerCipherOps_handlesEs6ShorthandArrowAndStringTable() {
+        // Variant 1: ES6 arrow function + non-'a' parameter + ES6 shorthand methods
+        val es6Js = """
+            const z9 = {
+                rev(arr) { arr.reverse(); },
+                swp(arr, b) { var t = arr[0]; arr[0] = arr[b % arr.length]; arr[b % arr.length] = t; },
+                cut(arr, b) { arr.splice(0, b); }
+            };
+            const dec = (sig) => { sig = sig.split(""); z9.cut(sig, 1); z9.rev(sig); z9.swp(sig, 2); return sig.join(""); };
+            c && a.set("sig", encodeURIComponent(dec(decodeURIComponent(m))));
+        """.trimIndent()
+        val es6Ops = feedService.parsePlayerCipherOps(es6Js)
+        assertTrue(es6Ops != null && es6Ops.size == 3)
+        assertEquals("34521", feedService.applyCipherOps("012345", es6Ops!!))
+
+        // Variant 2: es6-tcl split string lookup table + bracketed properties
+        val tclJs = """
+            var L = "split;reverse;splice;join;rev;swp;cut".split(";");
+            var hT = {
+                [L[4]](p) { p[L[1]](); },
+                [L[5]](p, n) { var c = p[0]; p[0] = p[n % p.length]; p[n % p.length] = c; },
+                [L[6]](p, n) { p[L[2]](0, n); }
+            };
+            var dSigTcl = function(tok) {
+                tok = tok[L[0]]("");
+                hT[L[6]](tok, 1);
+                hT[L[4]](tok);
+                hT[L[5]](tok, 2);
+                return tok[L[3]]("");
+            };
+            b && c.set("sig", encodeURIComponent(dSigTcl(decodeURIComponent(x))));
+        """.trimIndent()
+        val tclOps = feedService.parsePlayerCipherOps(tclJs)
+        assertTrue(tclOps != null && tclOps.size == 3)
+        assertEquals("34521", feedService.applyCipherOps("012345", tclOps!!))
+    }
+
+    @Test
+    fun jsCipherEngine_instrumentsModernPlayerJsWithSigAndNFunctions() {
+        val samplePlayerJs = """
+            (function(g) {
+                var _sigFn = function(a) { return a.split("").reverse().join(""); };
+                var _nArr = [function(a) {
+                    try {
+                        var x = a.split("");
+                        return x.reverse().join("");
+                    } catch (err) {
+                        return "enhanced_except_sample_" + a;
+                    }
+                }];
+                if (c && d.set("sig", encodeURIComponent(_sigFn(decodeURIComponent(k))))) {}
+                if (b = a.get("n")) && (b = _nArr[0](b), a.set("n", b));
+            })(_yt_player);
+        """.trimIndent()
+
+        val instrumented = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(samplePlayerJs)
+        assertEquals("_sigFn", instrumented.sigExpr)
+        assertEquals("_nArr[0]", instrumented.nExpr)
+        assertTrue(instrumented.jsCode.contains("window.__ytSigFn"))
+        assertTrue(instrumented.jsCode.contains("window.__ytNFn"))
+
+        val exportPos = instrumented.jsCode.indexOf("window.__ytSigFn")
+        val iifeEndPos = instrumented.jsCode.lastIndexOf("})(_yt_player)")
+        assertTrue("Exports must be injected inside _yt_player IIFE", exportPos in 1 until iifeEndPos)
+
+        // Fallback n-finder via enhanced_except_ when .get("n") syntax varies
+        val fallbackNJs = """
+            (function(g) {
+                var _sig2 = function(p) { p = p.split(""); return p.join(""); };
+                var _nFallback = function(a) {
+                    if (a.length === 0) return "enhanced_except_xyz_" + a;
+                    return a;
+                };
+                encodeURIComponent((0, _sig2)(decodeURIComponent(z)));
+            })(_yt_player);
+        """.trimIndent()
+        val instrumentedFallback = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(fallbackNJs)
+        assertEquals("_sig2", instrumentedFallback.sigExpr)
+        assertEquals("_nFallback", instrumentedFallback.nExpr)
+    }
 }
+
 

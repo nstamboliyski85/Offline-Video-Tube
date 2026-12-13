@@ -809,18 +809,22 @@ fun WatchPlayerCard(
 
                         val contextSynced = remember(webViewKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
-                        val hookPlayEventsJs = remember {
+                        val expectedVidJs = org.json.JSONObject.quote(ytId ?: "")
+                        val hookPlayEventsJs = remember(ytId) {
                             """
                             (function() {
-                              if (window.__offlineYtPlayHooked) {
+                              var expectedVideoId = $expectedVidJs;
+                              if (window.__offlineYtPlayHooked && window.__offlineYtExpectedVid === expectedVideoId) {
                                 if (typeof window.__offlineYtScanStreams === 'function') {
                                   window.__offlineYtScanStreams();
                                 }
                                 return;
                               }
                               window.__offlineYtPlayHooked = true;
+                              window.__offlineYtExpectedVid = expectedVideoId;
                               var reportedUrls = {};
                               var lastPrSignature = '';
+                              var lastReportedPot = '';
                               function reportUrl(u) {
                                 try {
                                   if (!u || typeof u !== 'string') return;
@@ -830,18 +834,40 @@ fun WatchPlayerCard(
                                   AndroidPlaybackBridge.onNetworkUrl(u);
                                 } catch (e) {}
                               }
+                              function reportPoToken(p) {
+                                try {
+                                  if (!p || typeof p !== 'string') return;
+                                  var clean = p.trim();
+                                  if (clean.length < 16 || clean === lastReportedPot) return;
+                                  lastReportedPot = clean;
+                                  AndroidPlaybackBridge.onPoTokenCaptured(clean);
+                                } catch (e) {}
+                              }
+                              function extractPoTokenFromBody(body) {
+                                try {
+                                  if (!body || typeof body !== 'string') return;
+                                  var m = body.match(/"poToken"\s*:\s*"([^"]+)"/);
+                                  if (m && m[1]) {
+                                    reportPoToken(m[1]);
+                                  }
+                                } catch (e) {}
+                              }
                               function getPlayerJsUrl() {
                                 try {
                                   if (window.ytcfg && typeof window.ytcfg.get === 'function') {
                                     var u1 = window.ytcfg.get('PLAYER_JS_URL');
-                                    if (u1) return String(u1);
+                                    if (u1) return String(u1).replace(/\\\//g, '/');
                                   }
                                   if (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.PLAYER_JS_URL) {
-                                    return String(window.ytcfg.data_.PLAYER_JS_URL);
+                                    return String(window.ytcfg.data_.PLAYER_JS_URL).replace(/\\\//g, '/');
                                   }
                                   var scripts = document.querySelectorAll('script[src*="/s/player/"]');
                                   if (scripts && scripts.length > 0) {
-                                    return scripts[0].getAttribute('src') || '';
+                                    return (scripts[0].getAttribute('src') || '').replace(/\\\//g, '/');
+                                  }
+                                  var baseScripts = document.querySelectorAll('script[src*="base.js"]');
+                                  if (baseScripts && baseScripts.length > 0) {
+                                    return (baseScripts[0].getAttribute('src') || '').replace(/\\\//g, '/');
                                   }
                                 } catch (e) {}
                                 return '';
@@ -849,20 +875,27 @@ fun WatchPlayerCard(
                               function emitPlayerResponse(pr) {
                                 try {
                                   if (!pr || !pr.streamingData) return;
+                                  var vd = pr.videoDetails || {};
+                                  if (expectedVideoId && vd.videoId && vd.videoId !== expectedVideoId) {
+                                    return;
+                                  }
+                                  if (pr.serviceIntegrityDimensions && pr.serviceIntegrityDimensions.poToken) {
+                                    reportPoToken(String(pr.serviceIntegrityDimensions.poToken));
+                                  }
                                   scanStreamingData(pr.streamingData);
                                   var sd = pr.streamingData;
-                                  var vd = pr.videoDetails || {};
                                   var fmtLen = (sd.formats && sd.formats.length) ? sd.formats.length : 0;
                                   var adLen = (sd.adaptiveFormats && sd.adaptiveFormats.length) ? sd.adaptiveFormats.length : 0;
                                   if (fmtLen === 0 && adLen === 0) return;
-                                  var sigKey = (vd.videoId || '') + '_' + fmtLen + '_' + adLen;
+                                  var pjs = getPlayerJsUrl();
+                                  var sigKey = (vd.videoId || '') + '_' + fmtLen + '_' + adLen + '_' + pjs;
                                   if (sigKey === lastPrSignature) return;
                                   lastPrSignature = sigKey;
                                   var payload = JSON.stringify({
                                     videoDetails: vd,
                                     streamingData: sd
                                   });
-                                  AndroidPlaybackBridge.onPlayerResponseJson(payload, getPlayerJsUrl());
+                                  AndroidPlaybackBridge.onPlayerResponseJson(payload, pjs);
                                 } catch (e) {}
                               }
                               function readVideoSrc(v) {
@@ -923,6 +956,11 @@ fun WatchPlayerCard(
                                     if (u && (u.indexOf('googlevideo.com') !== -1 || u.indexOf('/videoplayback') !== -1)) {
                                       reportUrl(u);
                                     }
+                                    if (init && typeof init.body === 'string') {
+                                      extractPoTokenFromBody(init.body);
+                                    } else if (input && typeof input === 'object' && typeof input.body === 'string') {
+                                      extractPoTokenFromBody(input.body);
+                                    }
                                   } catch (e) {}
                                   return origFetch.apply(this, arguments).then(function(resp) {
                                     try {
@@ -950,9 +988,12 @@ fun WatchPlayerCard(
                                   } catch (e) {}
                                   return origOpen.apply(this, arguments);
                                 };
-                                window.XMLHttpRequest.prototype.send = function() {
+                                window.XMLHttpRequest.prototype.send = function(body) {
                                   try {
                                     var xhr = this;
+                                    if (typeof body === 'string') {
+                                      extractPoTokenFromBody(body);
+                                    }
                                     if (xhr.__offlineYtUrl && xhr.__offlineYtUrl.indexOf('/youtubei/v1/player') !== -1 && !xhr.__offlineYtLoadBound) {
                                       xhr.__offlineYtLoadBound = true;
                                       xhr.addEventListener('load', function() {
@@ -1256,6 +1297,32 @@ fun WatchPlayerCard(
                                             @JavascriptInterface
                                             fun onNetworkUrl(url: String?) {
                                                 processObservedWebUrl(url, null)
+                                            }
+
+                                            @JavascriptInterface
+                                            fun onPoTokenCaptured(pot: String?) {
+                                                val clean = pot?.trim()?.takeIf { it.length >= 16 } ?: return
+                                                val changed = capturedPoToken.getAndSet(clean) != clean
+                                                if (!changed) return
+                                                mainHandler.post {
+                                                    val cookies = collectYouTubeCookies(targetUrl)
+                                                    val effectiveUa = capturedRequestUa.get() ?: YouTubeFeedService.MOBILE_USER_AGENT
+                                                    val effectiveRef = capturedReferer.get()
+                                                    AppCache.registerWebPlayerContext(
+                                                        context = context,
+                                                        clipId = clip.id,
+                                                        youtubeVideoId = ytId,
+                                                        poToken = clean,
+                                                        userAgent = effectiveUa,
+                                                        cookieHeader = cookies,
+                                                        refererUrl = effectiveRef
+                                                    )
+                                                    AppCache.recordWebCaptureEvent(
+                                                        clipId = clip.id,
+                                                        youtubeVideoId = ytId,
+                                                        event = "WebView captured PO token (${clean.length} chars)"
+                                                    )
+                                                }
                                             }
 
                                             @JavascriptInterface

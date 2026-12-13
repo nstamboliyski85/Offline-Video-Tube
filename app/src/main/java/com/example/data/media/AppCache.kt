@@ -640,9 +640,10 @@ object AppCache {
                 editor.putString("$KEY_POT_PREFIX$k", poToken)
                 changed = true
             }
-            if (!playerJsPath.isNullOrBlank() && clipPlayerJsMap[k] != playerJsPath) {
-                clipPlayerJsMap[k] = playerJsPath
-                editor.putString("$KEY_PLAYER_JS_PREFIX$k", playerJsPath)
+            val cleanJsPath = playerJsPath?.trim()?.replace("\\/", "/")?.takeIf { it.isNotBlank() }
+            if (cleanJsPath != null && clipPlayerJsMap[k] != cleanJsPath) {
+                clipPlayerJsMap[k] = cleanJsPath
+                editor.putString("$KEY_PLAYER_JS_PREFIX$k", cleanJsPath)
                 changed = true
             }
             if (!userAgent.isNullOrBlank() && clipUserAgentMap[k] != userAgent) {

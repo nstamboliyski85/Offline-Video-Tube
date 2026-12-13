@@ -254,7 +254,7 @@ class BatchCacheManager(
                         youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                     )
                 } else {
-                    AppCache.removeClipFromCache(
+                    AppCache.clearBufferedCacheOnly(
                         context = appContext,
                         clipId = clip.id,
                         directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
@@ -338,7 +338,7 @@ class BatchCacheManager(
                     youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                 )
                 if (cachedValidationError != null) {
-                    AppCache.removeClipFromCache(
+                    AppCache.clearBufferedCacheOnly(
                         context = appContext,
                         clipId = clip.id,
                         directStreamUrl = streamHint,
@@ -466,8 +466,8 @@ class BatchCacheManager(
                 }
 
                 if (attemptError != null || validationError != null) {
-                    // Purge any partial/corrupt payload and try a completely fresh non-cached resolution once
-                    AppCache.removeClipFromCache(
+                    // Purge only buffered media bytes while preserving WebView capture metadata for retries
+                    AppCache.clearBufferedCacheOnly(
                         context = appContext,
                         clipId = clip.id,
                         directStreamUrl = resolvedStream.url,
@@ -530,7 +530,7 @@ class BatchCacheManager(
                         youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                     )
                     if (retryValidation != null) {
-                        AppCache.removeClipFromCache(
+                        AppCache.clearBufferedCacheOnly(
                             context = appContext,
                             clipId = clip.id,
                             directStreamUrl = resolvedStream.url,
