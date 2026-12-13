@@ -83,6 +83,8 @@ class YouTubeFeedService {
     private val cipherCache = ConcurrentHashMap<String, List<CipherOp>>()
     private val playerJsRawCache = ConcurrentHashMap<String, String>()
     @Volatile
+    private var lastPlayerJsFetchDiag: String = "not-fetched"
+    @Volatile
     private var customMirrorUrl: String? = null
 
     fun setCustomMirrorUrl(rawUrl: String?) {
@@ -2531,6 +2533,9 @@ class YouTubeFeedService {
                 val fmtCount = sd?.optJSONArray("formats")?.length() ?: 0
                 val adaptiveCount = sd?.optJSONArray("adaptiveFormats")?.length() ?: 0
                 trace += "WebView playerResponse parsed: formats=$fmtCount, adaptive=$adaptiveCount"
+                preWarmPlayerJsForJson(jsonObj, capture.playerJsPath)?.let { diag ->
+                    trace += diag
+                }
 
                 if (fmtCount > 0) {
                     when (
@@ -2658,6 +2663,7 @@ class YouTubeFeedService {
     ): CacheStreamResolutionResult.AdaptivePair? {
         val streamingData = json.optJSONObject("streamingData") ?: return null
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
+        preWarmAdaptiveSignatures(adaptive, playerJsPath)
 
         val mp4Videos = mutableListOf<Pair<Int, String>>()
         val webmVideos = mutableListOf<Pair<Int, String>>()
@@ -3477,19 +3483,63 @@ class YouTubeFeedService {
         val spParam = params["sp"]?.ifBlank { "sig" } ?: "sig"
         val path = normPath ?: return null
 
-        val ops = getOrFetchCipherOps(path)
-        val deciphered = if (!ops.isNullOrEmpty()) {
-            applyCipherOps(sParam, ops)
-        } else if (JsCipherEngine.isAvailable()) {
+        val deciphered = if (JsCipherEngine.isAvailable()) {
             val rawJs = fetchPlayerJsCode(path)
             JsCipherEngine.decipherSignature(path, rawJs, sParam)
+                ?: getOrFetchCipherOps(path)?.takeIf { it.isNotEmpty() }?.let { applyCipherOps(sParam, it) }
         } else {
-            null
+            getOrFetchCipherOps(path)?.takeIf { it.isNotEmpty() }?.let { applyCipherOps(sParam, it) }
         } ?: return null
 
         val sep = if (baseUrl.contains('?')) '&' else '?'
         val signedUrl = "$baseUrl$sep$spParam=${URLEncoder.encode(deciphered, "UTF-8")}"
         return maybeTransformNParam(signedUrl, path)
+    }
+
+    private fun preWarmPlayerJsForJson(json: JSONObject, playerJsPath: String?): String? {
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: return "JsCipher: no playerJsPath"
+        val rawJs = fetchPlayerJsCode(normPath)
+            ?: return "JsCipher[${normPath.takeLast(28)}]: $lastPlayerJsFetchDiag"
+        val engineAvail = JsCipherEngine.isAvailable()
+        val engineOk = if (engineAvail) JsCipherEngine.ensureLoaded(normPath, rawJs) else false
+        val regexOpsCount = getOrFetchCipherOps(normPath)?.size ?: 0
+        val sd = json.optJSONObject("streamingData")
+        if (engineOk && sd != null) {
+            val sList = mutableListOf<String>()
+            listOf(sd.optJSONArray("formats"), sd.optJSONArray("adaptiveFormats")).forEach { arr ->
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val fmt = arr.optJSONObject(i) ?: continue
+                        val cipherRaw = fmt.optString("signatureCipher").ifBlank { fmt.optString("cipher") }.trim()
+                        if (cipherRaw.isNotBlank()) {
+                            parseQueryParams(cipherRaw)["s"]?.let { sList += it }
+                        }
+                    }
+                }
+            }
+            if (sList.isNotEmpty()) {
+                JsCipherEngine.decipherBatch(normPath, rawJs, sList)
+            }
+        }
+        return "JsCipher[${normPath.takeLast(28)}]: fetch=$lastPlayerJsFetchDiag, avail=$engineAvail, " +
+            "engine={${JsCipherEngine.getDiagnosticStatus()}}, regexOps=$regexOpsCount"
+    }
+
+    private fun preWarmAdaptiveSignatures(adaptive: JSONArray, playerJsPath: String?) {
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: return
+        if (!JsCipherEngine.isAvailable()) return
+        val rawJs = fetchPlayerJsCode(normPath) ?: return
+        val sList = mutableListOf<String>()
+        for (i in 0 until adaptive.length()) {
+            val fmt = adaptive.optJSONObject(i) ?: continue
+            val cipherRaw = fmt.optString("signatureCipher").ifBlank { fmt.optString("cipher") }.trim()
+            if (cipherRaw.isNotBlank()) {
+                parseQueryParams(cipherRaw)["s"]?.let { sList += it }
+            }
+        }
+        if (sList.isNotEmpty()) {
+            JsCipherEngine.decipherBatch(normPath, rawJs, sList)
+        }
     }
 
     private fun maybeTransformNParam(streamUrl: String, playerJsPath: String?): String {
@@ -3534,33 +3584,62 @@ class YouTubeFeedService {
 
     private fun fetchPlayerJsCode(playerJsPath: String): String? {
         val normPath = normalizePlayerJsPath(playerJsPath) ?: return null
-        playerJsRawCache[normPath]?.let { return it }
-        val jsUrl = when {
-            normPath.startsWith("http://", ignoreCase = true) || normPath.startsWith("https://", ignoreCase = true) -> normPath
-            normPath.startsWith("//") -> "https:$normPath"
-            normPath.startsWith("/") -> "https://www.youtube.com$normPath"
-            else -> "https://www.youtube.com/$normPath"
+        playerJsRawCache[normPath]?.let { cached ->
+            lastPlayerJsFetchDiag = "cached(${cached.length / 1024}KB)"
+            return cached
+        }
+        val candidateUrls = when {
+            normPath.startsWith("http://", ignoreCase = true) || normPath.startsWith("https://", ignoreCase = true) -> listOf(normPath)
+            normPath.startsWith("//") -> listOf("https:$normPath")
+            normPath.startsWith("/") -> listOf("https://www.youtube.com$normPath", "https://m.youtube.com$normPath")
+            else -> listOf("https://www.youtube.com/$normPath", "https://m.youtube.com/$normPath")
         }
         val cookie = getYouTubeCookieHeader()
-        val jsCode = runCatching {
-            val reqBuilder = Request.Builder()
-                .url(jsUrl)
-                .header("User-Agent", DESKTOP_USER_AGENT)
-                .header("Referer", "https://www.youtube.com/")
-                .header("Origin", "https://www.youtube.com")
-            if (!cookie.isNullOrBlank()) {
-                reqBuilder.header("Cookie", cookie)
+        var jsCode: String? = null
+        var lastAttemptDiag = "no-attempt"
+        for (jsUrl in candidateUrls) {
+            val res = runCatching {
+                val origin = if (jsUrl.contains("m.youtube.com", true)) "https://m.youtube.com" else "https://www.youtube.com"
+                val reqBuilder = Request.Builder()
+                    .url(jsUrl)
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Referer", "$origin/")
+                    .header("Origin", origin)
+                if (!cookie.isNullOrBlank()) {
+                    reqBuilder.header("Cookie", cookie)
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string()
+                        if (!body.isNullOrBlank()) {
+                            lastAttemptDiag = "ok(${body.length / 1024}KB)"
+                            body
+                        } else {
+                            lastAttemptDiag = "empty(${resp.code})"
+                            null
+                        }
+                    } else {
+                        lastAttemptDiag = "HTTP_${resp.code}"
+                        null
+                    }
+                }
+            }.getOrElse { err ->
+                lastAttemptDiag = err::class.java.simpleName
+                null
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string() else null
+            if (res != null) {
+                jsCode = res
+                break
             }
-        }.getOrNull() ?: return null
+        }
+        lastPlayerJsFetchDiag = lastAttemptDiag
+        val finalJs = jsCode ?: return null
 
         if (playerJsRawCache.size >= 4) {
             playerJsRawCache.keys.firstOrNull()?.let { playerJsRawCache.remove(it) }
         }
-        playerJsRawCache[normPath] = jsCode
-        return jsCode
+        playerJsRawCache[normPath] = finalJs
+        return finalJs
     }
 
     private fun getOrFetchCipherOps(playerJsPath: String): List<CipherOp>? {
@@ -3585,20 +3664,14 @@ class YouTubeFeedService {
         if (tableNames.isEmpty()) return fragment
 
         val resolvedTables = mutableMapOf<String, List<String>>()
+        val parsedSplitTables = JsCipherEngine.extractStringTables(fullJsCode, minEntries = 2)
         for (tbl in tableNames) {
-            val qTbl = Pattern.quote(tbl)
-            val splitMatcher = Pattern.compile(
-                """(?:var\s+|let\s+|const\s+)?$qTbl\s*=\s*(?:"([^"\\]{8,})"|'([^'\\]{8,})')\.split\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\)"""
-            ).matcher(fullJsCode)
-            if (splitMatcher.find()) {
-                val raw = splitMatcher.group(1) ?: splitMatcher.group(2) ?: ""
-                val delim = splitMatcher.group(3) ?: splitMatcher.group(4) ?: ""
-                if (raw.isNotEmpty() && delim.isNotEmpty()) {
-                    resolvedTables[tbl] = raw.split(delim)
-                    continue
-                }
+            parsedSplitTables.firstOrNull { it.varName == tbl }?.let {
+                resolvedTables[tbl] = it.entries
+                continue
             }
-            val arrMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+)?$qTbl\s*=\s*\[([^\]]{8,12000})\]""").matcher(fullJsCode)
+            val qTbl = Pattern.quote(tbl)
+            val arrMatcher = Pattern.compile("""(?:var\s+|let\s+|const\s+)?$qTbl\s*=\s*\[([^\]]{8,24000})\]""").matcher(fullJsCode)
             if (arrMatcher.find()) {
                 val inner = arrMatcher.group(1).orEmpty()
                 val itemM = Pattern.compile(""""([^"\\]*)"|'([^'\\]*)'""").matcher(inner)
@@ -4251,7 +4324,7 @@ class YouTubeFeedService {
                     reqBuilder.header("Cookie", cookieHeader)
                 }
                 if (!streamUrl.contains(".m3u8", ignoreCase = true)) {
-                    reqBuilder.header("Range", "bytes=0-1023")
+                    reqBuilder.header("Range", "bytes=0-65535")
                 }
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()

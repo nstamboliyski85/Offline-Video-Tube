@@ -1469,9 +1469,55 @@ class ExampleUnitTest {
             })(_yt_player);
         """.trimIndent()
         val instrumentedFallback = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(fallbackNJs)
-        assertEquals("_sig2", instrumentedFallback.sigExpr)
+        assertEquals("(0,_sig2)", instrumentedFallback.sigExpr)
         assertEquals("_nFallback", instrumentedFallback.nExpr)
     }
+
+    @Test
+    fun jsCipherEngine_handlesEs6TclTwoArgCiphersEscapedStringTableAndThisIife() {
+        val es6TclJs = """
+            (function(g) {
+                var W = "quote\"here;;split;sig;n;enhanced_except_t1_".split(";");
+                var _notN = function(x) { return x + 1; };
+                var _realSig = function(k, a) {
+                    a = a[W[2]](W[1]);
+                    return a.join("");
+                };
+                var _realN = function(a) {
+                    try {
+                        return a.split("").reverse().join("");
+                    } catch (e) {
+                        return W[5] + a;
+                    }
+                };
+                if (s) {
+                    d.set(W[3], encodeURIComponent((0, _realSig)(42, decodeURIComponent(s))));
+                }
+                if ((b = u.get(W[4]))) {
+                    b = _realN(b);
+                    u.set(W[4], b);
+                }
+            })(this._yt_player);
+        """.trimIndent()
+
+        val tables = com.example.data.remote.JsCipherEngine.extractStringTables(es6TclJs)
+        assertEquals(1, tables.size)
+        assertEquals("W", tables[0].varName)
+        assertTrue(tables[0].entries.contains("enhanced_except_t1_"))
+
+        val instrumented = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(es6TclJs)
+        assertEquals("function(__s){return (0,_realSig)(42,__s);}", instrumented.sigExpr)
+        assertEquals("_realN", instrumented.nExpr)
+
+        val exportPos = instrumented.jsCode.indexOf("window.__ytSigFn")
+        val iifeEndPos = instrumented.jsCode.lastIndexOf("})(this._yt_player)")
+        assertTrue("Exports must be injected inside this._yt_player IIFE", exportPos in 1 until iifeEndPos)
+    }
+
+    @Test
+    fun parseContentRangeTotalBytes_parsesValidAndUnknownTotals() {
+        assertEquals(15_432_100L, com.example.data.media.parseContentRangeTotalBytes("bytes 0-2097151/15432100"))
+        assertEquals(-1L, com.example.data.media.parseContentRangeTotalBytes("bytes 0-1023/*"))
+        assertEquals(-1L, com.example.data.media.parseContentRangeTotalBytes(null))
+    }
 }
-
-
