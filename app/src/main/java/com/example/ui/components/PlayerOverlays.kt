@@ -1090,7 +1090,7 @@ fun FullOfflinePlayerScreen(
                     // Left Pane: Full-height Video or Audio Visualizer Stage (never clipped at bottom)
                     Box(
                         modifier = Modifier
-                            .weight(1.3f)
+                            .weight(1.8f)
                             .fillMaxHeight()
                             .testTag("full_player_landscape_media_pane"),
                         contentAlignment = Alignment.Center

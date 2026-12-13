@@ -3116,41 +3116,7 @@ class YouTubeFeedService {
             trace += "Adaptive video+audio: no verified unblocked pair"
         }
 
-        // 7. Verified progressive audio fallback (M4A) via InnerTube/Watch/Mirrors
-        if (!preferAudioOnly) {
-            tryFetchInnerTubeProgressiveUrl(
-                videoId = videoId,
-                preferAudioOnly = true,
-                preloadedWatchContext = watchContext
-            )?.let { ytAudio ->
-                return@withContext CacheStreamResolutionResult.DirectStream(
-                    url = ytAudio.url,
-                    isAudioOnly = true,
-                    userAgent = ytAudio.userAgent,
-                    cookieHeader = ytAudio.cookieHeader,
-                    sourceLabel = ytAudio.sourceLabel,
-                    attemptTrace = trace
-                )
-            }
-            fetchPublicMirrorStream(
-                videoId = videoId,
-                preferAudioOnly = true,
-                allowHls = false,
-                timeoutMs = 6000L
-            )?.let { mirrorAudio ->
-                if (!mirrorAudio.isHls && !mirrorAudio.url.contains(".m3u8", ignoreCase = true)) {
-                    return@withContext CacheStreamResolutionResult.DirectStream(
-                        url = mirrorAudio.url,
-                        isAudioOnly = true,
-                        userAgent = mirrorAudio.userAgent,
-                        cookieHeader = null,
-                        sourceLabel = mirrorAudio.sourceLabel ?: "Mirror Audio Fallback (M4A)",
-                        attemptTrace = trace
-                    )
-                }
-            }
-            trace += "Audio fallback: no direct M4A/MP3 passed verification"
-        }
+
 
         val finalReason = when {
             sawHlsOnly -> "YouTube provided only adaptive streams without direct API access. Play the clip in Web Player (signed in) so the app can capture and cache it."
