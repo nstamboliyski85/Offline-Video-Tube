@@ -3489,12 +3489,17 @@ class YouTubeFeedService {
     private fun getOrFetchCipherOps(playerJsPath: String): List<CipherOp>? {
         cipherCache[playerJsPath]?.let { return it }
         val jsUrl = if (playerJsPath.startsWith("http")) playerJsPath else "https://www.youtube.com$playerJsPath"
+        val cookie = getYouTubeCookieHeader()
         val jsCode = runCatching {
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(jsUrl)
                 .header("User-Agent", DESKTOP_USER_AGENT)
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
+                .header("Referer", "https://www.youtube.com/")
+                .header("Origin", "https://www.youtube.com")
+            if (!cookie.isNullOrBlank()) {
+                reqBuilder.header("Cookie", cookie)
+            }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
             }
         }.getOrNull() ?: return null
