@@ -1,5 +1,7 @@
 package com.example.data.media
 
+import java.net.URI
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -25,6 +27,8 @@ data class CacheDownloadDiagnosticEntry(
     val downloadedBytes: Long = 0L,
     val errorMessage: String? = null,
     val attemptDetails: String? = null,
+    val stackTrace: String? = null,
+    val streamDebugSummary: String? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -59,6 +63,11 @@ fun buildDiagnosticSummaryCounts(entries: List<CacheDownloadDiagnosticEntry>): D
 fun formatDiagnosticTimestamp(timestampMs: Long): String {
     if (timestampMs <= 0L) return ""
     return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
+}
+
+fun formatDiagnosticDateTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(timestampMs))
 }
 
 fun formatDiagnosticBytes(bytes: Long): String {
@@ -108,4 +117,95 @@ fun formatDownloadStatusLine(entry: CacheDownloadDiagnosticEntry): String {
         else ->
             "Download: Failed"
     }
+}
+
+fun summarizeStreamUrlForLog(rawUrl: String?): String {
+    if (rawUrl.isNullOrBlank()) return "<none>"
+    return runCatching {
+        val uri = URI(rawUrl)
+        val host = uri.host ?: rawUrl.substringAfter("://").substringBefore('/')
+        val path = uri.rawPath?.take(36).orEmpty()
+        val queryMap = uri.rawQuery.orEmpty()
+            .split('&')
+            .mapNotNull { seg ->
+                val idx = seg.indexOf('=')
+                if (idx <= 0) null
+                else {
+                    val k = runCatching { URLDecoder.decode(seg.substring(0, idx), "UTF-8") }.getOrDefault(seg.substring(0, idx))
+                    val v = runCatching { URLDecoder.decode(seg.substring(idx + 1), "UTF-8") }.getOrDefault(seg.substring(idx + 1))
+                    k to v
+                }
+            }
+            .toMap()
+        val itag = queryMap["itag"]
+        val mime = queryMap["mime"]
+        val hasPot = !queryMap["pot"].isNullOrBlank()
+        val hasUmp = queryMap["ump"] == "1"
+        val hasSabr = queryMap["sabr"] == "1"
+        val sparams = queryMap["sparams"]
+        val expire = queryMap["expire"]?.toLongOrNull()
+        val flags = buildList {
+            if (!itag.isNullOrBlank()) add("itag=$itag")
+            if (!mime.isNullOrBlank()) add("mime=$mime")
+            if (hasPot) add("pot=yes")
+            if (hasUmp) add("ump=1")
+            if (hasSabr) add("sabr=1")
+            if (!sparams.isNullOrBlank() && sparams.contains("ump", ignoreCase = true)) {
+                add("sparams_has_ump=true")
+            }
+            if (expire != null) {
+                val remain = expire - (System.currentTimeMillis() / 1000L)
+                add("ttl=${remain}s")
+            }
+        }.joinToString(", ")
+        if (flags.isNotBlank()) "$host$path [$flags]" else "$host$path"
+    }.getOrElse {
+        rawUrl.take(120)
+    }
+}
+
+fun formatDiagnosticReport(entry: CacheDownloadDiagnosticEntry): String = buildString {
+    appendLine("Clip: ${entry.title}")
+    appendLine("Clip ID: ${entry.clipId}")
+    val dt = formatDiagnosticDateTime(entry.timestampMs)
+    if (dt.isNotBlank()) appendLine("Time: $dt")
+    appendLine("Stage: ${entry.stage.name} (${entry.statusHeadline})")
+    if (!entry.sourceLabel.isNullOrBlank()) {
+        appendLine("Source: ${entry.sourceLabel}")
+    }
+    appendLine(formatCacheStatusLine(entry))
+    appendLine(formatDownloadStatusLine(entry))
+    if (!entry.streamDebugSummary.isNullOrBlank()) {
+        appendLine("Stream Context:")
+        appendLine(entry.streamDebugSummary.trim())
+    }
+    if (!entry.errorMessage.isNullOrBlank()) {
+        appendLine("Error: ${entry.errorMessage}")
+    }
+    if (!entry.attemptDetails.isNullOrBlank()) {
+        appendLine("--- Resolution & Network Trace ---")
+        appendLine(entry.attemptDetails.trim())
+    }
+    if (!entry.stackTrace.isNullOrBlank()) {
+        appendLine("--- Stack Trace ---")
+        appendLine(entry.stackTrace.trim())
+    }
+}.trimEnd()
+
+fun formatAllDiagnosticsReport(entries: List<CacheDownloadDiagnosticEntry>): String {
+    if (entries.isEmpty()) return "No cache or download diagnostic events recorded."
+    return buildString {
+        appendLine("=== OfflineVideoTube Cache & Download Diagnostics ===")
+        appendLine("Entries: ${entries.size}")
+        val counts = buildDiagnosticSummaryCounts(entries)
+        appendLine(
+            "Summary: ${counts.successCount} Saved, ${counts.cachedOnlyCount} Cached Only, " +
+                "${counts.failedCount} Failed, ${counts.activeCount} Active"
+        )
+        entries.forEachIndexed { index, entry ->
+            appendLine()
+            appendLine("========== Entry ${index + 1}/${entries.size} ==========")
+            appendLine(formatDiagnosticReport(entry))
+        }
+    }.trimEnd()
 }

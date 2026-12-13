@@ -66,6 +66,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.example.data.media.CacheDownloadDiagnosticEntry
+import com.example.data.media.CacheDownloadStage
+import com.example.data.media.formatAllDiagnosticsReport
+import com.example.data.media.formatDiagnosticReport
+import com.example.data.media.summarizeStreamUrlForLog
+import com.example.data.remote.UmpDemuxer
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.io.path.createTempDirectory
@@ -1285,6 +1292,103 @@ class ExampleUnitTest {
         assertNull(classifyCapturedStreamCandidate("https://rr1---sn.googlevideo.com/videoplayback?itag=136&otf=1"))
         assertNull(classifyCapturedStreamCandidate("https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"))
         assertNull(classifyCapturedStreamCandidate("blob:https://m.youtube.com/uuid"))
+    }
+
+    @Test
+    fun umpDemuxer_extractsPrimaryMediaStreamAndSkipsControlPackets() {
+        fun encodeVarInt(value: Int): ByteArray {
+            return when {
+                value < 0x80 -> byteArrayOf(value.toByte())
+                value < 0x4000 -> byteArrayOf(
+                    ((value and 0x3F) or 0x80).toByte(),
+                    (value shr 6).toByte()
+                )
+                else -> error("Test helper supports < 16384")
+            }
+        }
+
+        val part1Header = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val mp4Init = byteArrayOf(
+            0x00, 0x00, 0x00, 0x18,
+            'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+            'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte()
+        )
+        val mp4Chunk2 = byteArrayOf('m'.code.toByte(), 'd'.code.toByte(), 'a'.code.toByte(), 't'.code.toByte())
+        val otherTrackChunk = byteArrayOf(0x7F, 0x7E, 0x7D)
+
+        val streamBytes = ByteArrayOutputStream().apply {
+            // partType = 20 (MEDIA_HEADER), size = 4
+            write(encodeVarInt(20))
+            write(encodeVarInt(part1Header.size))
+            write(part1Header)
+
+            // partType = 21 (MEDIA), headerId = 0, payload = mp4Init
+            write(encodeVarInt(21))
+            write(encodeVarInt(1 + mp4Init.size))
+            write(0)
+            write(mp4Init)
+
+            // partType = 21 (MEDIA), headerId = 1 (secondary track -> must be skipped)
+            write(encodeVarInt(21))
+            write(encodeVarInt(1 + otherTrackChunk.size))
+            write(1)
+            write(otherTrackChunk)
+
+            // partType = 21 (MEDIA), headerId = 0, payload = mp4Chunk2 (multi-byte varint test with padding 200)
+            val bigChunk = ByteArray(200) { idx -> if (idx < mp4Chunk2.size) mp4Chunk2[idx] else 0x5A }
+            write(encodeVarInt(21))
+            write(encodeVarInt(1 + bigChunk.size))
+            write(0)
+            write(bigChunk)
+        }.toByteArray()
+
+        assertFalse(UmpDemuxer.looksLikeRawContainer(streamBytes))
+        assertTrue(UmpDemuxer.looksLikeRawContainer(mp4Init))
+
+        val out = ByteArrayOutputStream()
+        val written = UmpDemuxer.demuxStream(ByteArrayInputStream(streamBytes), out)
+        val extracted = out.toByteArray()
+
+        assertEquals((mp4Init.size + 200).toLong(), written)
+        assertTrue(UmpDemuxer.looksLikeRawContainer(extracted))
+        assertArrayEquals(mp4Init, extracted.copyOfRange(0, mp4Init.size))
+        assertArrayEquals(mp4Chunk2, extracted.copyOfRange(mp4Init.size, mp4Init.size + mp4Chunk2.size))
+    }
+
+    @Test
+    fun diagnosticReports_includeStreamContextTraceAndStackTrace() {
+        val urlSummary = summarizeStreamUrlForLog(
+            "https://rr2---sn.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4&pot=TOKEN_99&ump=1&sparams=expire,itag,ump"
+        )
+        assertTrue(urlSummary.contains("itag=18"))
+        assertTrue(urlSummary.contains("pot=yes"))
+        assertTrue(urlSummary.contains("ump=1"))
+        assertTrue(urlSummary.contains("sparams_has_ump=true"))
+
+        val entry = CacheDownloadDiagnosticEntry(
+            clipId = "clip_diag_1",
+            title = "Diagnostic Clip",
+            stage = CacheDownloadStage.FAILED,
+            statusHeadline = "Download failed",
+            sourceLabel = "WebPlayer Capture (MP4)",
+            errorMessage = "HTTP 403 Forbidden",
+            streamDebugSummary = "Video: $urlSummary",
+            attemptDetails = "1. WebPlayer Capture HTTP 403\n2. InnerTube failed",
+            stackTrace = "java.io.IOException: HTTP 403\n\tat com.example.Test.run(Test.kt:10)",
+            timestampMs = 1_760_000_000_000L
+        )
+        val singleReport = formatDiagnosticReport(entry)
+        assertTrue(singleReport.contains("Diagnostic Clip"))
+        assertTrue(singleReport.contains("Stream Context:"))
+        assertTrue(singleReport.contains("Error: HTTP 403 Forbidden"))
+        assertTrue(singleReport.contains("--- Resolution & Network Trace ---"))
+        assertTrue(singleReport.contains("--- Stack Trace ---"))
+
+        val fullReport = formatAllDiagnosticsReport(listOf(entry))
+        assertTrue(fullReport.contains("Entries: 1"))
+        assertTrue(fullReport.contains("1 Failed"))
+        assertTrue(fullReport.contains("Entry 1/1"))
+        assertTrue(fullReport.contains("java.io.IOException: HTTP 403"))
     }
 }
 

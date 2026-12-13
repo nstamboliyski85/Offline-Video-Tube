@@ -334,6 +334,25 @@ data class CapturedAdaptivePair(
     val capturedAtMs: Long = 0L
 )
 
+data class WebCaptureSnapshot(
+    val clipId: String,
+    val progressiveUrl: String? = null,
+    val progressiveFromWebPlayer: Boolean = false,
+    val adaptivePair: CapturedAdaptivePair? = null,
+    val playerResponseJson: String? = null,
+    val playerJsPath: String? = null,
+    val poToken: String? = null,
+    val userAgent: String? = null,
+    val cookieHeader: String? = null,
+    val refererUrl: String? = null,
+    val captureEvents: List<String> = emptyList()
+) {
+    val hasAnyCapture: Boolean
+        get() = (!progressiveUrl.isNullOrBlank() && progressiveFromWebPlayer) ||
+            adaptivePair != null ||
+            !playerResponseJson.isNullOrBlank()
+}
+
 @OptIn(UnstableApi::class)
 object AppCache {
     private var simpleCache: SimpleCache? = null
@@ -344,6 +363,8 @@ object AppCache {
     private const val KEY_COOKIE_PREFIX = "ck_"
     private const val KEY_REFERER_PREFIX = "ref_"
     private const val KEY_POT_PREFIX = "pot_"
+    private const val KEY_WEB_PROG_FLAG_PREFIX = "wprog_"
+    private const val KEY_PLAYER_JS_PREFIX = "pjs_"
     private const val KEY_ADAPTIVE_VID_PREFIX = "avid_"
     private const val KEY_ADAPTIVE_AUD_PREFIX = "aaud_"
     private const val KEY_ADAPTIVE_VWEBM_PREFIX = "avw_"
@@ -357,11 +378,15 @@ object AppCache {
     val cacheUpdates: StateFlow<Long> = _cacheUpdates.asStateFlow()
 
     private val clipUrlMap = ConcurrentHashMap<String, String>()
+    private val clipWebProgressiveSet = ConcurrentHashMap.newKeySet<String>()
     private val clipYoutubeIdMap = ConcurrentHashMap<String, String>()
     private val clipUserAgentMap = ConcurrentHashMap<String, String>()
     private val clipCookieMap = ConcurrentHashMap<String, String>()
     private val clipRefererMap = ConcurrentHashMap<String, String>()
     private val clipPoTokenMap = ConcurrentHashMap<String, String>()
+    private val clipPlayerJsMap = ConcurrentHashMap<String, String>()
+    private val clipPlayerResponseJsonMap = ConcurrentHashMap<String, String>()
+    private val clipWebCaptureEventsMap = ConcurrentHashMap<String, MutableList<String>>()
     private val clipAdaptiveVideoUrlMap = ConcurrentHashMap<String, String>()
     private val clipAdaptiveAudioUrlMap = ConcurrentHashMap<String, String>()
     private val clipAdaptiveVideoWebmSet = ConcurrentHashMap.newKeySet<String>()
@@ -444,6 +469,12 @@ object AppCache {
                 key.startsWith(KEY_POT_PREFIX) && value is String -> {
                     clipPoTokenMap[key.removePrefix(KEY_POT_PREFIX)] = value
                 }
+                key.startsWith(KEY_WEB_PROG_FLAG_PREFIX) && value == true -> {
+                    clipWebProgressiveSet.add(key.removePrefix(KEY_WEB_PROG_FLAG_PREFIX))
+                }
+                key.startsWith(KEY_PLAYER_JS_PREFIX) && value is String -> {
+                    clipPlayerJsMap[key.removePrefix(KEY_PLAYER_JS_PREFIX)] = value
+                }
                 key.startsWith(KEY_ADAPTIVE_VID_PREFIX) && value is String -> {
                     clipAdaptiveVideoUrlMap[key.removePrefix(KEY_ADAPTIVE_VID_PREFIX)] = value
                 }
@@ -492,30 +523,185 @@ object AppCache {
         return clipRefererMap[clipId]?.takeIf { it.isNotBlank() }
     }
 
-    fun getCapturedAdaptiveStreamPair(context: Context, clipId: String): CapturedAdaptivePair? {
+    private fun resolveLookupKey(clipId: String, youtubeVideoId: String? = null): String {
+        val ytFallback = youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }
+        val hasPrimary = !clipUrlMap[clipId].isNullOrBlank() ||
+            !clipAdaptiveVideoUrlMap[clipId].isNullOrBlank() ||
+            !clipPlayerResponseJsonMap[clipId].isNullOrBlank() ||
+            !clipPoTokenMap[clipId].isNullOrBlank()
+        if (hasPrimary || ytFallback == null) return clipId
+        return ytFallback
+    }
+
+    fun getCapturedAdaptiveStreamPair(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String? = null
+    ): CapturedAdaptivePair? {
         ensureIndexLoaded(context.applicationContext)
-        val vid = clipAdaptiveVideoUrlMap[clipId]?.takeIf { it.isNotBlank() } ?: return null
-        val aud = clipAdaptiveAudioUrlMap[clipId]?.takeIf { it.isNotBlank() } ?: return null
-        val pot = clipPoTokenMap[clipId]?.takeIf { it.isNotBlank() }
+        val key = resolveLookupKey(clipId, youtubeVideoId)
+        val vid = clipAdaptiveVideoUrlMap[key]?.takeIf { it.isNotBlank() } ?: return null
+        val aud = clipAdaptiveAudioUrlMap[key]?.takeIf { it.isNotBlank() } ?: return null
+        val pot = clipPoTokenMap[key]?.takeIf { it.isNotBlank() }
         return CapturedAdaptivePair(
             videoUrl = vid,
             audioUrl = aud,
-            videoIsWebm = clipId in clipAdaptiveVideoWebmSet,
-            audioIsWebm = clipId in clipAdaptiveAudioWebmSet,
+            videoIsWebm = key in clipAdaptiveVideoWebmSet,
+            audioIsWebm = key in clipAdaptiveAudioWebmSet,
             poToken = pot,
-            userAgent = clipUserAgentMap[clipId]?.takeIf { it.isNotBlank() },
-            cookieHeader = clipCookieMap[clipId]?.takeIf { it.isNotBlank() },
-            refererUrl = clipRefererMap[clipId]?.takeIf { it.isNotBlank() },
-            capturedAtMs = clipAdaptiveCapturedAtMap[clipId] ?: 0L
+            userAgent = clipUserAgentMap[key]?.takeIf { it.isNotBlank() },
+            cookieHeader = clipCookieMap[key]?.takeIf { it.isNotBlank() },
+            refererUrl = clipRefererMap[key]?.takeIf { it.isNotBlank() },
+            capturedAtMs = clipAdaptiveCapturedAtMap[key] ?: 0L
         )
     }
 
-    fun hasWebPlayerCapturedStream(context: Context, clipId: String): Boolean {
+    fun getWebCaptureSnapshot(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String? = null
+    ): WebCaptureSnapshot {
         ensureIndexLoaded(context.applicationContext)
-        val hasProg = !clipUrlMap[clipId].isNullOrBlank()
-        val hasAdaptive = !clipAdaptiveVideoUrlMap[clipId].isNullOrBlank() &&
-            !clipAdaptiveAudioUrlMap[clipId].isNullOrBlank()
-        return hasProg || hasAdaptive
+        val key = resolveLookupKey(clipId, youtubeVideoId)
+        val adaptive = getCapturedAdaptiveStreamPair(context, key, youtubeVideoId)
+        val events = clipWebCaptureEventsMap[key]?.let { synchronized(it) { it.toList() } } ?: emptyList()
+        return WebCaptureSnapshot(
+            clipId = key,
+            progressiveUrl = clipUrlMap[key]?.takeIf { it.isNotBlank() },
+            progressiveFromWebPlayer = key in clipWebProgressiveSet,
+            adaptivePair = adaptive,
+            playerResponseJson = clipPlayerResponseJsonMap[key]?.takeIf { it.isNotBlank() },
+            playerJsPath = clipPlayerJsMap[key]?.takeIf { it.isNotBlank() },
+            poToken = clipPoTokenMap[key]?.takeIf { it.isNotBlank() },
+            userAgent = clipUserAgentMap[key]?.takeIf { it.isNotBlank() },
+            cookieHeader = clipCookieMap[key]?.takeIf { it.isNotBlank() },
+            refererUrl = clipRefererMap[key]?.takeIf { it.isNotBlank() },
+            captureEvents = events
+        )
+    }
+
+    fun hasWebPlayerCapturedStream(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String? = null
+    ): Boolean {
+        ensureIndexLoaded(context.applicationContext)
+        val key = resolveLookupKey(clipId, youtubeVideoId)
+        val hasWebProg = key in clipWebProgressiveSet && !clipUrlMap[key].isNullOrBlank()
+        val hasAnyProg = !clipUrlMap[key].isNullOrBlank()
+        val hasAdaptive = !clipAdaptiveVideoUrlMap[key].isNullOrBlank() &&
+            !clipAdaptiveAudioUrlMap[key].isNullOrBlank()
+        val hasPlayerJson = !clipPlayerResponseJsonMap[key].isNullOrBlank()
+        return hasWebProg || hasAnyProg || hasAdaptive || hasPlayerJson
+    }
+
+    fun recordWebCaptureEvent(
+        clipId: String,
+        youtubeVideoId: String?,
+        event: String
+    ) {
+        if (event.isBlank()) return
+        val keys = listOfNotNull(clipId, youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }).distinct()
+        for (k in keys) {
+            val list = clipWebCaptureEventsMap.computeIfAbsent(k) { java.util.Collections.synchronizedList(mutableListOf()) }
+            synchronized(list) {
+                if (list.lastOrNull() != event) {
+                    list.add(event)
+                    if (list.size > 24) {
+                        list.removeAt(0)
+                    }
+                }
+            }
+        }
+    }
+
+    fun registerWebPlayerContext(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String?,
+        poToken: String? = null,
+        playerJsPath: String? = null,
+        userAgent: String? = null,
+        cookieHeader: String? = null,
+        refererUrl: String? = null
+    ) {
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        var changed = false
+        val targetKeys = listOfNotNull(clipId, youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }).distinct()
+        for (k in targetKeys) {
+            if (!youtubeVideoId.isNullOrBlank()) {
+                clipYoutubeIdMap[k] = youtubeVideoId
+                editor.putString("$KEY_YT_PREFIX$k", youtubeVideoId)
+            }
+            if (!poToken.isNullOrBlank() && clipPoTokenMap[k] != poToken) {
+                clipPoTokenMap[k] = poToken
+                editor.putString("$KEY_POT_PREFIX$k", poToken)
+                changed = true
+            }
+            if (!playerJsPath.isNullOrBlank() && clipPlayerJsMap[k] != playerJsPath) {
+                clipPlayerJsMap[k] = playerJsPath
+                editor.putString("$KEY_PLAYER_JS_PREFIX$k", playerJsPath)
+                changed = true
+            }
+            if (!userAgent.isNullOrBlank() && clipUserAgentMap[k] != userAgent) {
+                clipUserAgentMap[k] = userAgent
+                editor.putString("$KEY_UA_PREFIX$k", userAgent)
+                changed = true
+            }
+            if (!cookieHeader.isNullOrBlank() && clipCookieMap[k] != cookieHeader) {
+                clipCookieMap[k] = cookieHeader
+                editor.putString("$KEY_COOKIE_PREFIX$k", cookieHeader)
+                changed = true
+            }
+            if (!refererUrl.isNullOrBlank() && clipRefererMap[k] != refererUrl) {
+                clipRefererMap[k] = refererUrl
+                editor.putString("$KEY_REFERER_PREFIX$k", refererUrl)
+                changed = true
+            }
+        }
+        if (changed) {
+            editor.apply()
+            notifyCacheChanged()
+        }
+    }
+
+    fun registerWebPlayerResponse(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String?,
+        playerResponseJson: String,
+        playerJsPath: String? = null,
+        poToken: String? = null,
+        userAgent: String? = null,
+        cookieHeader: String? = null,
+        refererUrl: String? = null
+    ) {
+        if (playerResponseJson.isBlank()) return
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        val targetKeys = listOfNotNull(clipId, youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }).distinct()
+        for (k in targetKeys) {
+            clipPlayerResponseJsonMap[k] = playerResponseJson
+        }
+        registerWebPlayerContext(
+            context = appContext,
+            clipId = clipId,
+            youtubeVideoId = youtubeVideoId,
+            poToken = poToken,
+            playerJsPath = playerJsPath,
+            userAgent = userAgent,
+            cookieHeader = cookieHeader,
+            refererUrl = refererUrl
+        )
+        recordWebCaptureEvent(
+            clipId = clipId,
+            youtubeVideoId = youtubeVideoId,
+            event = "WebView captured playerResponse (${playerResponseJson.length / 1024} KB)" +
+                (playerJsPath?.let { ", playerJs=${it.takeLast(28)}" } ?: "")
+        )
+        notifyCacheChanged()
     }
 
     fun registerClipStream(
@@ -526,47 +712,58 @@ object AppCache {
         userAgent: String? = null,
         cookieHeader: String? = null,
         refererUrl: String? = null,
-        poToken: String? = null
+        poToken: String? = null,
+        fromWebPlayer: Boolean = false
     ) {
         val appContext = context.applicationContext
         ensureIndexLoaded(appContext)
         val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
         var changed = false
-        if (!streamUrl.isNullOrBlank()) {
-            clipUrlMap[clipId] = streamUrl
-            editor.putString("$KEY_URL_PREFIX$clipId", streamUrl)
-            changed = true
-        }
-        if (!youtubeVideoId.isNullOrBlank()) {
-            clipYoutubeIdMap[clipId] = youtubeVideoId
-            editor.putString("$KEY_YT_PREFIX$clipId", youtubeVideoId)
-            changed = true
-        }
-        if (!userAgent.isNullOrBlank()) {
-            clipUserAgentMap[clipId] = userAgent
-            editor.putString("$KEY_UA_PREFIX$clipId", userAgent)
-            changed = true
-        }
-        if (!cookieHeader.isNullOrBlank()) {
-            clipCookieMap[clipId] = cookieHeader
-            editor.putString("$KEY_COOKIE_PREFIX$clipId", cookieHeader)
-            changed = true
-        }
-        if (!refererUrl.isNullOrBlank()) {
-            clipRefererMap[clipId] = refererUrl
-            editor.putString("$KEY_REFERER_PREFIX$clipId", refererUrl)
-            changed = true
-        }
-        if (!poToken.isNullOrBlank()) {
-            clipPoTokenMap[clipId] = poToken
-            editor.putString("$KEY_POT_PREFIX$clipId", poToken)
-            changed = true
-        }
-        if (!clipCachedAtMap.containsKey(clipId)) {
-            val now = System.currentTimeMillis()
-            clipCachedAtMap[clipId] = now
-            editor.putLong("$KEY_CACHED_AT_PREFIX$clipId", now)
-            changed = true
+        val targetKeys = listOfNotNull(clipId, youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }).distinct()
+        for (k in targetKeys) {
+            if (!streamUrl.isNullOrBlank()) {
+                val existingIsWeb = k in clipWebProgressiveSet && !clipUrlMap[k].isNullOrBlank()
+                if (fromWebPlayer || !existingIsWeb) {
+                    clipUrlMap[k] = streamUrl
+                    editor.putString("$KEY_URL_PREFIX$k", streamUrl)
+                    if (fromWebPlayer) {
+                        clipWebProgressiveSet.add(k)
+                        editor.putBoolean("$KEY_WEB_PROG_FLAG_PREFIX$k", true)
+                    }
+                    changed = true
+                }
+            }
+            if (!youtubeVideoId.isNullOrBlank()) {
+                clipYoutubeIdMap[k] = youtubeVideoId
+                editor.putString("$KEY_YT_PREFIX$k", youtubeVideoId)
+                changed = true
+            }
+            if (!userAgent.isNullOrBlank() && (fromWebPlayer || clipUserAgentMap[k].isNullOrBlank())) {
+                clipUserAgentMap[k] = userAgent
+                editor.putString("$KEY_UA_PREFIX$k", userAgent)
+                changed = true
+            }
+            if (!cookieHeader.isNullOrBlank() && (fromWebPlayer || clipCookieMap[k].isNullOrBlank())) {
+                clipCookieMap[k] = cookieHeader
+                editor.putString("$KEY_COOKIE_PREFIX$k", cookieHeader)
+                changed = true
+            }
+            if (!refererUrl.isNullOrBlank() && (fromWebPlayer || clipRefererMap[k].isNullOrBlank())) {
+                clipRefererMap[k] = refererUrl
+                editor.putString("$KEY_REFERER_PREFIX$k", refererUrl)
+                changed = true
+            }
+            if (!poToken.isNullOrBlank()) {
+                clipPoTokenMap[k] = poToken
+                editor.putString("$KEY_POT_PREFIX$k", poToken)
+                changed = true
+            }
+            if (!clipCachedAtMap.containsKey(k)) {
+                val now = System.currentTimeMillis()
+                clipCachedAtMap[k] = now
+                editor.putLong("$KEY_CACHED_AT_PREFIX$k", now)
+                changed = true
+            }
         }
         if (changed) {
             editor.apply()
@@ -591,59 +788,64 @@ object AppCache {
         ensureIndexLoaded(appContext)
         val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
         var changed = false
-        if (!youtubeVideoId.isNullOrBlank()) {
-            clipYoutubeIdMap[clipId] = youtubeVideoId
-            editor.putString("$KEY_YT_PREFIX$clipId", youtubeVideoId)
-            changed = true
-        }
-        if (!videoUrl.isNullOrBlank()) {
-            clipAdaptiveVideoUrlMap[clipId] = videoUrl
-            editor.putString("$KEY_ADAPTIVE_VID_PREFIX$clipId", videoUrl)
-            if (videoIsWebm == true) {
-                clipAdaptiveVideoWebmSet.add(clipId)
-                editor.putBoolean("$KEY_ADAPTIVE_VWEBM_PREFIX$clipId", true)
-            } else if (videoIsWebm == false) {
-                clipAdaptiveVideoWebmSet.remove(clipId)
-                editor.remove("$KEY_ADAPTIVE_VWEBM_PREFIX$clipId")
+        val targetKeys = listOfNotNull(clipId, youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }).distinct()
+        for (k in targetKeys) {
+            if (!youtubeVideoId.isNullOrBlank()) {
+                clipYoutubeIdMap[k] = youtubeVideoId
+                editor.putString("$KEY_YT_PREFIX$k", youtubeVideoId)
+                changed = true
             }
-            changed = true
-        }
-        if (!audioUrl.isNullOrBlank()) {
-            clipAdaptiveAudioUrlMap[clipId] = audioUrl
-            editor.putString("$KEY_ADAPTIVE_AUD_PREFIX$clipId", audioUrl)
-            if (audioIsWebm == true) {
-                clipAdaptiveAudioWebmSet.add(clipId)
-                editor.putBoolean("$KEY_ADAPTIVE_AWEBM_PREFIX$clipId", true)
-            } else if (audioIsWebm == false) {
-                clipAdaptiveAudioWebmSet.remove(clipId)
-                editor.remove("$KEY_ADAPTIVE_AWEBM_PREFIX$clipId")
+            if (!videoUrl.isNullOrBlank()) {
+                clipAdaptiveVideoUrlMap[k] = videoUrl
+                editor.putString("$KEY_ADAPTIVE_VID_PREFIX$k", videoUrl)
+                if (videoIsWebm == true) {
+                    clipAdaptiveVideoWebmSet.add(k)
+                    editor.putBoolean("$KEY_ADAPTIVE_VWEBM_PREFIX$k", true)
+                } else if (videoIsWebm == false) {
+                    clipAdaptiveVideoWebmSet.remove(k)
+                    editor.remove("$KEY_ADAPTIVE_VWEBM_PREFIX$k")
+                }
+                changed = true
             }
-            changed = true
-        }
-        if (!poToken.isNullOrBlank()) {
-            clipPoTokenMap[clipId] = poToken
-            editor.putString("$KEY_POT_PREFIX$clipId", poToken)
-            changed = true
-        }
-        if (!userAgent.isNullOrBlank()) {
-            clipUserAgentMap[clipId] = userAgent
-            editor.putString("$KEY_UA_PREFIX$clipId", userAgent)
-            changed = true
-        }
-        if (!cookieHeader.isNullOrBlank()) {
-            clipCookieMap[clipId] = cookieHeader
-            editor.putString("$KEY_COOKIE_PREFIX$clipId", cookieHeader)
-            changed = true
-        }
-        if (!refererUrl.isNullOrBlank()) {
-            clipRefererMap[clipId] = refererUrl
-            editor.putString("$KEY_REFERER_PREFIX$clipId", refererUrl)
-            changed = true
+            if (!audioUrl.isNullOrBlank()) {
+                clipAdaptiveAudioUrlMap[k] = audioUrl
+                editor.putString("$KEY_ADAPTIVE_AUD_PREFIX$k", audioUrl)
+                if (audioIsWebm == true) {
+                    clipAdaptiveAudioWebmSet.add(k)
+                    editor.putBoolean("$KEY_ADAPTIVE_AWEBM_PREFIX$k", true)
+                } else if (audioIsWebm == false) {
+                    clipAdaptiveAudioWebmSet.remove(k)
+                    editor.remove("$KEY_ADAPTIVE_AWEBM_PREFIX$k")
+                }
+                changed = true
+            }
+            if (!poToken.isNullOrBlank()) {
+                clipPoTokenMap[k] = poToken
+                editor.putString("$KEY_POT_PREFIX$k", poToken)
+                changed = true
+            }
+            if (!userAgent.isNullOrBlank()) {
+                clipUserAgentMap[k] = userAgent
+                editor.putString("$KEY_UA_PREFIX$k", userAgent)
+                changed = true
+            }
+            if (!cookieHeader.isNullOrBlank()) {
+                clipCookieMap[k] = cookieHeader
+                editor.putString("$KEY_COOKIE_PREFIX$k", cookieHeader)
+                changed = true
+            }
+            if (!refererUrl.isNullOrBlank()) {
+                clipRefererMap[k] = refererUrl
+                editor.putString("$KEY_REFERER_PREFIX$k", refererUrl)
+                changed = true
+            }
+            if (changed) {
+                val now = System.currentTimeMillis()
+                clipAdaptiveCapturedAtMap[k] = now
+                editor.putLong("$KEY_ADAPTIVE_AT_PREFIX$k", now)
+            }
         }
         if (changed) {
-            val now = System.currentTimeMillis()
-            clipAdaptiveCapturedAtMap[clipId] = now
-            editor.putLong("$KEY_ADAPTIVE_AT_PREFIX$clipId", now)
             editor.apply()
             notifyCacheChanged()
         }
@@ -1048,11 +1250,15 @@ object AppCache {
         }
         clipFullyBufferedSet.remove(clipId)
         clipUrlMap.remove(clipId)
+        clipWebProgressiveSet.remove(clipId)
         clipYoutubeIdMap.remove(clipId)
         clipUserAgentMap.remove(clipId)
         clipCookieMap.remove(clipId)
         clipRefererMap.remove(clipId)
         clipPoTokenMap.remove(clipId)
+        clipPlayerJsMap.remove(clipId)
+        clipPlayerResponseJsonMap.remove(clipId)
+        clipWebCaptureEventsMap.remove(clipId)
         clipAdaptiveVideoUrlMap.remove(clipId)
         clipAdaptiveAudioUrlMap.remove(clipId)
         clipAdaptiveVideoWebmSet.remove(clipId)
@@ -1064,11 +1270,13 @@ object AppCache {
             .edit()
             .remove("$KEY_FULL_PREFIX$clipId")
             .remove("$KEY_URL_PREFIX$clipId")
+            .remove("$KEY_WEB_PROG_FLAG_PREFIX$clipId")
             .remove("$KEY_YT_PREFIX$clipId")
             .remove("$KEY_UA_PREFIX$clipId")
             .remove("$KEY_COOKIE_PREFIX$clipId")
             .remove("$KEY_REFERER_PREFIX$clipId")
             .remove("$KEY_POT_PREFIX$clipId")
+            .remove("$KEY_PLAYER_JS_PREFIX$clipId")
             .remove("$KEY_ADAPTIVE_VID_PREFIX$clipId")
             .remove("$KEY_ADAPTIVE_AUD_PREFIX$clipId")
             .remove("$KEY_ADAPTIVE_VWEBM_PREFIX$clipId")
@@ -1087,11 +1295,15 @@ object AppCache {
         }
         clipFullyBufferedSet.clear()
         clipUrlMap.clear()
+        clipWebProgressiveSet.clear()
         clipYoutubeIdMap.clear()
         clipUserAgentMap.clear()
         clipCookieMap.clear()
         clipRefererMap.clear()
         clipPoTokenMap.clear()
+        clipPlayerJsMap.clear()
+        clipPlayerResponseJsonMap.clear()
+        clipWebCaptureEventsMap.clear()
         clipAdaptiveVideoUrlMap.clear()
         clipAdaptiveAudioUrlMap.clear()
         clipAdaptiveVideoWebmSet.clear()

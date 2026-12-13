@@ -3,6 +3,8 @@ package com.example.data.remote
 import android.net.Uri
 import android.util.Xml
 import android.webkit.CookieManager
+import com.example.data.media.WebCaptureSnapshot
+import com.example.data.media.summarizeStreamUrlForLog
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import kotlinx.coroutines.Dispatchers
@@ -2064,9 +2066,17 @@ class YouTubeFeedService {
         streamUrl: String,
         allowHls: Boolean = true,
         userAgent: String? = null,
-        cookieHeader: String? = null
+        cookieHeader: String? = null,
+        refererUrl: String? = null
     ): Boolean {
-        return Companion.verifyStreamReachable(client, streamUrl, allowHls, userAgent, cookieHeader)
+        return Companion.verifyStreamReachable(
+            client = client,
+            streamUrl = streamUrl,
+            allowHls = allowHls,
+            userAgent = userAgent,
+            cookieHeader = cookieHeader,
+            refererUrl = refererUrl
+        )
     }
 
     suspend fun resolveAudioFallbackForCache(videoId: String): StreamResolutionResult.DirectUrl? {
@@ -2457,12 +2467,188 @@ class YouTubeFeedService {
         val sourceLabel: String
     )
 
+    fun resolveFromWebViewCapture(
+        capture: WebCaptureSnapshot,
+        preferAudioOnly: Boolean = false
+    ): CacheStreamResolutionResult {
+        val trace = mutableListOf<String>()
+        val effUa = capture.userAgent?.takeIf { it.isNotBlank() } ?: MOBILE_USER_AGENT
+        val effCookie = capture.cookieHeader?.takeIf { it.isNotBlank() } ?: getYouTubeCookieHeader()
+        val effReferer = capture.refererUrl?.takeIf { it.isNotBlank() } ?: "https://m.youtube.com/"
+        val effPot = capture.poToken?.takeIf { it.isNotBlank() }
+
+        trace += "WebView context: pot=${if (effPot != null) "yes(${effPot.length} chars)" else "no"}, " +
+            "cookies=${if (!effCookie.isNullOrBlank()) "yes" else "no"}, " +
+            "playerJson=${capture.playerResponseJson?.let { "${it.length / 1024}KB" } ?: "no"}, " +
+            "playerJs=${capture.playerJsPath?.takeLast(30) ?: "no"}"
+        if (capture.captureEvents.isNotEmpty()) {
+            trace.addAll(capture.captureEvents.takeLast(8))
+        }
+
+        // 1. Live WebView progressive URL (captured directly from <video> or non-adaptive /videoplayback)
+        val rawProg = capture.progressiveUrl?.takeIf { capture.progressiveFromWebPlayer && it.isNotBlank() }
+        if (rawProg != null) {
+            val progUrl = appendPoTokenIfMissing(rawProg, effPot)
+            if (isStreamUrlUnexpired(progUrl)) {
+                val (ok, detail) = Companion.verifyStreamWithDiagnostics(
+                    client = httpClient,
+                    streamUrl = progUrl,
+                    allowHls = false,
+                    allowUmp = true,
+                    userAgent = effUa,
+                    cookieHeader = effCookie,
+                    refererUrl = effReferer
+                )
+                trace += "WebView progressive (${summarizeStreamUrlForLog(progUrl)}): $detail"
+                if (ok) {
+                    val isAudio = preferAudioOnly || progUrl.contains("mime=audio", ignoreCase = true)
+                    return CacheStreamResolutionResult.DirectStream(
+                        url = progUrl,
+                        isAudioOnly = isAudio,
+                        userAgent = effUa,
+                        cookieHeader = effCookie,
+                        sourceLabel = "Web Player Progressive",
+                        attemptTrace = trace
+                    )
+                }
+            } else {
+                trace += "WebView progressive skipped (expired)"
+            }
+        }
+
+        // 2. Live WebView playerResponse JSON (supports deciphering signatureCipher + PO token)
+        val rawPlayerJson = capture.playerResponseJson?.takeIf { it.isNotBlank() }
+        if (rawPlayerJson != null) {
+            val jsonObj = runCatching { JSONObject(rawPlayerJson) }.getOrNull()
+            if (jsonObj != null) {
+                val sd = jsonObj.optJSONObject("streamingData")
+                val fmtCount = sd?.optJSONArray("formats")?.length() ?: 0
+                val adaptiveCount = sd?.optJSONArray("adaptiveFormats")?.length() ?: 0
+                trace += "WebView playerResponse parsed: formats=$fmtCount, adaptive=$adaptiveCount"
+
+                if (fmtCount > 0) {
+                    when (
+                        val progRes = extractPlayableFromPlayerJson(
+                            json = jsonObj,
+                            preferAudioOnly = preferAudioOnly,
+                            allowHls = false,
+                            userAgent = effUa,
+                            playerJsPath = capture.playerJsPath,
+                            cookieHeader = effCookie
+                        )
+                    ) {
+                        is PlaybackResolutionResult.Stream -> {
+                            val finalProgUrl = appendPoTokenIfMissing(progRes.url, effPot)
+                            val (ok, detail) = Companion.verifyStreamWithDiagnostics(
+                                client = httpClient,
+                                streamUrl = finalProgUrl,
+                                allowHls = false,
+                                allowUmp = true,
+                                userAgent = effUa,
+                                cookieHeader = effCookie,
+                                refererUrl = effReferer
+                            )
+                            trace += "WebView JSON progressive (${summarizeStreamUrlForLog(finalProgUrl)}): $detail"
+                            if (ok) {
+                                val isAudio = preferAudioOnly || finalProgUrl.contains("mime=audio", ignoreCase = true)
+                                return CacheStreamResolutionResult.DirectStream(
+                                    url = finalProgUrl,
+                                    isAudioOnly = isAudio,
+                                    userAgent = effUa,
+                                    cookieHeader = effCookie,
+                                    sourceLabel = "Web Player JSON Progressive",
+                                    attemptTrace = trace
+                                )
+                            }
+                        }
+                        is PlaybackResolutionResult.Blocked -> {
+                            trace += "WebView JSON progressive extract failed: ${progRes.reason}"
+                        }
+                    }
+                }
+
+                if (!preferAudioOnly && adaptiveCount > 0) {
+                    extractAdaptivePairFromPlayerJson(
+                        json = jsonObj,
+                        userAgent = effUa,
+                        playerJsPath = capture.playerJsPath,
+                        cookieHeader = effCookie,
+                        sourceLabel = "Web Player JSON Adaptive",
+                        poToken = effPot,
+                        refererUrl = effReferer,
+                        traceOut = trace
+                    )?.let { pair ->
+                        return pair.copy(attemptTrace = trace)
+                    }
+                }
+            } else {
+                trace += "WebView playerResponse JSON parse failed"
+            }
+        }
+
+        // 3. Live WebView network-intercepted adaptive pair (H.264/WebM + M4A/WebM)
+        val pair = capture.adaptivePair
+        if (pair != null && !preferAudioOnly) {
+            val vUrl = appendPoTokenIfMissing(pair.videoUrl, pair.poToken ?: effPot)
+            val aUrl = appendPoTokenIfMissing(pair.audioUrl, pair.poToken ?: effPot)
+            if (isStreamUrlUnexpired(vUrl) && isStreamUrlUnexpired(aUrl)) {
+                val (vOk, vDetail) = Companion.verifyStreamWithDiagnostics(
+                    client = httpClient,
+                    streamUrl = vUrl,
+                    allowHls = false,
+                    allowUmp = true,
+                    userAgent = pair.userAgent ?: effUa,
+                    cookieHeader = pair.cookieHeader ?: effCookie,
+                    refererUrl = pair.refererUrl ?: effReferer
+                )
+                val (aOk, aDetail) = if (vOk) {
+                    Companion.verifyStreamWithDiagnostics(
+                        client = httpClient,
+                        streamUrl = aUrl,
+                        allowHls = false,
+                        allowUmp = true,
+                        userAgent = pair.userAgent ?: effUa,
+                        cookieHeader = pair.cookieHeader ?: effCookie,
+                        refererUrl = pair.refererUrl ?: effReferer
+                    )
+                } else {
+                    false to "skipped (video failed)"
+                }
+                trace += "WebView network adaptive video (${summarizeStreamUrlForLog(vUrl)}): $vDetail"
+                trace += "WebView network adaptive audio (${summarizeStreamUrlForLog(aUrl)}): $aDetail"
+                if (vOk && aOk) {
+                    return CacheStreamResolutionResult.AdaptivePair(
+                        videoUrl = vUrl,
+                        audioUrl = aUrl,
+                        videoIsWebm = pair.videoIsWebm,
+                        audioIsWebm = pair.audioIsWebm,
+                        userAgent = pair.userAgent ?: effUa,
+                        cookieHeader = pair.cookieHeader ?: effCookie,
+                        refererUrl = pair.refererUrl ?: effReferer,
+                        sourceLabel = "Web Player Adaptive (${if (pair.videoIsWebm) "WebM" else "MP4"})",
+                        attemptTrace = trace
+                    )
+                }
+            } else {
+                trace += "WebView network adaptive pair skipped (expired)"
+            }
+        }
+
+        return CacheStreamResolutionResult.Unavailable(
+            reason = "WebView capture did not yield a reachable media stream yet.",
+            attemptTrace = trace
+        )
+    }
+
     private fun extractAdaptivePairFromPlayerJson(
         json: JSONObject,
         userAgent: String,
         playerJsPath: String?,
         cookieHeader: String?,
-        sourceLabel: String
+        sourceLabel: String,
+        poToken: String? = null,
+        refererUrl: String? = null,
+        traceOut: MutableList<String>? = null
     ): CacheStreamResolutionResult.AdaptivePair? {
         val streamingData = json.optJSONObject("streamingData") ?: return null
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
@@ -2471,12 +2657,18 @@ class YouTubeFeedService {
         val webmVideos = mutableListOf<Pair<Int, String>>()
         val mp4Audios = mutableListOf<Pair<Int, String>>()
         val webmAudios = mutableListOf<Pair<Int, String>>()
+        var cipherFailCount = 0
 
         for (i in 0 until adaptive.length()) {
             val fmt = adaptive.optJSONObject(i) ?: continue
             val mime = fmt.optString("mimeType").lowercase()
             if (mime.isBlank()) continue
-            val url = resolveFormatUrl(fmt, playerJsPath) ?: continue
+            val rawUrl = resolveFormatUrl(fmt, playerJsPath)
+            if (rawUrl == null) {
+                cipherFailCount++
+                continue
+            }
+            val url = appendPoTokenIfMissing(rawUrl, poToken)
             if (url.contains(".m3u8", ignoreCase = true) ||
                 url.contains("source=yt_otf", ignoreCase = true) ||
                 url.contains("otf=1", ignoreCase = true)
@@ -2512,13 +2704,38 @@ class YouTubeFeedService {
             }
         }
 
+        traceOut?.add(
+            "$sourceLabel scan: mp4V=${mp4Videos.size}, mp4A=${mp4Audios.size}, " +
+                "webmV=${webmVideos.size}, webmA=${webmAudios.size}, unresolvedCipher=$cipherFailCount"
+        )
+
         // First try matching MP4 H.264/MP4 + M4A pair
-        val topMp4V = mp4Videos.sortedByDescending { it.first }.take(2)
+        val topMp4V = mp4Videos.sortedByDescending { it.first }.take(3)
         val topMp4A = mp4Audios.sortedByDescending { it.first }.take(2)
         for ((_, vUrl) in topMp4V) {
-            if (!verifyStreamReachable(httpClient, vUrl, allowHls = false, userAgent = userAgent, cookieHeader = cookieHeader)) continue
+            val (vOk, vDetail) = Companion.verifyStreamWithDiagnostics(
+                client = httpClient,
+                streamUrl = vUrl,
+                allowHls = false,
+                allowUmp = true,
+                userAgent = userAgent,
+                cookieHeader = cookieHeader,
+                refererUrl = refererUrl
+            )
+            traceOut?.add("$sourceLabel mp4V (${summarizeStreamUrlForLog(vUrl)}): $vDetail")
+            if (!vOk) continue
             for ((_, aUrl) in topMp4A) {
-                if (verifyStreamReachable(httpClient, aUrl, allowHls = false, userAgent = userAgent, cookieHeader = cookieHeader)) {
+                val (aOk, aDetail) = Companion.verifyStreamWithDiagnostics(
+                    client = httpClient,
+                    streamUrl = aUrl,
+                    allowHls = false,
+                    allowUmp = true,
+                    userAgent = userAgent,
+                    cookieHeader = cookieHeader,
+                    refererUrl = refererUrl
+                )
+                traceOut?.add("$sourceLabel mp4A (${summarizeStreamUrlForLog(aUrl)}): $aDetail")
+                if (aOk) {
                     return CacheStreamResolutionResult.AdaptivePair(
                         videoUrl = vUrl,
                         audioUrl = aUrl,
@@ -2526,6 +2743,7 @@ class YouTubeFeedService {
                         audioIsWebm = false,
                         userAgent = userAgent,
                         cookieHeader = cookieHeader,
+                        refererUrl = refererUrl,
                         sourceLabel = sourceLabel
                     )
                 }
@@ -2536,9 +2754,29 @@ class YouTubeFeedService {
         val topWebmV = webmVideos.sortedByDescending { it.first }.take(2)
         val topWebmA = webmAudios.sortedByDescending { it.first }.take(2)
         for ((_, vUrl) in topWebmV) {
-            if (!verifyStreamReachable(httpClient, vUrl, allowHls = false, userAgent = userAgent, cookieHeader = cookieHeader)) continue
+            val (vOk, vDetail) = Companion.verifyStreamWithDiagnostics(
+                client = httpClient,
+                streamUrl = vUrl,
+                allowHls = false,
+                allowUmp = true,
+                userAgent = userAgent,
+                cookieHeader = cookieHeader,
+                refererUrl = refererUrl
+            )
+            traceOut?.add("$sourceLabel webmV (${summarizeStreamUrlForLog(vUrl)}): $vDetail")
+            if (!vOk) continue
             for ((_, aUrl) in topWebmA) {
-                if (verifyStreamReachable(httpClient, aUrl, allowHls = false, userAgent = userAgent, cookieHeader = cookieHeader)) {
+                val (aOk, aDetail) = Companion.verifyStreamWithDiagnostics(
+                    client = httpClient,
+                    streamUrl = aUrl,
+                    allowHls = false,
+                    allowUmp = true,
+                    userAgent = userAgent,
+                    cookieHeader = cookieHeader,
+                    refererUrl = refererUrl
+                )
+                traceOut?.add("$sourceLabel webmA (${summarizeStreamUrlForLog(aUrl)}): $aDetail")
+                if (aOk) {
                     return CacheStreamResolutionResult.AdaptivePair(
                         videoUrl = vUrl,
                         audioUrl = aUrl,
@@ -2546,7 +2784,8 @@ class YouTubeFeedService {
                         audioIsWebm = true,
                         userAgent = userAgent,
                         cookieHeader = cookieHeader,
-                        sourceLabel = sourceLabel
+                        refererUrl = refererUrl,
+                        sourceLabel = "$sourceLabel (WebM)"
                     )
                 }
             }
@@ -3829,10 +4068,29 @@ class YouTubeFeedService {
             streamUrl: String,
             allowHls: Boolean = true,
             userAgent: String? = null,
-            cookieHeader: String? = null
-        ): Boolean {
+            cookieHeader: String? = null,
+            refererUrl: String? = null
+        ): Boolean = verifyStreamWithDiagnostics(
+            client = client,
+            streamUrl = streamUrl,
+            allowHls = allowHls,
+            allowUmp = false,
+            userAgent = userAgent,
+            cookieHeader = cookieHeader,
+            refererUrl = refererUrl
+        ).first
+
+        internal fun verifyStreamWithDiagnostics(
+            client: OkHttpClient,
+            streamUrl: String,
+            allowHls: Boolean = true,
+            allowUmp: Boolean = false,
+            userAgent: String? = null,
+            cookieHeader: String? = null,
+            refererUrl: String? = null
+        ): Pair<Boolean, String> {
             if (!allowHls && (streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains("hls_playlist", ignoreCase = true))) {
-                return false
+                return false to "rejected (HLS playlist disabled)"
             }
             return runCatching {
                 val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: DESKTOP_USER_AGENT
@@ -3840,18 +4098,20 @@ class YouTubeFeedService {
                     streamUrl.contains("youtube.com", ignoreCase = true)
                 val isBrowserUa = effectiveUa.contains("Mozilla/5.0", ignoreCase = true) ||
                     effectiveUa.contains("AppleWebKit/", ignoreCase = true)
+                val origin = refererUrl?.takeIf { it.isNotBlank() }?.let { ref ->
+                    extractOrigin(ref)
+                } ?: if (effectiveUa.contains("Mobile", ignoreCase = true)) {
+                    "https://m.youtube.com"
+                } else {
+                    "https://www.youtube.com"
+                }
                 val reqBuilder = Request.Builder()
                     .url(streamUrl)
                     .header("User-Agent", effectiveUa)
                     .header("Accept", "*/*")
                 if (isYouTubeRelated && isBrowserUa) {
-                    val origin = if (effectiveUa.contains("Mobile", ignoreCase = true)) {
-                        "https://m.youtube.com"
-                    } else {
-                        "https://www.youtube.com"
-                    }
                     reqBuilder.header("Origin", origin)
-                    reqBuilder.header("Referer", "$origin/")
+                    reqBuilder.header("Referer", refererUrl?.takeIf { it.isNotBlank() } ?: "$origin/")
                 }
                 if (!cookieHeader.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
                     reqBuilder.header("Cookie", cookieHeader)
@@ -3860,41 +4120,58 @@ class YouTubeFeedService {
                     reqBuilder.header("Range", "bytes=0-1023")
                 }
                 client.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (resp.code == 403 || resp.code == 401 || resp.code == 404 || resp.code == 410) {
-                        return@use false
-                    }
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    if (resp.code == 403 || resp.code == 401 || resp.code == 404 || resp.code == 410) {
+                        return@use false to "HTTP ${resp.code} (ct=${contentType.ifBlank { "none" }})"
+                    }
                     if (contentType.contains("text/html") ||
                         contentType.contains("application/xhtml") ||
                         contentType.contains("application/json") ||
                         contentType.contains("text/plain")
                     ) {
-                        return@use false
+                        return@use false to "rejected non-media Content-Type=$contentType (HTTP ${resp.code})"
                     }
                     if (!allowHls && (contentType.contains("mpegurl") || contentType.contains("m3u8"))) {
-                        return@use false
+                        return@use false to "rejected HLS Content-Type=$contentType"
                     }
-                    val peekBytes = resp.body?.source()?.let { source ->
+                    val peekRaw = resp.body?.source()?.let { source ->
                         val peek = source.peek()
-                        val buf = ByteArray(64)
+                        val buf = ByteArray(128)
                         val read = peek.read(buf, 0, buf.size)
-                        if (read > 0) String(buf, 0, read, Charsets.ISO_8859_1).trimStart().lowercase() else ""
-                    }.orEmpty()
-                    if (peekBytes.startsWith("<!doctype") ||
-                        peekBytes.startsWith("<html") ||
-                        peekBytes.startsWith("{")
-                    ) {
-                        return@use false
+                        if (read > 0) buf.copyOf(read) else ByteArray(0)
+                    } ?: ByteArray(0)
+                    val peekStr = if (peekRaw.isNotEmpty()) {
+                        String(peekRaw, 0, peekRaw.size, Charsets.ISO_8859_1).trimStart().lowercase()
+                    } else {
+                        ""
                     }
-                    if (!allowHls && peekBytes.startsWith("#extm3u")) {
-                        return@use false
+                    if (peekStr.startsWith("<!doctype") ||
+                        peekStr.startsWith("<html") ||
+                        peekStr.startsWith("{")
+                    ) {
+                        return@use false to "rejected HTML/JSON body (${peekStr.take(40)})"
+                    }
+                    if (!allowHls && peekStr.startsWith("#extm3u")) {
+                        return@use false to "rejected M3U playlist body"
+                    }
+                    val isUmpPayload = contentType.contains("yt-ump", ignoreCase = true) ||
+                        streamUrl.contains("ump=1", ignoreCase = true)
+                    if (!allowUmp && !UmpDemuxer.looksLikeRawContainer(peekRaw) && isUmpPayload) {
+                        return@use false to "rejected UMP payload (allowUmp=false)"
                     }
                     if (resp.isSuccessful || resp.code == 405 || resp.code == 416 || resp.code == 206) {
-                        return@use true
+                        val containerTag = when {
+                            UmpDemuxer.looksLikeRawContainer(peekRaw) -> "raw-media"
+                            isUmpPayload -> "ump-stream"
+                            else -> "binary"
+                        }
+                        return@use true to "OK HTTP ${resp.code} ($containerTag, ct=${contentType.ifBlank { "none" }})"
                     }
-                    false
+                    false to "HTTP ${resp.code} (ct=${contentType.ifBlank { "none" }})"
                 }
-            }.getOrDefault(false)
+            }.getOrElse { err ->
+                false to "exception: ${err::class.java.simpleName}: ${err.message ?: "unknown"}"
+            }
         }
 
         suspend fun probeHealthyMirrorEmbedUrls(

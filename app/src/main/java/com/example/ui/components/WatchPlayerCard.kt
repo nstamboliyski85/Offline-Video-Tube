@@ -192,15 +192,15 @@ fun WatchPlayerCard(
     }
     val isFullyCached = cacheStatus.isFullyCached
     val isPartiallyCached = cacheStatus.isPartiallyCached
-    val hasCapturedWebStream = remember(clip.id, cacheTick) {
-        AppCache.hasWebPlayerCapturedStream(context, clip.id)
+    val hasCapturedWebStream = remember(clip.id, clip.youtubeVideoId, cacheTick) {
+        AppCache.hasWebPlayerCapturedStream(context, clip.id, clip.youtubeVideoId)
     }
 
     var playerStarted by remember(clip.id) { mutableStateOf(autoPlayNonce > 0L) }
     var exoError by remember(clip.id, activeDirectStream, autoPlayNonce) { mutableStateOf(false) }
     var autoRecoveredExoError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
     var webError by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
-    var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(false) }
+    var forceWebPlayer by remember(clip.id, autoPlayNonce) { mutableStateOf(!clip.youtubeVideoId.isNullOrBlank()) }
     var pausedByOfflinePlayback by remember(clip.id) { mutableStateOf(false) }
     var isWebViewPausedByOffline by remember(clip.id) { mutableStateOf(false) }
     var lastHandledPauseNonce by remember(clip.id) { mutableLongStateOf(pauseExternalNonce) }
@@ -346,7 +346,7 @@ fun WatchPlayerCard(
                         }
                     }
 
-                    isResolvingStream && activeDirectStream.isNullOrBlank() -> {
+                    !forceWebPlayer && isResolvingStream && activeDirectStream.isNullOrBlank() -> {
                         if (!clip.thumbnailUrl.isNullOrBlank()) {
                             AsyncImage(
                                 model = clip.thumbnailUrl,
@@ -807,6 +807,8 @@ fun WatchPlayerCard(
                         val bestAdaptiveVideoScore = remember(webViewKey) { java.util.concurrent.atomic.AtomicInteger(-1) }
                         val bestAdaptiveAudioScore = remember(webViewKey) { java.util.concurrent.atomic.AtomicInteger(-1) }
 
+                        val contextSynced = remember(webViewKey) { java.util.concurrent.atomic.AtomicBoolean(false) }
+
                         val hookPlayEventsJs = remember {
                             """
                             (function() {
@@ -818,6 +820,7 @@ fun WatchPlayerCard(
                               }
                               window.__offlineYtPlayHooked = true;
                               var reportedUrls = {};
+                              var lastPrSignature = '';
                               function reportUrl(u) {
                                 try {
                                   if (!u || typeof u !== 'string') return;
@@ -825,6 +828,41 @@ fun WatchPlayerCard(
                                   if (reportedUrls[u]) return;
                                   reportedUrls[u] = true;
                                   AndroidPlaybackBridge.onNetworkUrl(u);
+                                } catch (e) {}
+                              }
+                              function getPlayerJsUrl() {
+                                try {
+                                  if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+                                    var u1 = window.ytcfg.get('PLAYER_JS_URL');
+                                    if (u1) return String(u1);
+                                  }
+                                  if (window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.PLAYER_JS_URL) {
+                                    return String(window.ytcfg.data_.PLAYER_JS_URL);
+                                  }
+                                  var scripts = document.querySelectorAll('script[src*="/s/player/"]');
+                                  if (scripts && scripts.length > 0) {
+                                    return scripts[0].getAttribute('src') || '';
+                                  }
+                                } catch (e) {}
+                                return '';
+                              }
+                              function emitPlayerResponse(pr) {
+                                try {
+                                  if (!pr || !pr.streamingData) return;
+                                  scanStreamingData(pr.streamingData);
+                                  var sd = pr.streamingData;
+                                  var vd = pr.videoDetails || {};
+                                  var fmtLen = (sd.formats && sd.formats.length) ? sd.formats.length : 0;
+                                  var adLen = (sd.adaptiveFormats && sd.adaptiveFormats.length) ? sd.adaptiveFormats.length : 0;
+                                  if (fmtLen === 0 && adLen === 0) return;
+                                  var sigKey = (vd.videoId || '') + '_' + fmtLen + '_' + adLen;
+                                  if (sigKey === lastPrSignature) return;
+                                  lastPrSignature = sigKey;
+                                  var payload = JSON.stringify({
+                                    videoDetails: vd,
+                                    streamingData: sd
+                                  });
+                                  AndroidPlaybackBridge.onPlayerResponseJson(payload, getPlayerJsUrl());
                                 } catch (e) {}
                               }
                               function readVideoSrc(v) {
@@ -864,12 +902,15 @@ fun WatchPlayerCard(
                                     }
                                   }
                                   if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.streamingData) {
-                                    scanStreamingData(window.ytInitialPlayerResponse.streamingData);
+                                    emitPlayerResponse(window.ytInitialPlayerResponse);
+                                  }
+                                  if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args && window.ytplayer.config.args.raw_player_response) {
+                                    emitPlayerResponse(window.ytplayer.config.args.raw_player_response);
                                   }
                                   var mp = document.getElementById('movie_player');
                                   if (mp && typeof mp.getPlayerResponse === 'function') {
                                     var pr = mp.getPlayerResponse();
-                                    if (pr && pr.streamingData) scanStreamingData(pr.streamingData);
+                                    if (pr && pr.streamingData) emitPlayerResponse(pr);
                                   }
                                 } catch (e) {}
                               };
@@ -888,7 +929,7 @@ fun WatchPlayerCard(
                                       var ru = resp && resp.url ? resp.url : '';
                                       if (ru.indexOf('/youtubei/v1/player') !== -1 && resp.clone) {
                                         resp.clone().json().then(function(j) {
-                                          if (j && j.streamingData) scanStreamingData(j.streamingData);
+                                          if (j && j.streamingData) emitPlayerResponse(j);
                                         }).catch(function(){});
                                       }
                                     } catch (e) {}
@@ -899,13 +940,32 @@ fun WatchPlayerCard(
                               if (window.XMLHttpRequest && !window.__offlineYtXhrHooked) {
                                 window.__offlineYtXhrHooked = true;
                                 var origOpen = window.XMLHttpRequest.prototype.open;
+                                var origSend = window.XMLHttpRequest.prototype.send;
                                 window.XMLHttpRequest.prototype.open = function(method, url) {
                                   try {
+                                    this.__offlineYtUrl = (typeof url === 'string') ? url : '';
                                     if (typeof url === 'string' && (url.indexOf('googlevideo.com') !== -1 || url.indexOf('/videoplayback') !== -1)) {
                                       reportUrl(url);
                                     }
                                   } catch (e) {}
                                   return origOpen.apply(this, arguments);
+                                };
+                                window.XMLHttpRequest.prototype.send = function() {
+                                  try {
+                                    var xhr = this;
+                                    if (xhr.__offlineYtUrl && xhr.__offlineYtUrl.indexOf('/youtubei/v1/player') !== -1 && !xhr.__offlineYtLoadBound) {
+                                      xhr.__offlineYtLoadBound = true;
+                                      xhr.addEventListener('load', function() {
+                                        try {
+                                          if (xhr.responseText) {
+                                            var j = JSON.parse(xhr.responseText);
+                                            if (j && j.streamingData) emitPlayerResponse(j);
+                                          }
+                                        } catch (e) {}
+                                      });
+                                    }
+                                  } catch (e) {}
+                                  return origSend.apply(this, arguments);
                                 };
                               }
                               document.addEventListener('play', function(ev) {
@@ -1010,8 +1070,11 @@ fun WatchPlayerCard(
                                         requestHeaders: Map<String, String>? = null
                                     ) {
                                         if (rawUrl.isNullOrBlank()) return
-                                        extractPoTokenFromUrl(rawUrl)?.let { pot ->
-                                            capturedPoToken.set(pot)
+                                        val foundPot = extractPoTokenFromUrl(rawUrl)
+                                        var potUpdated = false
+                                        if (!foundPot.isNullOrBlank() && capturedPoToken.get() != foundPot) {
+                                            capturedPoToken.set(foundPot)
+                                            potUpdated = true
                                         }
                                         requestHeaders?.forEach { (k, v) ->
                                             if (k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) {
@@ -1021,11 +1084,36 @@ fun WatchPlayerCard(
                                             }
                                         }
 
-                                        val candidate = classifyCapturedStreamCandidate(rawUrl) ?: return
-                                        val effectivePot = candidate.poToken ?: capturedPoToken.get()
-                                        val urlWithPot = appendPoTokenIfMissing(candidate.cleanUrl, effectivePot)
+                                        val lower = rawUrl.lowercase()
+                                        val isVideoPlayback = lower.contains("googlevideo.com") || lower.contains("/videoplayback")
+                                        val effectivePot = foundPot ?: capturedPoToken.get()
                                         val effectiveUa = capturedRequestUa.get() ?: YouTubeFeedService.MOBILE_USER_AGENT
                                         val effectiveRef = capturedReferer.get()
+
+                                        if (potUpdated || (isVideoPlayback && contextSynced.compareAndSet(false, true))) {
+                                            mainHandler.post {
+                                                val cookies = collectYouTubeCookies(rawUrl)
+                                                AppCache.registerWebPlayerContext(
+                                                    context = context,
+                                                    clipId = clip.id,
+                                                    youtubeVideoId = ytId,
+                                                    poToken = effectivePot,
+                                                    userAgent = effectiveUa,
+                                                    cookieHeader = cookies,
+                                                    refererUrl = effectiveRef
+                                                )
+                                                if (potUpdated) {
+                                                    AppCache.recordWebCaptureEvent(
+                                                        clipId = clip.id,
+                                                        youtubeVideoId = ytId,
+                                                        event = "WebView captured PO token (${effectivePot?.length ?: 0} chars)"
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        val candidate = classifyCapturedStreamCandidate(rawUrl) ?: return
+                                        val urlWithPot = appendPoTokenIfMissing(candidate.cleanUrl, candidate.poToken ?: effectivePot)
                                         val cookies = collectYouTubeCookies(urlWithPot)
 
                                         when (candidate.kind) {
@@ -1044,7 +1132,13 @@ fun WatchPlayerCard(
                                                             userAgent = effectiveUa,
                                                             cookieHeader = cookies,
                                                             refererUrl = effectiveRef,
-                                                            poToken = effectivePot
+                                                            poToken = candidate.poToken ?: effectivePot,
+                                                            fromWebPlayer = true
+                                                        )
+                                                        AppCache.recordWebCaptureEvent(
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            event = "WebView captured progressive (itag=${candidate.itag ?: "?"}, ump=${candidate.hasUmpParam})"
                                                         )
                                                         if (capturedOnce.compareAndSet(false, true) || candidate.qualityScore > prevScore) {
                                                             onStreamCaptured(clip.id, urlWithPot, effectiveUa, cookies)
@@ -1065,19 +1159,24 @@ fun WatchPlayerCard(
                                                             youtubeVideoId = ytId,
                                                             videoUrl = urlWithPot,
                                                             videoIsWebm = isWebm,
-                                                            poToken = effectivePot,
+                                                            poToken = candidate.poToken ?: effectivePot,
                                                             userAgent = effectiveUa,
                                                             cookieHeader = cookies,
                                                             refererUrl = effectiveRef
                                                         )
+                                                        AppCache.recordWebCaptureEvent(
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            event = "WebView captured adaptive video (itag=${candidate.itag ?: "?"}, webm=$isWebm, ump=${candidate.hasUmpParam})"
+                                                        )
                                                     }
-                                                } else if (!effectivePot.isNullOrBlank()) {
+                                                } else if (!(candidate.poToken ?: effectivePot).isNullOrBlank()) {
                                                     mainHandler.post {
                                                         AppCache.registerAdaptiveWebStreams(
                                                             context = context,
                                                             clipId = clip.id,
                                                             youtubeVideoId = ytId,
-                                                            poToken = effectivePot,
+                                                            poToken = candidate.poToken ?: effectivePot,
                                                             userAgent = effectiveUa,
                                                             cookieHeader = cookies,
                                                             refererUrl = effectiveRef
@@ -1098,19 +1197,24 @@ fun WatchPlayerCard(
                                                             youtubeVideoId = ytId,
                                                             audioUrl = urlWithPot,
                                                             audioIsWebm = isWebm,
-                                                            poToken = effectivePot,
+                                                            poToken = candidate.poToken ?: effectivePot,
                                                             userAgent = effectiveUa,
                                                             cookieHeader = cookies,
                                                             refererUrl = effectiveRef
                                                         )
+                                                        AppCache.recordWebCaptureEvent(
+                                                            clipId = clip.id,
+                                                            youtubeVideoId = ytId,
+                                                            event = "WebView captured adaptive audio (itag=${candidate.itag ?: "?"}, webm=$isWebm, ump=${candidate.hasUmpParam})"
+                                                        )
                                                     }
-                                                } else if (!effectivePot.isNullOrBlank()) {
+                                                } else if (!(candidate.poToken ?: effectivePot).isNullOrBlank()) {
                                                     mainHandler.post {
                                                         AppCache.registerAdaptiveWebStreams(
                                                             context = context,
                                                             clipId = clip.id,
                                                             youtubeVideoId = ytId,
-                                                            poToken = effectivePot,
+                                                            poToken = candidate.poToken ?: effectivePot,
                                                             userAgent = effectiveUa,
                                                             cookieHeader = cookies,
                                                             refererUrl = effectiveRef
@@ -1153,6 +1257,24 @@ fun WatchPlayerCard(
                                             fun onNetworkUrl(url: String?) {
                                                 processObservedWebUrl(url, null)
                                             }
+
+                                            @JavascriptInterface
+                                            fun onPlayerResponseJson(jsonStr: String?, playerJsPath: String?) {
+                                                if (jsonStr.isNullOrBlank()) return
+                                                mainHandler.post {
+                                                    AppCache.registerWebPlayerResponse(
+                                                        context = context,
+                                                        clipId = clip.id,
+                                                        youtubeVideoId = ytId,
+                                                        playerResponseJson = jsonStr,
+                                                        playerJsPath = playerJsPath?.takeIf { it.isNotBlank() },
+                                                        poToken = capturedPoToken.get(),
+                                                        userAgent = capturedRequestUa.get() ?: YouTubeFeedService.MOBILE_USER_AGENT,
+                                                        cookieHeader = collectYouTubeCookies(targetUrl),
+                                                        refererUrl = capturedReferer.get()
+                                                    )
+                                                }
+                                            }
                                         },
                                         "AndroidPlaybackBridge"
                                     )
@@ -1178,9 +1300,33 @@ fun WatchPlayerCard(
                                     """.trimIndent()
 
                                     webViewClient = object : WebViewClient() {
+                                        override fun onPageStarted(
+                                            view: WebView?,
+                                            url: String?,
+                                            favicon: android.graphics.Bitmap?
+                                        ) {
+                                            super.onPageStarted(view, url, favicon)
+                                            if (!url.isNullOrBlank() && !url.startsWith("about:") && !url.startsWith("data:")) {
+                                                capturedReferer.set(url)
+                                            }
+                                            view?.evaluateJavascript(hookPlayEventsJs, null)
+                                        }
+
+                                        override fun doUpdateVisitedHistory(
+                                            view: WebView?,
+                                            url: String?,
+                                            isReload: Boolean
+                                        ) {
+                                            super.doUpdateVisitedHistory(view, url, isReload)
+                                            if (!url.isNullOrBlank() && !url.startsWith("about:") && !url.startsWith("data:")) {
+                                                capturedReferer.set(url)
+                                            }
+                                            view?.evaluateJavascript(hookPlayEventsJs, null)
+                                        }
+
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
-                                            if (!url.isNullOrBlank()) {
+                                            if (!url.isNullOrBlank() && !url.startsWith("about:") && !url.startsWith("data:")) {
                                                 capturedReferer.set(url)
                                             }
                                             view?.evaluateJavascript(hookPlayEventsJs, null)

@@ -19,6 +19,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLDecoder
 import com.example.data.media.AppCache
 
@@ -71,8 +75,138 @@ internal data class CapturedPlaybackCandidate(
     val kind: CapturedStreamKind,
     val itag: String? = null,
     val qualityScore: Int = 0,
-    val poToken: String? = null
+    val poToken: String? = null,
+    val hasUmpParam: Boolean = false
 )
+
+internal object UmpDemuxer {
+    private const val PART_MEDIA_HEADER = 20
+    private const val PART_MEDIA = 21
+
+    fun looksLikeRawContainer(prefix: ByteArray): Boolean {
+        if (prefix.size >= 8) {
+            val box = String(prefix, 4, 4, Charsets.ISO_8859_1)
+            if (box == "ftyp" || box == "styp" || box == "sidx" || box == "moov" || box == "moof") {
+                return true
+            }
+        }
+        if (prefix.size >= 4) {
+            val b0 = prefix[0].toInt() and 0xFF
+            val b1 = prefix[1].toInt() and 0xFF
+            val b2 = prefix[2].toInt() and 0xFF
+            val b3 = prefix[3].toInt() and 0xFF
+            if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun readVarInt(input: InputStream): Int? {
+        val b0 = input.read()
+        if (b0 < 0) return null
+        return when {
+            b0 < 0x80 -> b0
+            b0 < 0xC0 -> {
+                val b1 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                (b0 and 0x3F) or (b1 shl 6)
+            }
+            b0 < 0xE0 -> {
+                val b1 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b2 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                (b0 and 0x1F) or (b1 shl 5) or (b2 shl 13)
+            }
+            b0 < 0xF0 -> {
+                val b1 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b2 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b3 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                (b0 and 0x0F) or (b1 shl 4) or (b2 shl 12) or (b3 shl 20)
+            }
+            else -> {
+                val b1 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b2 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b3 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                val b4 = input.read().also { if (it < 0) throw EOFException("Truncated UMP varint") }
+                b1 or (b2 shl 8) or (b3 shl 16) or (b4 shl 24)
+            }
+        }
+    }
+
+    /**
+     * Reads a UMP-framed stream, extracts raw media payload bytes (part type 21 = MEDIA),
+     * and writes them cleanly to [output]. Returns total written media bytes.
+     */
+    fun demuxStream(
+        input: InputStream,
+        output: OutputStream,
+        onBytesWritten: (Long) -> Unit = {}
+    ): Long {
+        var totalWritten = 0L
+        var targetHeaderId: Int? = null
+        val skipBuf = ByteArray(16 * 1024)
+        var packetBuf = ByteArray(64 * 1024)
+
+        while (true) {
+            val partType = readVarInt(input) ?: break
+            val partSize = readVarInt(input) ?: break
+            if (partSize < 0) break
+
+            if (partType == PART_MEDIA && partSize > 1) {
+                val headerId = input.read()
+                if (headerId < 0) break
+                val payloadLen = partSize - 1
+                if (targetHeaderId == null) {
+                    val sample = readExactBytes(input, payloadLen)
+                    if (sample.isNotEmpty() && (looksLikeRawContainer(sample) || payloadLen > 0)) {
+                        targetHeaderId = headerId
+                        output.write(sample)
+                        totalWritten += sample.size
+                        onBytesWritten(totalWritten)
+                    }
+                } else if (headerId == targetHeaderId) {
+                    var remaining = payloadLen
+                    while (remaining > 0) {
+                        val toRead = minOf(packetBuf.size, remaining)
+                        val read = input.read(packetBuf, 0, toRead)
+                        if (read < 0) break
+                        output.write(packetBuf, 0, read)
+                        totalWritten += read
+                        remaining -= read
+                    }
+                    onBytesWritten(totalWritten)
+                } else {
+                    skipExact(input, payloadLen.toLong(), skipBuf)
+                }
+            } else {
+                skipExact(input, partSize.toLong(), skipBuf)
+            }
+        }
+        return totalWritten
+    }
+
+    private fun readExactBytes(input: InputStream, length: Int): ByteArray {
+        val out = ByteArrayOutputStream(minOf(length, 256 * 1024))
+        val buf = ByteArray(16 * 1024)
+        var remaining = length
+        while (remaining > 0) {
+            val read = input.read(buf, 0, minOf(buf.size, remaining))
+            if (read < 0) break
+            out.write(buf, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
+    private fun skipExact(input: InputStream, count: Long, scratch: ByteArray) {
+        var remaining = count
+        while (remaining > 0L) {
+            val toRead = minOf(scratch.size.toLong(), remaining).toInt()
+            val read = input.read(scratch, 0, toRead)
+            if (read < 0) break
+            remaining -= read
+        }
+    }
+}
 
 private fun splitRawQueryPairs(url: String): Pair<String, List<Pair<String, String>>>? {
     val qIndex = url.indexOf('?')
@@ -165,6 +299,10 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
         } else {
             trimmed
         }
+        val cleanLower = cleanUrl.lowercase()
+        val hasUmp = cleanLower.contains("ump=1")
+        // Slightly prefer non-UMP clean streams over UMP-signed streams of equal resolution
+        val umpPenalty = if (hasUmp) -50 else 0
 
         if (itag != null) {
             when {
@@ -172,36 +310,41 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.PROGRESSIVE_VIDEO,
                     itag = itag,
-                    qualityScore = if (itag == "22") 720 else 360,
-                    poToken = poToken
+                    qualityScore = (if (itag == "22") 720 else 360) + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 itag in ADAPTIVE_MP4_VIDEO_ITAGS -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_MP4_VIDEO,
                     itag = itag,
-                    qualityScore = ADAPTIVE_MP4_VIDEO_ITAGS[itag] ?: 360,
-                    poToken = poToken
+                    qualityScore = (ADAPTIVE_MP4_VIDEO_ITAGS[itag] ?: 360) + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 itag in ADAPTIVE_WEBM_VIDEO_ITAGS -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_WEBM_VIDEO,
                     itag = itag,
-                    qualityScore = ADAPTIVE_WEBM_VIDEO_ITAGS[itag] ?: 360,
-                    poToken = poToken
+                    qualityScore = (ADAPTIVE_WEBM_VIDEO_ITAGS[itag] ?: 360) + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 itag in ADAPTIVE_MP4_AUDIO_ITAGS -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_MP4_AUDIO,
                     itag = itag,
-                    qualityScore = ADAPTIVE_MP4_AUDIO_ITAGS[itag] ?: 128,
-                    poToken = poToken
+                    qualityScore = (ADAPTIVE_MP4_AUDIO_ITAGS[itag] ?: 128) + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 itag in ADAPTIVE_WEBM_AUDIO_ITAGS -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_WEBM_AUDIO,
                     itag = itag,
-                    qualityScore = ADAPTIVE_WEBM_AUDIO_ITAGS[itag] ?: 160,
-                    poToken = poToken
+                    qualityScore = (ADAPTIVE_WEBM_AUDIO_ITAGS[itag] ?: 160) + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
             }
         }
@@ -212,29 +355,33 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_MP4_VIDEO,
                     itag = itag,
-                    qualityScore = 300,
-                    poToken = poToken
+                    qualityScore = 300 + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 mime.startsWith("video/webm") -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_WEBM_VIDEO,
                     itag = itag,
-                    qualityScore = 300,
-                    poToken = poToken
+                    qualityScore = 300 + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 mime.startsWith("audio/mp4") -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_MP4_AUDIO,
                     itag = itag,
-                    qualityScore = 128,
-                    poToken = poToken
+                    qualityScore = 128 + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
                 mime.startsWith("audio/webm") -> return CapturedPlaybackCandidate(
                     cleanUrl = cleanUrl,
                     kind = CapturedStreamKind.ADAPTIVE_WEBM_AUDIO,
                     itag = itag,
-                    qualityScore = 128,
-                    poToken = poToken
+                    qualityScore = 128 + umpPenalty,
+                    poToken = poToken,
+                    hasUmpParam = hasUmp
                 )
             }
         }
@@ -245,7 +392,8 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
                 kind = CapturedStreamKind.PROGRESSIVE_VIDEO,
                 itag = itag,
                 qualityScore = 500,
-                poToken = poToken
+                poToken = poToken,
+                hasUmpParam = false
             )
         }
         return null

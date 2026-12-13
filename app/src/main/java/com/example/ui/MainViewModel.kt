@@ -1124,7 +1124,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     streamUrl = resolvedResult.url,
                     youtubeVideoId = videoId,
                     userAgent = resolvedResult.userAgent,
-                    cookieHeader = resolvedResult.cookieHeader ?: feedService.getYouTubeCookieHeader()
+                    cookieHeader = resolvedResult.cookieHeader ?: feedService.getYouTubeCookieHeader(),
+                    fromWebPlayer = false
                 )
             }
 
@@ -1306,7 +1307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { it.delete() }
                 }
             }
-            if (AppCache.hasWebPlayerCapturedStream(appContext, clip.id)) {
+            if (AppCache.hasWebPlayerCapturedStream(appContext, clip.id, clip.youtubeVideoId ?: existing?.youtubeVideoId)) {
                 AppCache.clearBufferedCacheOnly(
                     context = appContext,
                     clipId = clip.id,

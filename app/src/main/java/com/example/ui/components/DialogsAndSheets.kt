@@ -51,15 +51,19 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -74,13 +78,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -93,6 +101,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -120,7 +129,9 @@ import com.example.data.media.CacheDownloadStage
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.OfflinePlayerState
 import com.example.data.media.buildDiagnosticSummaryCounts
+import com.example.data.media.formatAllDiagnosticsReport
 import com.example.data.media.formatCacheStatusLine
+import com.example.data.media.formatDiagnosticReport
 import com.example.data.media.formatDiagnosticTimestamp
 import com.example.data.media.formatDownloadStatusLine
 import com.example.data.model.FolderEntity
@@ -135,6 +146,7 @@ import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.theme.ThemePreference
 import com.example.ui.util.formatDurationSeconds
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 val FOLDER_ICON_OPTIONS: List<Pair<String, String>> = listOf(
@@ -631,632 +643,702 @@ fun SettingsSheet(
     val extendedColors = LocalExtendedColors.current
     var mirrorUrlDraft by remember(settings.customMirrorUrl) { mutableStateOf(settings.customMirrorUrl) }
     var showMirrorBrowser by remember { mutableStateOf(false) }
+    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    val tabScrollState = rememberScrollState()
+    LaunchedEffect(selectedTabIndex) {
+        tabScrollState.scrollTo(0)
+    }
+
+    val categoryTabs = remember {
+        listOf(
+            "Appearance" to Icons.Rounded.Palette,
+            "Audio & Play" to Icons.Rounded.Headphones,
+            "Storage & Cache" to Icons.Rounded.Storage,
+            "Network & Backup" to Icons.Rounded.Public
+        )
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
-            Text(
-                text = "Appearance & Offline Preferences",
-                style = MaterialTheme.typography.headlineSmall
-            )
-            Spacer(Modifier.height(16.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) {
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Text(
+                    text = "Organized by category for quick access",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extendedColors.mutedText
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            ScrollableTabRow(
+                selectedTabIndex = selectedTabIndex,
+                edgePadding = 16.dp,
+                containerColor = Color.Transparent,
+                divider = { HorizontalDivider(color = extendedColors.subtleBorder) }
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Theme", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "${ThemePreference.entries.size} vibrant dark & light palettes",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extendedColors.mutedText
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Text(
-                        text = settings.themePreference.displayName,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                categoryTabs.forEachIndexed { idx, (label, icon) ->
+                    Tab(
+                        selected = selectedTabIndex == idx,
+                        onClick = { selectedTabIndex = idx },
+                        modifier = Modifier.testTag("settings_tab_$idx"),
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(text = label, maxLines = 1)
+                            }
+                        }
                     )
                 }
             }
-            Spacer(Modifier.height(10.dp))
+
             Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(tabScrollState)
+                    .padding(horizontal = 20.dp, vertical = 14.dp)
             ) {
-                ThemePreference.entries.chunked(3).forEach { rowPrefs ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        rowPrefs.forEach { pref ->
-                            val isSelected = settings.themePreference == pref
-                            val cardTextColor = if (pref.isDark) Color(0xFFF6F7FB) else Color(0xFF14161B)
-                            val cardSubColor = if (pref.isDark) Color(0xFFB5BAC9) else Color(0xFF525866)
-                            val borderColor = if (isSelected) {
-                                pref.swatchPrimary
-                            } else {
-                                (if (pref.isDark) Color.White else Color.Black).copy(alpha = 0.14f)
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 66.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(pref.swatchSurface)
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = borderColor,
-                                        shape = RoundedCornerShape(14.dp)
-                                    )
-                                    .clickable { onThemeSelect(pref) }
-                                    .testTag("settings_theme_${pref.name.lowercase()}")
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                colors = listOf(
-                                                    pref.swatchPrimary,
-                                                    pref.swatchSecondary,
-                                                    pref.swatchTertiary
-                                                )
-                                            )
-                                        )
+                when (selectedTabIndex) {
+                    0 -> {
+                        // Appearance Tab
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Theme", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "${ThemePreference.entries.size} vibrant dark & light palettes",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText
                                 )
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 9.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = settings.themePreference.displayName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            ThemePreference.entries.chunked(3).forEach { rowPrefs ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(10.dp)
-                                                    .clip(CircleShape)
-                                                    .background(pref.swatchPrimary)
-                                            )
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(10.dp)
-                                                    .clip(CircleShape)
-                                                    .background(pref.swatchSecondary)
-                                            )
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(10.dp)
-                                                    .clip(CircleShape)
-                                                    .background(pref.swatchTertiary)
-                                            )
+                                    rowPrefs.forEach { pref ->
+                                        val isSelected = settings.themePreference == pref
+                                        val cardTextColor = if (pref.isDark) Color(0xFFF6F7FB) else Color(0xFF14161B)
+                                        val cardSubColor = if (pref.isDark) Color(0xFFB5BAC9) else Color(0xFF525866)
+                                        val borderColor = if (isSelected) {
+                                            pref.swatchPrimary
+                                        } else {
+                                            (if (pref.isDark) Color.White else Color.Black).copy(alpha = 0.14f)
                                         }
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CheckCircle,
-                                                contentDescription = "${pref.displayName} selected",
-                                                tint = pref.swatchPrimary,
-                                                modifier = Modifier.size(15.dp)
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 66.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(pref.swatchSurface)
+                                                .border(
+                                                    width = if (isSelected) 2.dp else 1.dp,
+                                                    color = borderColor,
+                                                    shape = RoundedCornerShape(14.dp)
+                                                )
+                                                .clickable { onThemeSelect(pref) }
+                                                .testTag("settings_theme_${pref.name.lowercase()}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                                    .background(
+                                                        Brush.horizontalGradient(
+                                                            colors = listOf(
+                                                                pref.swatchPrimary,
+                                                                pref.swatchSecondary,
+                                                                pref.swatchTertiary
+                                                            )
+                                                        )
+                                                    )
                                             )
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 9.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(10.dp)
+                                                                .clip(CircleShape)
+                                                                .background(pref.swatchPrimary)
+                                                        )
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(10.dp)
+                                                                .clip(CircleShape)
+                                                                .background(pref.swatchSecondary)
+                                                        )
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(10.dp)
+                                                                .clip(CircleShape)
+                                                                .background(pref.swatchTertiary)
+                                                        )
+                                                    }
+                                                    if (isSelected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = "${pref.displayName} selected",
+                                                            tint = pref.swatchPrimary,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = pref.displayName,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                    color = cardTextColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = when (pref) {
+                                                        ThemePreference.SYSTEM -> "Auto"
+                                                        else -> if (pref.isDark) "Dark" else "Light"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = cardSubColor,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
-                                    Text(
-                                        text = pref.displayName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                        color = cardTextColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = when (pref) {
-                                            ThemePreference.SYSTEM -> "Auto"
-                                            else -> if (pref.isDark) "Dark" else "Light"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = cardSubColor,
-                                        maxLines = 1
-                                    )
+                                    repeat(3 - rowPrefs.size) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }
-                        repeat(3 - rowPrefs.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
-            }
 
-            Spacer(Modifier.height(16.dp))
-            Text("Audio Playback Animation", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Show live animated visualizer, freeze it in place, or display clean static artwork",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AudioAnimationMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = settings.audioAnimationMode == mode,
-                        onClick = { onAudioAnimationModeSelect(mode) },
-                        label = { Text(mode.label) },
-                        modifier = Modifier.testTag("settings_audio_anim_${mode.name.lowercase()}")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("Visualizer Style", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Vinyl Video plays video in the circular center, Vinyl Pulse animates spectrum bars, and Aurora Waves displays harmonic ribbons",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-            ) {
-                listOf("Vinyl Video", "Vinyl Pulse", "Aurora Waves").forEach { styleLabel ->
-                    FilterChip(
-                        selected = settings.audioVisualizerStyle.equals(styleLabel, ignoreCase = true),
-                        onClick = { onAudioVisualizerStyleSelect(styleLabel) },
-                        label = { Text(styleLabel) },
-                        modifier = Modifier.testTag("settings_visualizer_${styleLabel.lowercase().replace(' ', '_')}")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("MP3 Audio Quality", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "High-quality MP3 audio (up to 320 kbps) for listening on the go",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(128, 192, 320).forEach { kbps ->
-                    FilterChip(
-                        selected = settings.audioQualityKbps == kbps,
-                        onClick = { onAudioBitrateSelect(kbps) },
-                        label = { Text("$kbps kbps") },
-                        modifier = Modifier.testTag("settings_bitrate_$kbps")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("Vinyl Turntable Theme", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Customize the rotating disc finish and accent glow",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-            ) {
-                VinylTurntableTheme.entries.forEach { discTheme ->
-                    FilterChip(
-                        selected = settings.vinylTurntableTheme.equals(discTheme.id, ignoreCase = true),
-                        onClick = { onVinylTurntableThemeSelect(discTheme.id) },
-                        label = { Text(discTheme.displayName) },
-                        modifier = Modifier.testTag("settings_turntable_${discTheme.id}")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            Text("Audio Tools", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onOpenEqualizer,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_open_equalizer")
-                ) {
-                    Icon(Icons.Rounded.Equalizer, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (settings.equalizerEnabled) "EQ: ${settings.equalizerPreset}" else "Equalizer")
-                }
-                OutlinedButton(
-                    onClick = onOpenSleepTimer,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_open_sleep_timer")
-                ) {
-                    Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (sleepTimerState.isActive) {
-                            val mins = (sleepTimerState.remainingSeconds / 60).coerceAtLeast(1)
-                            "Timer: ${mins}m"
-                        } else {
-                            "Sleep Timer"
-                        }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-
-            Text("Download Storage Destination", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Default device storage path for offline videos and extracted audio",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-            ) {
-                StorageDestination.entries.forEach { dest ->
-                    FilterChip(
-                        selected = settings.defaultStorageDestination == dest,
-                        onClick = { onDefaultStorageDestinationSelect(dest) },
-                        label = { Text(dest.label) },
-                        modifier = Modifier.testTag("settings_storage_${dest.id}")
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            SettingSwitchRow(
-                title = "Ask Storage Path Before Download",
-                subtitle = "Prompt to select destination folder whenever saving a cached clip",
-                checked = settings.askStorageLocationBeforeDownload,
-                onCheckedChange = onAskStorageLocationBeforeDownloadChange,
-                testTag = "settings_ask_storage_location"
-            )
-
-            Spacer(Modifier.height(12.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-
-            Text("Stream Cache Cap & Auto-Cleanup", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Control storage bounds for temporary stream buffering and auto-purge unpinned clips",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-
-            Text("Maximum Cache Limit", style = MaterialTheme.typography.labelMedium)
-            Spacer(Modifier.height(4.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-            ) {
-                listOf(2, 5, 10, 15, 20).forEach { gb ->
-                    FilterChip(
-                        selected = settings.maxCacheSizeGb == gb,
-                        onClick = { onMaxCacheSizeGbSelect(gb) },
-                        label = { Text(if (gb == 10) "10 GB (Default)" else "$gb GB") },
-                        modifier = Modifier.testTag("settings_cache_cap_${gb}gb")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            Text("Auto-Cleanup Unpinned Streams", style = MaterialTheme.typography.labelMedium)
-            Spacer(Modifier.height(4.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
-            ) {
-                listOf(
-                    0 to "Off (Keep All)",
-                    7 to "7 Days",
-                    14 to "14 Days",
-                    30 to "30 Days"
-                ).forEach { (days, label) ->
-                    FilterChip(
-                        selected = settings.cacheAutoCleanupDays == days,
-                        onClick = { onCacheAutoCleanupDaysSelect(days) },
-                        label = { Text(label) },
-                        modifier = Modifier.testTag("settings_cache_cleanup_${days}d")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            SettingSwitchRow(
-                title = "Remove from Cache After Saving",
-                subtitle = "Immediately delete temporary stream cache once a clip is safely stored offline in your library",
-                checked = settings.removeFromCacheAfterDownload,
-                onCheckedChange = onRemoveFromCacheAfterDownloadChange,
-                testTag = "settings_remove_from_cache_after_download"
-            )
-
-            Spacer(Modifier.height(12.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-
-            SettingSwitchRow(
-                title = "Keep Screen Awake During Playback",
-                subtitle = "Prevent the phone display from turning off while playing video or audio",
-                checked = settings.keepScreenAwakeDuringPlayback,
-                onCheckedChange = onKeepScreenAwakeChange,
-                testTag = "settings_keep_screen_awake"
-            )
-
-            SettingSwitchRow(
-                title = "Background Playback",
-                subtitle = if (settings.backgroundPlaybackEnabled) {
-                    "Keep audio and offline media playing after leaving the app or locking screen"
-                } else {
-                    "Stop playing automatically when you exit or leave the app"
-                },
-                checked = settings.backgroundPlaybackEnabled,
-                onCheckedChange = onBackgroundPlaybackChange,
-                testTag = "settings_background_play"
-            )
-
-            SettingSwitchRow(
-                title = "Auto-Extract MP3 on Save",
-                subtitle = "Automatically encode an offline MP3 track after downloading from cache",
-                checked = settings.autoExtractAudioOnDownload,
-                onCheckedChange = onAutoExtractAudioChange,
-                testTag = "settings_auto_extract"
-            )
-
-            Spacer(Modifier.height(12.dp))
-            Text("Crossfade Transitions", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Smoothly fade volume between consecutive tracks in your playback queue",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(0, 2, 4, 6).forEach { seconds ->
-                    FilterChip(
-                        selected = settings.crossfadeSeconds == seconds,
-                        onClick = { onCrossfadeSecondsSelect(seconds) },
-                        label = { Text(if (seconds == 0) "Off" else "${seconds}s") },
-                        modifier = Modifier.testTag("settings_crossfade_$seconds")
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(6.dp))
-            SettingSwitchRow(
-                title = "Loudness Normalization",
-                subtitle = "Keep perceived volume steady across quiet and loud offline tracks",
-                checked = settings.loudnessNormalizationEnabled,
-                onCheckedChange = onLoudnessNormalizationChange,
-                testTag = "settings_loudness_normalization"
-            )
-
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-            Text("Custom Mirror / Proxy Server", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Optional Piped, Invidious, or Cobalt instance URL (e.g. https://inv.example.com). Used first when loading clip links and streams from URL or caching in the background.",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = mirrorUrlDraft,
-                onValueChange = { mirrorUrlDraft = it },
-                singleLine = true,
-                label = { Text("Mirror / Proxy Base URL") },
-                placeholder = { Text("https://inv.nadeko.net") },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_custom_mirror_input")
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
-                    onClick = { onCustomMirrorUrlSave(mirrorUrlDraft) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("settings_custom_mirror_apply")
-                ) {
-                    Text("Apply Mirror")
-                }
-                OutlinedButton(
-                    onClick = {
-                        mirrorUrlDraft = ""
-                        onCustomMirrorUrlSave("")
-                    },
-                    enabled = mirrorUrlDraft.isNotBlank() || settings.customMirrorUrl.isNotBlank(),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("settings_custom_mirror_clear")
-                ) {
-                    Text("Clear")
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.medium)
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Public Mirror Directory",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                            Text(
-                                text = "${mirrorDirectorySnapshot.invidiousCount} Invidious • ${mirrorDirectorySnapshot.pipedCount} Piped • ${mirrorDirectorySnapshot.cobaltCount} Cobalt",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = extendedColors.mutedText
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = onRefreshMirrorDirectory,
-                            enabled = !isRefreshingMirrors,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("settings_refresh_mirrors_button")
-                        ) {
-                            if (isRefreshingMirrors) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp
+                        Spacer(Modifier.height(16.dp))
+                        HorizontalDivider(color = extendedColors.subtleBorder)
+                        Spacer(Modifier.height(12.dp))
+                        Text("Audio Playback Animation", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Show live animated visualizer, freeze it in place, or display clean static artwork",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AudioAnimationMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.audioAnimationMode == mode,
+                                    onClick = { onAudioAnimationModeSelect(mode) },
+                                    label = { Text(mode.label) },
+                                    modifier = Modifier.testTag("settings_audio_anim_${mode.name.lowercase()}")
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Refreshing...")
-                            } else {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Refresh Mirrors")
                             }
                         }
-                        OutlinedButton(
-                            onClick = { showMirrorBrowser = true },
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("settings_browse_mirrors_button")
+
+                        Spacer(Modifier.height(16.dp))
+                        Text("Visualizer Style", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Vinyl Video plays video in the circular center, Vinyl Pulse animates spectrum bars, and Aurora Waves displays harmonic ribbons",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
                         ) {
-                            Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Browse (${mirrorDirectorySnapshot.totalEmbedCount})")
+                            listOf("Vinyl Video", "Vinyl Pulse", "Aurora Waves").forEach { styleLabel ->
+                                FilterChip(
+                                    selected = settings.audioVisualizerStyle.equals(styleLabel, ignoreCase = true),
+                                    onClick = { onAudioVisualizerStyleSelect(styleLabel) },
+                                    label = { Text(styleLabel) },
+                                    modifier = Modifier.testTag("settings_visualizer_${styleLabel.lowercase().replace(' ', '_')}")
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        Text("Vinyl Turntable Theme", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Customize the rotating disc finish and accent glow",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            VinylTurntableTheme.entries.forEach { discTheme ->
+                                FilterChip(
+                                    selected = settings.vinylTurntableTheme.equals(discTheme.id, ignoreCase = true),
+                                    onClick = { onVinylTurntableThemeSelect(discTheme.id) },
+                                    label = { Text(discTheme.displayName) },
+                                    modifier = Modifier.testTag("settings_turntable_${discTheme.id}")
+                                )
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        // Audio & Play Tab
+                        Text("MP3 Audio Quality", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "High-quality MP3 audio (up to 320 kbps) for listening on the go",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(128, 192, 320).forEach { kbps ->
+                                FilterChip(
+                                    selected = settings.audioQualityKbps == kbps,
+                                    onClick = { onAudioBitrateSelect(kbps) },
+                                    label = { Text("$kbps kbps") },
+                                    modifier = Modifier.testTag("settings_bitrate_$kbps")
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        Text("Audio Tools", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenEqualizer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_open_equalizer")
+                            ) {
+                                Icon(Icons.Rounded.Equalizer, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (settings.equalizerEnabled) "EQ: ${settings.equalizerPreset}" else "Equalizer")
+                            }
+                            OutlinedButton(
+                                onClick = onOpenSleepTimer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_open_sleep_timer")
+                            ) {
+                                Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (sleepTimerState.isActive) {
+                                        val mins = (sleepTimerState.remainingSeconds / 60).coerceAtLeast(1)
+                                        "Timer: ${mins}m"
+                                    } else {
+                                        "Sleep Timer"
+                                    }
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        HorizontalDivider(color = extendedColors.subtleBorder)
+                        Spacer(Modifier.height(12.dp))
+
+                        SettingSwitchRow(
+                            title = "Keep Screen Awake During Playback",
+                            subtitle = "Prevent the phone display from turning off while playing video or audio",
+                            checked = settings.keepScreenAwakeDuringPlayback,
+                            onCheckedChange = onKeepScreenAwakeChange,
+                            testTag = "settings_keep_screen_awake"
+                        )
+
+                        SettingSwitchRow(
+                            title = "Background Playback",
+                            subtitle = if (settings.backgroundPlaybackEnabled) {
+                                "Keep audio and offline media playing after leaving the app or locking screen"
+                            } else {
+                                "Stop playing automatically when you exit or leave the app"
+                            },
+                            checked = settings.backgroundPlaybackEnabled,
+                            onCheckedChange = onBackgroundPlaybackChange,
+                            testTag = "settings_background_play"
+                        )
+
+                        SettingSwitchRow(
+                            title = "Auto-Extract MP3 on Save",
+                            subtitle = "Automatically encode an offline MP3 track after downloading from cache",
+                            checked = settings.autoExtractAudioOnDownload,
+                            onCheckedChange = onAutoExtractAudioChange,
+                            testTag = "settings_auto_extract"
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+                        Text("Crossfade Transitions", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Smoothly fade volume between consecutive tracks in your playback queue",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(0, 2, 4, 6).forEach { seconds ->
+                                FilterChip(
+                                    selected = settings.crossfadeSeconds == seconds,
+                                    onClick = { onCrossfadeSecondsSelect(seconds) },
+                                    label = { Text(if (seconds == 0) "Off" else "${seconds}s") },
+                                    modifier = Modifier.testTag("settings_crossfade_$seconds")
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        SettingSwitchRow(
+                            title = "Loudness Normalization",
+                            subtitle = "Keep perceived volume steady across quiet and loud offline tracks",
+                            checked = settings.loudnessNormalizationEnabled,
+                            onCheckedChange = onLoudnessNormalizationChange,
+                            testTag = "settings_loudness_normalization"
+                        )
+                    }
+
+                    2 -> {
+                        // Storage & Cache Tab
+                        Text("Download Storage Destination", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Default device storage path for offline videos and extracted audio",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            StorageDestination.entries.forEach { dest ->
+                                FilterChip(
+                                    selected = settings.defaultStorageDestination == dest,
+                                    onClick = { onDefaultStorageDestinationSelect(dest) },
+                                    label = { Text(dest.label) },
+                                    modifier = Modifier.testTag("settings_storage_${dest.id}")
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        SettingSwitchRow(
+                            title = "Ask Storage Path Before Download",
+                            subtitle = "Prompt to select destination folder whenever saving a cached clip",
+                            checked = settings.askStorageLocationBeforeDownload,
+                            onCheckedChange = onAskStorageLocationBeforeDownloadChange,
+                            testTag = "settings_ask_storage_location"
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+                        HorizontalDivider(color = extendedColors.subtleBorder)
+                        Spacer(Modifier.height(12.dp))
+
+                        Text("Stream Cache Cap & Auto-Cleanup", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Control storage bounds for temporary stream buffering and auto-purge unpinned clips",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+
+                        Text("Maximum Cache Limit", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            listOf(2, 5, 10, 15, 20).forEach { gb ->
+                                FilterChip(
+                                    selected = settings.maxCacheSizeGb == gb,
+                                    onClick = { onMaxCacheSizeGbSelect(gb) },
+                                    label = { Text(if (gb == 10) "10 GB (Default)" else "$gb GB") },
+                                    modifier = Modifier.testTag("settings_cache_cap_${gb}gb")
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        Text("Auto-Cleanup Unpinned Streams", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            listOf(
+                                0 to "Off (Keep All)",
+                                7 to "7 Days",
+                                14 to "14 Days",
+                                30 to "30 Days"
+                            ).forEach { (days, label) ->
+                                FilterChip(
+                                    selected = settings.cacheAutoCleanupDays == days,
+                                    onClick = { onCacheAutoCleanupDaysSelect(days) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("settings_cache_cleanup_${days}d")
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        SettingSwitchRow(
+                            title = "Remove from Cache After Saving",
+                            subtitle = "Immediately delete temporary stream cache once a clip is safely stored offline in your library",
+                            checked = settings.removeFromCacheAfterDownload,
+                            onCheckedChange = onRemoveFromCacheAfterDownloadChange,
+                            testTag = "settings_remove_from_cache_after_download"
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+                        HorizontalDivider(color = extendedColors.subtleBorder)
+                        Spacer(Modifier.height(12.dp))
+
+                        Text("Device Storage Recovery", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Scan Movies, Music (including mp3Cut), and Downloads for existing OfflineVideoTube clips, or pick a folder after reinstalling.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = onScanDeviceFolders,
+                                enabled = !isScanningFolders,
+                                modifier = Modifier
+                                    .weight(1.2f)
+                                    .height(48.dp)
+                                    .testTag("settings_scan_folders_button")
+                            ) {
+                                if (isScanningFolders) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isScanningFolders) "Scanning..." else "Scan Folders", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onPickFolderToScan,
+                                enabled = !isScanningFolders,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_pick_folder_button")
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Pick Folder", maxLines = 1)
+                            }
+                        }
+                    }
+
+                    3 -> {
+                        // Network & Backup Tab
+                        Text("Custom Mirror / Proxy Server", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Optional Piped, Invidious, or Cobalt instance URL (e.g. https://inv.example.com). Used as fallback when caching in the background.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = mirrorUrlDraft,
+                            onValueChange = { mirrorUrlDraft = it },
+                            singleLine = true,
+                            label = { Text("Mirror / Proxy Base URL") },
+                            placeholder = { Text("https://inv.nadeko.net") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_custom_mirror_input")
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                onClick = { onCustomMirrorUrlSave(mirrorUrlDraft) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_custom_mirror_apply")
+                            ) {
+                                Text("Apply Mirror")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    mirrorUrlDraft = ""
+                                    onCustomMirrorUrlSave("")
+                                },
+                                enabled = mirrorUrlDraft.isNotBlank() || settings.customMirrorUrl.isNotBlank(),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("settings_custom_mirror_clear")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.medium)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Public Mirror Directory",
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                        Text(
+                                            text = "${mirrorDirectorySnapshot.invidiousCount} Invidious • ${mirrorDirectorySnapshot.pipedCount} Piped • ${mirrorDirectorySnapshot.cobaltCount} Cobalt",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = extendedColors.mutedText
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilledTonalButton(
+                                        onClick = onRefreshMirrorDirectory,
+                                        enabled = !isRefreshingMirrors,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("settings_refresh_mirrors_button")
+                                    ) {
+                                        if (isRefreshingMirrors) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Refreshing...")
+                                        } else {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Refresh Mirrors")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = { showMirrorBrowser = true },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("settings_browse_mirrors_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Browse (${mirrorDirectorySnapshot.totalEmbedCount})")
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(16.dp))
+                        HorizontalDivider(color = extendedColors.subtleBorder)
+                        Spacer(Modifier.height(12.dp))
+                        Text("Backup & Restore (Settings, Clips & Playlists)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Save your settings, equalizer presets, search history, sign-in profile, cached/saved clip URLs, folders, and playlists into a .json file to restore after reinstalling.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onExportBackupToFile,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_export_backup")
+                            ) {
+                                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Save Backup File")
+                            }
+                            OutlinedButton(
+                                onClick = onImportBackupFromFile,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_import_backup")
+                            ) {
+                                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Load Backup File")
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            TextButton(
+                                onClick = onExportBackupJsonDialog,
+                                modifier = Modifier.testTag("settings_view_json_backup")
+                            ) {
+                                Text("View / copy JSON")
+                            }
+                            TextButton(
+                                onClick = onImportBackupJsonDialog,
+                                modifier = Modifier.testTag("settings_paste_json_backup")
+                            ) {
+                                Text("Paste JSON")
+                            }
                         }
                     }
                 }
+                Spacer(Modifier.height(16.dp))
             }
-
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-            Text("Device Storage Recovery", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Scan Movies, Music (including mp3Cut), and Downloads for existing OfflineVideoTube clips, or pick a folder after reinstalling.",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(
-                    onClick = onScanDeviceFolders,
-                    enabled = !isScanningFolders,
-                    modifier = Modifier
-                        .weight(1.2f)
-                        .testTag("settings_scan_folders_button")
-                ) {
-                    if (isScanningFolders) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (isScanningFolders) "Scanning..." else "Scan Folders", maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = onPickFolderToScan,
-                    enabled = !isScanningFolders,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_pick_folder_button")
-                ) {
-                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Pick Folder", maxLines = 1)
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = extendedColors.subtleBorder)
-            Spacer(Modifier.height(12.dp))
-            Text("Backup & Restore (Settings, Clips & Playlists)", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = "Save your settings, equalizer presets, search history, sign-in profile, cached/saved clip URLs, folders, and playlists into a .json file to restore after reinstalling.",
-                style = MaterialTheme.typography.bodySmall,
-                color = extendedColors.mutedText
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onExportBackupToFile,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_export_backup")
-                ) {
-                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Save Backup File")
-                }
-                OutlinedButton(
-                    onClick = onImportBackupFromFile,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("settings_import_backup")
-                ) {
-                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Load Backup File")
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                TextButton(
-                    onClick = onExportBackupJsonDialog,
-                    modifier = Modifier.testTag("settings_view_json_backup")
-                ) {
-                    Text("View / copy JSON")
-                }
-                TextButton(
-                    onClick = onImportBackupJsonDialog,
-                    modifier = Modifier.testTag("settings_paste_json_backup")
-                ) {
-                    Text("Paste JSON")
-                }
-            }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -3057,8 +3139,19 @@ fun CacheDownloadDiagnosticsDialog(
     onClearLog: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboardManager = remember(context) {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    }
     val extendedColors = LocalExtendedColors.current
     val counts = remember(entries) { buildDiagnosticSummaryCounts(entries) }
+    var copiedAll by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedAll) {
+        if (copiedAll) {
+            delay(1800L)
+            copiedAll = false
+        }
+    }
     val orderedEntries = remember(entries, focusedClipId) {
         if (focusedClipId.isNullOrBlank()) {
             entries
@@ -3075,8 +3168,8 @@ fun CacheDownloadDiagnosticsDialog(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.94f)
-                .heightIn(max = 680.dp)
+                .fillMaxWidth(0.95f)
+                .heightIn(max = 700.dp)
                 .padding(vertical = 16.dp)
                 .testTag("cache_download_diagnostics_dialog"),
             shape = MaterialTheme.shapes.extraLarge,
@@ -3119,7 +3212,7 @@ fun CacheDownloadDiagnosticsDialog(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Automatic stream cache, offline saves & errors",
+                                text = "Stream capture, downloads, full error traces & stack logs",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = extendedColors.mutedText
                             )
@@ -3185,7 +3278,7 @@ fun CacheDownloadDiagnosticsDialog(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Watch, cache, or download any video to inspect whether stream caching and offline saving succeeded or view full error diagnostics.",
+                                text = "Watch, cache, or download any video to inspect whether stream caching and offline saving succeeded or view & copy full error diagnostics.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = extendedColors.mutedText
                             )
@@ -3196,7 +3289,7 @@ fun CacheDownloadDiagnosticsDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .heightIn(max = 440.dp)
+                            .heightIn(max = 450.dp)
                             .testTag("diagnostics_entries_list"),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -3204,6 +3297,7 @@ fun CacheDownloadDiagnosticsDialog(
                             DiagnosticEntryCard(
                                 entry = entry,
                                 isFocused = focusedClipId != null && entry.clipId == focusedClipId,
+                                clipboardManager = clipboardManager,
                                 onRepeatDownload = { onRepeatDownload(entry.clipId) },
                                 onSaveFromCache = { onSaveFromCache(entry.clipId) }
                             )
@@ -3223,15 +3317,41 @@ fun CacheDownloadDiagnosticsDialog(
                             .height(48.dp)
                             .testTag("diagnostics_clear_button")
                     ) {
-                        Text("Clear Log")
+                        Text("Clear")
                     }
-                    Button(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("diagnostics_close_button")
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Close")
+                        OutlinedButton(
+                            onClick = {
+                                val report = formatAllDiagnosticsReport(orderedEntries)
+                                clipboardManager.setPrimaryClip(
+                                    ClipData.newPlainText("OfflineVideoTube Cache Diagnostics", report)
+                                )
+                                copiedAll = true
+                            },
+                            enabled = entries.isNotEmpty(),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("diagnostics_copy_all_button")
+                        ) {
+                            Icon(
+                                imageVector = if (copiedAll) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy all diagnostics",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (copiedAll) "Copied!" else "Copy All")
+                        }
+                        Button(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("diagnostics_close_button")
+                        ) {
+                            Text("Close")
+                        }
                     }
                 }
             }
@@ -3262,11 +3382,20 @@ private fun DiagnosticCountBadge(
 private fun DiagnosticEntryCard(
     entry: CacheDownloadDiagnosticEntry,
     isFocused: Boolean,
+    clipboardManager: ClipboardManager,
     onRepeatDownload: () -> Unit,
     onSaveFromCache: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
     var showTrace by remember(entry.clipId, entry.attemptDetails) { mutableStateOf(false) }
+    var showStackTrace by remember(entry.clipId, entry.stackTrace) { mutableStateOf(false) }
+    var copiedEntry by remember(entry.clipId) { mutableStateOf(false) }
+    LaunchedEffect(copiedEntry) {
+        if (copiedEntry) {
+            delay(1800L)
+            copiedEntry = false
+        }
+    }
 
     val stageColor = when (entry.stage) {
         CacheDownloadStage.SUCCESS -> extendedColors.offlineReady
@@ -3384,6 +3513,24 @@ private fun DiagnosticEntryCard(
                 color = MaterialTheme.colorScheme.onSurface
             )
 
+            if (!entry.streamDebugSummary.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = entry.streamDebugSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = extendedColors.mutedText,
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
             if (!entry.errorMessage.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -3400,18 +3547,63 @@ private fun DiagnosticEntryCard(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.testTag("diagnostic_error_${entry.clipId}")
                         )
-                        if (!entry.attemptDetails.isNullOrBlank()) {
-                            TextButton(
-                                onClick = { showTrace = !showTrace },
-                                modifier = Modifier.testTag("diagnostic_toggle_trace_${entry.clipId}")
-                            ) {
-                                Text(if (showTrace) "Hide Resolution Trace" else "Show Resolution Trace")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!entry.attemptDetails.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { showTrace = !showTrace },
+                                    modifier = Modifier.testTag("diagnostic_toggle_trace_${entry.clipId}")
+                                ) {
+                                    Text(if (showTrace) "Hide Trace" else "Show Trace")
+                                }
                             }
-                            if (showTrace) {
+                            if (!entry.stackTrace.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = { showStackTrace = !showStackTrace },
+                                    modifier = Modifier.testTag("diagnostic_toggle_stack_${entry.clipId}")
+                                ) {
+                                    Text(if (showStackTrace) "Hide Stack Trace" else "Show Stack Trace")
+                                }
+                            }
+                        }
+                        if (showTrace && !entry.attemptDetails.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color.Black.copy(alpha = 0.12f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Text(
                                     text = entry.attemptDetails,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(8.dp)
+                                        .testTag("diagnostic_trace_body_${entry.clipId}")
+                                )
+                            }
+                        }
+                        if (showStackTrace && !entry.stackTrace.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color.Black.copy(alpha = 0.16f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = entry.stackTrace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(8.dp)
+                                        .testTag("diagnostic_stack_body_${entry.clipId}")
                                 )
                             }
                         }
@@ -3425,38 +3617,76 @@ private fun DiagnosticEntryCard(
                     Text(if (showTrace) "Hide Resolution Trace" else "Show Resolution Trace")
                 }
                 if (showTrace) {
-                    Text(
-                        text = entry.attemptDetails,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extendedColors.mutedText
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = entry.attemptDetails,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = extendedColors.mutedText,
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(8.dp)
+                                .testTag("diagnostic_trace_body_${entry.clipId}")
+                        )
+                    }
                 }
             }
 
-            val canRetry = !entry.clipId.startsWith("local_") && !entry.clipId.startsWith("cut_")
-            if (entry.stage == CacheDownloadStage.FAILED && canRetry) {
-                Button(
-                    onClick = onRepeatDownload,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val report = formatDiagnosticReport(entry)
+                        clipboardManager.setPrimaryClip(
+                            ClipData.newPlainText("Diagnostic Log - ${entry.title}", report)
+                        )
+                        copiedEntry = true
+                    },
                     modifier = Modifier
-                        .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("diagnostics_repeat_${entry.clipId}")
+                        .testTag("diagnostic_copy_${entry.clipId}")
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        imageVector = if (copiedEntry) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy full error and trace log",
+                        modifier = Modifier.size(16.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text("Repeat Download")
+                    Text(if (copiedEntry) "Copied!" else "Copy Log")
                 }
-            } else if (entry.stage == CacheDownloadStage.CACHED_ONLY) {
-                FilledTonalButton(
-                    onClick = onSaveFromCache,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("diagnostics_save_${entry.clipId}")
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Save Offline from Cache")
+
+                val canRetry = !entry.clipId.startsWith("local_") && !entry.clipId.startsWith("cut_")
+                if (entry.stage == CacheDownloadStage.FAILED && canRetry) {
+                    Button(
+                        onClick = onRepeatDownload,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("diagnostics_repeat_${entry.clipId}")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Repeat Download")
+                    }
+                } else if (entry.stage == CacheDownloadStage.CACHED_ONLY) {
+                    FilledTonalButton(
+                        onClick = onSaveFromCache,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("diagnostics_save_${entry.clipId}")
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save Offline from Cache")
+                    }
                 }
             }
         }
