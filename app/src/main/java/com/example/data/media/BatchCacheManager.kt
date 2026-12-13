@@ -1150,43 +1150,50 @@ class BatchCacheManager(
         cookieHeader: String?,
         refererUrl: String? = null
     ) {
-        if (streamUrl.contains("ump=1", ignoreCase = true)) {
-            val tempDir = File(appContext.cacheDir, "ump_prog_${clipId.hashCode()}_${System.nanoTime()}").apply { mkdirs() }
-            try {
-                val rawFile = File(tempDir, "progressive.mp4")
-                downloadTrackFile(
-                    url = streamUrl,
-                    outFile = rawFile,
-                    userAgent = userAgent,
-                    cookieHeader = cookieHeader,
-                    refererUrl = refererUrl,
-                    isAudioTrack = streamUrl.contains("mime=audio", ignoreCase = true),
-                    clipId = clipId,
-                    progressStart = 0,
-                    progressSpan = 92
-                )
-                val simpleCache = AppCache.getInstance(appContext)
-                val cacheWriteSinkFactory = CacheDataSink.Factory()
-                    .setCache(simpleCache)
-                    .setFragmentSize(512L * 1024L)
-                val cacheDataSource = CacheDataSource.Factory()
-                    .setCache(simpleCache)
-                    .setUpstreamDataSourceFactory(FileDataSource.Factory())
-                    .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
-                    .createDataSourceForDownloading()
-                val cacheKey = AppCache.cacheKeyForClip(clipId)
-                val dataSpec = DataSpec.Builder()
-                    .setUri(Uri.fromFile(rawFile))
-                    .setKey(cacheKey)
-                    .build()
-                val totalSize = rawFile.length()
-                val writer = CacheWriter(
-                    cacheDataSource,
-                    dataSpec,
-                    ByteArray(128 * 1024)
-                ) { requestLength, bytesCached, _ ->
-                    val effLen = if (requestLength > 0L) requestLength else totalSize
-                    val pct = (92 + (computeWriterProgressPercent(bytesCached, effLen) * 8) / 100).coerceIn(92, 100)
+        val tempDir = File(appContext.cacheDir, "prog_dl_${clipId.hashCode()}_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val rawFile = File(tempDir, "stream.mp4")
+            downloadTrackFile(
+                url = streamUrl,
+                outFile = rawFile,
+                userAgent = userAgent,
+                cookieHeader = cookieHeader,
+                refererUrl = refererUrl,
+                isAudioTrack = streamUrl.contains("mime=audio", ignoreCase = true),
+                clipId = clipId,
+                progressStart = 0,
+                progressSpan = 100
+            )
+            val simpleCache = AppCache.getInstance(appContext)
+            val cacheWriteSinkFactory = CacheDataSink.Factory()
+                .setCache(simpleCache)
+                .setFragmentSize(512L * 1024L)
+            val cacheDataSource = CacheDataSource.Factory()
+                .setCache(simpleCache)
+                .setUpstreamDataSourceFactory(FileDataSource.Factory())
+                .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
+                .createDataSourceForDownloading()
+            val cacheKey = AppCache.cacheKeyForClip(clipId)
+            val dataSpec = DataSpec.Builder()
+                .setUri(Uri.fromFile(rawFile))
+                .setKey(cacheKey)
+                .build()
+            val totalSize = rawFile.length()
+            var lastEmitAt = 0L
+            var lastPct = -1
+            updateJob(clipId) { it.copy(state = CacheJobState.CACHING) }
+
+            val writer = CacheWriter(
+                cacheDataSource,
+                dataSpec,
+                ByteArray(128 * 1024)
+            ) { requestLength, bytesCached, _ ->
+                val effLen = if (requestLength > 0L) requestLength else totalSize
+                val pct = computeWriterProgressPercent(bytesCached, effLen)
+                val now = System.currentTimeMillis()
+                if (pct != lastPct || (now - lastEmitAt) >= 250L || (effLen > 0L && bytesCached >= effLen)) {
+                    lastPct = pct
+                    lastEmitAt = now
                     updateJob(clipId) {
                         it.copy(
                             state = CacheJobState.CACHING,
@@ -1197,101 +1204,8 @@ class BatchCacheManager(
                     }
                     AppCache.notifyCacheChanged()
                 }
-                activeWriters[clipId] = writer
-                writer.cache()
-            } finally {
-                runCatching { tempDir.deleteRecursively() }
             }
-            return
-        }
-
-        val streamHost = runCatching { Uri.parse(streamUrl).host.orEmpty() }.getOrDefault("")
-        val isYouTubeRelated = streamHost.equals("youtube.com", true) ||
-            streamHost.endsWith(".youtube.com", true) ||
-            streamHost.equals("googlevideo.com", true) ||
-            streamHost.endsWith(".googlevideo.com", true)
-        val isBrowserUa = userAgent.isNullOrBlank() ||
-            userAgent.contains("Mozilla/5.0", ignoreCase = true) ||
-            userAgent.contains("AppleWebKit/", ignoreCase = true)
-        val effectiveOrigin = refererUrl?.let { ref ->
-            runCatching {
-                val u = Uri.parse(ref)
-                if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else null
-            }.getOrNull()
-        } ?: if (userAgent?.contains("Mobile", ignoreCase = true) == true) {
-            "https://m.youtube.com"
-        } else {
-            "https://www.youtube.com"
-        }
-        val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
-            ?: if (isYouTubeRelated && isBrowserUa) feedService.getYouTubeCookieHeader()
-            else if (!isYouTubeRelated) runCatching { CookieManager.getInstance().getCookie(streamUrl) }.getOrNull()?.takeIf { it.isNotBlank() }
-            else null
-
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
-            .apply {
-                if (!userAgent.isNullOrBlank()) {
-                    setUserAgent(userAgent)
-                }
-                val headers = mutableMapOf<String, String>()
-                if (isYouTubeRelated && isBrowserUa) {
-                    headers["Referer"] = refererUrl ?: "$effectiveOrigin/"
-                    headers["Origin"] = effectiveOrigin
-                }
-                if (!effectiveCookie.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
-                    headers["Cookie"] = effectiveCookie
-                }
-                if (headers.isNotEmpty()) {
-                    setDefaultRequestProperties(headers)
-                }
-            }
-
-        val simpleCache = AppCache.getInstance(appContext)
-        val cacheWriteSinkFactory = CacheDataSink.Factory()
-            .setCache(simpleCache)
-            .setFragmentSize(512L * 1024L)
-        val cacheDataSource = CacheDataSource.Factory()
-            .setCache(simpleCache)
-            .setUpstreamDataSourceFactory(httpFactory)
-            .setCacheWriteDataSinkFactory(cacheWriteSinkFactory)
-            .createDataSourceForDownloading()
-
-        val cacheKey = AppCache.cacheKeyForClip(clipId)
-        val dataSpec = DataSpec.Builder()
-            .setUri(streamUrl)
-            .setKey(cacheKey)
-            .build()
-
-        var lastEmitAt = 0L
-        var lastPct = -1
-        updateJob(clipId) { it.copy(state = CacheJobState.CACHING) }
-
-        val writer = CacheWriter(
-            cacheDataSource,
-            dataSpec,
-            ByteArray(128 * 1024)
-        ) { requestLength, bytesCached, _ ->
-            val pct = computeWriterProgressPercent(bytesCached, requestLength)
-            val now = System.currentTimeMillis()
-            if (pct != lastPct || (now - lastEmitAt) >= 250L || (requestLength > 0L && bytesCached >= requestLength)) {
-                lastPct = pct
-                lastEmitAt = now
-                updateJob(clipId) {
-                    it.copy(
-                        state = CacheJobState.CACHING,
-                        progressPercent = pct,
-                        cachedBytes = bytesCached,
-                        totalBytes = requestLength
-                    )
-                }
-                AppCache.notifyCacheChanged()
-            }
-        }
-        activeWriters[clipId] = writer
-        try {
+            activeWriters[clipId] = writer
             writer.cache()
         } catch (err: Throwable) {
             if (err is CancellationException) throw err
@@ -1299,6 +1213,8 @@ class BatchCacheManager(
                 "${err.localizedMessage ?: err::class.java.simpleName} [${summarizeStreamUrlForLog(streamUrl)}]",
                 err
             )
+        } finally {
+            runCatching { tempDir.deleteRecursively() }
         }
     }
 
