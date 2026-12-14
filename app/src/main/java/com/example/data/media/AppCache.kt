@@ -373,6 +373,19 @@ object AppCache {
     private const val KEY_FULL_PREFIX = "full_"
     private const val KEY_CACHED_AT_PREFIX = "ts_"
     private const val KEY_PINNED_PREFIX = "pin_"
+    private const val KEY_LATEST_PLAYER_JS = "latest_pjs"
+    private const val KEY_LATEST_POT = "latest_pot"
+    private const val KEY_LATEST_UA = "latest_ua"
+    private const val KEY_LATEST_COOKIE = "latest_ck"
+
+    @Volatile
+    private var globalLatestPlayerJs: String? = null
+    @Volatile
+    private var globalLatestPoToken: String? = null
+    @Volatile
+    private var globalLatestUserAgent: String? = null
+    @Volatile
+    private var globalLatestCookie: String? = null
 
     private val _cacheUpdates = MutableStateFlow(0L)
     val cacheUpdates: StateFlow<Long> = _cacheUpdates.asStateFlow()
@@ -501,6 +514,14 @@ object AppCache {
                 }
             }
         }
+        globalLatestPlayerJs = prefs.getString(KEY_LATEST_PLAYER_JS, null)?.takeIf { it.isNotBlank() }
+            ?: clipPlayerJsMap.values.lastOrNull { !it.isNullOrBlank() }
+        globalLatestPoToken = prefs.getString(KEY_LATEST_POT, null)?.takeIf { it.isNotBlank() }
+            ?: clipPoTokenMap.values.lastOrNull { !it.isNullOrBlank() }
+        globalLatestUserAgent = prefs.getString(KEY_LATEST_UA, null)?.takeIf { it.isNotBlank() }
+            ?: clipUserAgentMap.values.lastOrNull { !it.isNullOrBlank() }
+        globalLatestCookie = prefs.getString(KEY_LATEST_COOKIE, null)?.takeIf { it.isNotBlank() }
+            ?: clipCookieMap.values.lastOrNull { !it.isNullOrBlank() }
     }
 
     fun getRegisteredStreamUrl(context: Context, clipId: String): String? {
@@ -565,19 +586,69 @@ object AppCache {
         val key = resolveLookupKey(clipId, youtubeVideoId)
         val adaptive = getCapturedAdaptiveStreamPair(context, key, youtubeVideoId)
         val events = clipWebCaptureEventsMap[key]?.let { synchronized(it) { it.toList() } } ?: emptyList()
+        val effPlayerJs = clipPlayerJsMap[key]?.takeIf { it.isNotBlank() } ?: globalLatestPlayerJs
+        val effPoToken = clipPoTokenMap[key]?.takeIf { it.isNotBlank() } ?: globalLatestPoToken
+        val effUserAgent = clipUserAgentMap[key]?.takeIf { it.isNotBlank() } ?: globalLatestUserAgent
+        val effCookie = clipCookieMap[key]?.takeIf { it.isNotBlank() } ?: globalLatestCookie
         return WebCaptureSnapshot(
             clipId = key,
             progressiveUrl = clipUrlMap[key]?.takeIf { it.isNotBlank() },
             progressiveFromWebPlayer = key in clipWebProgressiveSet,
             adaptivePair = adaptive,
             playerResponseJson = clipPlayerResponseJsonMap[key]?.takeIf { it.isNotBlank() },
-            playerJsPath = clipPlayerJsMap[key]?.takeIf { it.isNotBlank() },
-            poToken = clipPoTokenMap[key]?.takeIf { it.isNotBlank() },
-            userAgent = clipUserAgentMap[key]?.takeIf { it.isNotBlank() },
-            cookieHeader = clipCookieMap[key]?.takeIf { it.isNotBlank() },
+            playerJsPath = effPlayerJs,
+            poToken = effPoToken,
+            userAgent = effUserAgent,
+            cookieHeader = effCookie,
             refererUrl = clipRefererMap[key]?.takeIf { it.isNotBlank() },
             captureEvents = events
         )
+    }
+
+    fun registerGlobalPlayerJsPath(context: Context, path: String) {
+        val clean = path.trim().replace("\\/", "/").takeIf { it.isNotBlank() } ?: return
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        if (globalLatestPlayerJs != clean) {
+            globalLatestPlayerJs = clean
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LATEST_PLAYER_JS, clean)
+                .apply()
+        }
+    }
+
+    fun registerGlobalPoToken(context: Context, token: String) {
+        val clean = token.trim().takeIf { it.isNotBlank() } ?: return
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        if (globalLatestPoToken != clean) {
+            globalLatestPoToken = clean
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LATEST_POT, clean)
+                .apply()
+        }
+    }
+
+    fun getLatestPlayerJsPath(context: Context): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return globalLatestPlayerJs
+    }
+
+    fun getLatestPoToken(context: Context): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return globalLatestPoToken
+    }
+
+    fun getLatestUserAgent(context: Context): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return globalLatestUserAgent
+    }
+
+    fun getLatestCookie(context: Context): String? {
+        ensureIndexLoaded(context.applicationContext)
+        return globalLatestCookie
     }
 
     fun hasWebPlayerCapturedStream(
@@ -661,6 +732,27 @@ object AppCache {
                 editor.putString("$KEY_REFERER_PREFIX$k", refererUrl)
                 changed = true
             }
+        }
+        val cleanJs = playerJsPath?.trim()?.replace("\\/", "/")?.takeIf { it.isNotBlank() }
+        if (cleanJs != null && globalLatestPlayerJs != cleanJs) {
+            globalLatestPlayerJs = cleanJs
+            editor.putString(KEY_LATEST_PLAYER_JS, cleanJs)
+            changed = true
+        }
+        if (!poToken.isNullOrBlank() && globalLatestPoToken != poToken) {
+            globalLatestPoToken = poToken
+            editor.putString(KEY_LATEST_POT, poToken)
+            changed = true
+        }
+        if (!userAgent.isNullOrBlank() && globalLatestUserAgent != userAgent) {
+            globalLatestUserAgent = userAgent
+            editor.putString(KEY_LATEST_UA, userAgent)
+            changed = true
+        }
+        if (!cookieHeader.isNullOrBlank() && globalLatestCookie != cookieHeader) {
+            globalLatestCookie = cookieHeader
+            editor.putString(KEY_LATEST_COOKIE, cookieHeader)
+            changed = true
         }
         if (changed) {
             editor.apply()

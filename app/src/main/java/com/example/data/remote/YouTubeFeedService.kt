@@ -86,6 +86,68 @@ class YouTubeFeedService {
     private var lastPlayerJsFetchDiag: String = "not-fetched"
     @Volatile
     private var customMirrorUrl: String? = null
+    @Volatile
+    private var lastDiscoveredPlayerJsPath: String? = null
+    @Volatile
+    private var lastCapturedPoToken: String? = null
+
+    fun setLastDiscoveredPlayerJsPath(path: String?) {
+        val clean = normalizePlayerJsPath(path) ?: return
+        lastDiscoveredPlayerJsPath = clean
+    }
+
+    fun getLastDiscoveredPlayerJsPath(): String? = lastDiscoveredPlayerJsPath
+
+    fun setLastCapturedPoToken(token: String?) {
+        val clean = token?.trim()?.takeIf { it.isNotBlank() } ?: return
+        lastCapturedPoToken = clean
+    }
+
+    fun getLastCapturedPoToken(): String? = lastCapturedPoToken
+
+    fun discoverPlayerJsPathFallback(videoId: String?, cookieHeader: String? = null): String? {
+        lastDiscoveredPlayerJsPath?.let { return it }
+        if (!videoId.isNullOrBlank()) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("https://www.youtube.com/embed/$videoId")
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Referer", "https://www.youtube.com/")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val html = resp.body?.string().orEmpty()
+                        normalizePlayerJsPath(
+                            extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
+                                ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
+                                ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"'\\\\\\s]+\\.js)")
+                        )?.let { path ->
+                            lastDiscoveredPlayerJsPath = path
+                            return path
+                        }
+                    }
+                }
+            }
+        }
+        runCatching {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/iframe_api")
+                .header("User-Agent", DESKTOP_USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val js = resp.body?.string().orEmpty()
+                    normalizePlayerJsPath(
+                        extractFirstGroup(js, "(/s/player/[a-zA-Z0-9_-]+/[^\"'\\\\\\s]+\\.js)")
+                    )?.let { path ->
+                        lastDiscoveredPlayerJsPath = path
+                        return path
+                    }
+                }
+            }
+        }
+        return null
+    }
 
     fun setCustomMirrorUrl(rawUrl: String?) {
         val cleaned = rawUrl?.trim()?.trimEnd('/')?.takeIf {
@@ -1958,7 +2020,10 @@ class YouTubeFeedService {
                     extractFirstGroup(html, "\"jsUrl\"\\s*:\\s*\"([^\"]+)\"")
                         ?: extractFirstGroup(html, "\"PLAYER_JS_URL\"\\s*:\\s*\"([^\"]+)\"")
                         ?: extractFirstGroup(html, "(/s/player/[a-zA-Z0-9_-]+/[^\"'\\\\\\s]+\\.js)")
+                        ?: extractFirstGroup(html, "(?:https?:)?//[a-zA-Z0-9_.-]*youtube\\.com(/s/player/[^\"'\\\\\\s]+\\.js)")
+                        ?: extractFirstGroup(html, "<script[^>]+src=[\"']([^\"']*/s/player/[^\"']+\\.js)[\"']")
                 )
+                playerJsPath?.let { lastDiscoveredPlayerJsPath = it }
                 val playerJsonStr = extractBalancedJsonAfter(
                     html,
                     listOf("var ytInitialPlayerResponse = ", "window[\"ytInitialPlayerResponse\"] = ")
@@ -2686,6 +2751,13 @@ class YouTubeFeedService {
                 url.contains("otf=1", ignoreCase = true)
             ) continue
 
+            val isAndroidClient = sourceLabel.contains("ANDROID", ignoreCase = true)
+            val hasPot = !url.contains(".m3u8", ignoreCase = true) && !extractPoTokenFromUrl(url).isNullOrBlank()
+            if (isAndroidClient && !hasPot && mime.startsWith("video/")) {
+                // Unauthenticated ANDROID video tracks cannot download beyond 2,097,152 bytes (HTTP 403)
+                continue
+            }
+
             when {
                 mime.startsWith("video/mp4") -> {
                     val height = fmt.optInt("height", 0)
@@ -2718,7 +2790,8 @@ class YouTubeFeedService {
 
         traceOut?.add(
             "$sourceLabel scan: mp4V=${mp4Videos.size}, mp4A=${mp4Audios.size}, " +
-                "webmV=${webmVideos.size}, webmA=${webmAudios.size}, unresolvedCipher=$cipherFailCount"
+                "webmV=${webmVideos.size}, webmA=${webmAudios.size}, unresolvedCipher=$cipherFailCount" +
+                if (sourceLabel.contains("ANDROID", ignoreCase = true) && poToken.isNullOrBlank()) " (video tracks excluded without PO token)" else ""
         )
 
         // First try matching MP4 H.264/MP4 + M4A pair
@@ -3468,7 +3541,7 @@ class YouTubeFeedService {
     }
 
     private fun resolveFormatUrl(fmt: JSONObject, playerJsPath: String?): String? {
-        val normPath = normalizePlayerJsPath(playerJsPath)
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath
         val direct = fmt.optString("url").trim()
         if (direct.startsWith("http")) {
             return maybeTransformNParam(direct, normPath)
@@ -3499,7 +3572,7 @@ class YouTubeFeedService {
     }
 
     private fun preWarmPlayerJsForJson(json: JSONObject, playerJsPath: String?): String? {
-        val normPath = normalizePlayerJsPath(playerJsPath) ?: return "JsCipher: no playerJsPath"
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath ?: return "JsCipher: no playerJsPath"
         val rawJs = fetchPlayerJsCode(normPath)
             ?: return "JsCipher[${normPath.takeLast(28)}]: $lastPlayerJsFetchDiag"
         val engineAvail = JsCipherEngine.isAvailable()
@@ -3537,7 +3610,7 @@ class YouTubeFeedService {
     }
 
     private fun preWarmAdaptiveSignatures(adaptive: JSONArray, playerJsPath: String?) {
-        val normPath = normalizePlayerJsPath(playerJsPath) ?: return
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath ?: return
         if (!JsCipherEngine.isAvailable()) return
         val rawJs = fetchPlayerJsCode(normPath) ?: return
         val sList = mutableListOf<String>()
@@ -3554,7 +3627,7 @@ class YouTubeFeedService {
     }
 
     private fun maybeTransformNParam(streamUrl: String, playerJsPath: String?): String {
-        val path = normalizePlayerJsPath(playerJsPath) ?: return streamUrl
+        val path = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath ?: return streamUrl
         if (!JsCipherEngine.isAvailable()) return streamUrl
         val nMatcher = Pattern.compile("""([?&]n=)([^&]+)""").matcher(streamUrl)
         if (!nMatcher.find()) return streamUrl

@@ -70,6 +70,21 @@ object JsCipherEngine {
 
     fun isAvailable(): Boolean = hostAttached.get() && webViewRef.get() != null
 
+    fun ensureInitialized(context: android.content.Context): Boolean {
+        if (hostAttached.get() && webViewRef.get() != null) return true
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return createAndAttachWebView(context.applicationContext) != null
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        mainHandler.post {
+            ok = createAndAttachWebView(context.applicationContext) != null
+            latch.countDown()
+        }
+        runCatching { latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        return ok || (hostAttached.get() && webViewRef.get() != null)
+    }
+
     fun getDiagnosticStatus(): String =
         if (lastRuntimeDiag.isBlank()) lastDiagStatus else "$lastDiagStatus, $lastRuntimeDiag"
 
