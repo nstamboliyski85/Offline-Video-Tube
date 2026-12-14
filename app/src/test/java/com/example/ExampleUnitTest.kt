@@ -1629,5 +1629,45 @@ class ExampleUnitTest {
         assertTrue(instrumented.jsCode.contains("Fz^10"))
         assertTrue(instrumented.jsCode.contains("TM^12"))
     }
-}
 
+    @Test
+    fun jsCipherEngine_prioritizesOuterVmNWrapperOverInnerNewDateHelper() {
+        val vmPlayerJs = """
+            (function(g) {
+                g.d='unused0}split}}join}1970-01-01T09:30:52.000+09:30}1969-12-31T18:16:31.000-05:45}Uag6PIe4_fallback_}'.split("}");
+                g.pp=function(a,b,c,e){
+                    var f=b^a;
+                    var d=new Date(g.d[f^14]);
+                    var d2=new Date(g.d[f^15]);
+                    return [];
+                };
+                g.qp=function(a,b,c,e){
+                    var f=b^a,h;
+                    if(a-2<<1>=a&&(a-9|24)<a)a:{
+                        var k=c[g.d[f^11]](g.d[f^8]);
+                        var l=[k,null];
+                        try{l=g.pp(2,f^10,l)}catch(m){h=g.d[f^12]+c;break a}
+                        h=k[g.d[3]](g.d[f^8]);
+                    }
+                    return h;
+                };
+            })(_yt_player);
+        """.trimIndent()
+        // Checkmates:
+        // In g.qp: splitIdx=1, emptyIdx=2. 11^1=10, 8^2=10 => xor=10!
+        // Inner g.pp: dateIdx 4/5 xor 14/15 => xor=10 (must come AFTER g.qp!).
+        val tables = com.example.data.remote.JsCipherEngine.extractStringTables(vmPlayerJs)
+        val nCands = com.example.data.remote.JsCipherEngine.findNCandidates(vmPlayerJs, tables)
+        assertTrue("Expected g.qp^10 first before inner g.pp: $nCands", nCands.firstOrNull()?.contains("var __fn=g.qp,__x=10,") == true)
+    }
+
+    @Test
+    fun youTubeFeedService_excludesIosAndAndroidAdaptiveVideoWithoutPoToken() {
+        val service = com.example.data.remote.YouTubeFeedService()
+        assertTrue(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (IOS)", "video/mp4; codecs=\"avc1.4d401f\"", hasPoToken = false))
+        assertTrue(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (ANDROID)", "video/webm; codecs=\"vp9\"", hasPoToken = false))
+        assertFalse(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (IOS)", "audio/mp4; codecs=\"mp4a.40.2\"", hasPoToken = false))
+        assertFalse(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (IOS)", "video/mp4; codecs=\"avc1.4d401f\"", hasPoToken = true))
+        assertFalse(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (WEB)", "video/mp4; codecs=\"avc1.4d401f\"", hasPoToken = false))
+    }
+}

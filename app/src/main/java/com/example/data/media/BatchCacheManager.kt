@@ -18,6 +18,7 @@ import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.JsCipherEngine
 import com.example.data.remote.UmpDemuxer
 import com.example.data.remote.WebViewStreamExtractor
 import com.example.data.remote.YouTubeFeedService
@@ -760,9 +761,15 @@ class BatchCacheManager(
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
+            JsCipherEngine.ensureInitialized(appContext)
+            AppCache.getLatestPlayerJsPath(appContext)?.let { feedService.setLastDiscoveredPlayerJsPath(it) }
+            AppCache.getLatestPoToken(appContext)?.let { feedService.setLastCapturedPoToken(it) }
+
             val preTrace = mutableListOf<String>()
             if (!skipRegisteredWebCapture) {
                 val webCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
+                webCapture.playerJsPath?.let { feedService.setLastDiscoveredPlayerJsPath(it) }
+                webCapture.poToken?.let { feedService.setLastCapturedPoToken(it) }
                 if (webCapture.hasAnyCapture) {
                     when (val webRes = feedService.resolveFromWebViewCapture(webCapture, preferAudioOnly = false)) {
                         is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
@@ -803,7 +810,11 @@ class BatchCacheManager(
                 }
             }
 
-            when (val res = feedService.resolveProgressiveStreamForCache(videoId, preferAudioOnly = false)) {
+            val res = feedService.resolveProgressiveStreamForCache(videoId, preferAudioOnly = false)
+            feedService.getLastDiscoveredPlayerJsPath()?.let { discoveredPath ->
+                AppCache.registerGlobalPlayerJsPath(appContext, discoveredPath)
+            }
+            when (res) {
                 is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
                     return ResolvedCacheStream(
                         url = res.url,

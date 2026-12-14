@@ -2716,6 +2716,16 @@ class YouTubeFeedService {
         )
     }
 
+    internal fun shouldExcludeMobileAdaptiveVideoWithoutPot(
+        sourceLabel: String,
+        mimeType: String,
+        hasPoToken: Boolean
+    ): Boolean {
+        val isMobileClient = sourceLabel.contains("ANDROID", ignoreCase = true) ||
+            sourceLabel.contains("IOS", ignoreCase = true)
+        return isMobileClient && !hasPoToken && mimeType.lowercase().startsWith("video/")
+    }
+
     private fun extractAdaptivePairFromPlayerJson(
         json: JSONObject,
         userAgent: String,
@@ -2728,7 +2738,12 @@ class YouTubeFeedService {
     ): CacheStreamResolutionResult.AdaptivePair? {
         val streamingData = json.optJSONObject("streamingData") ?: return null
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
-        preWarmAdaptiveSignatures(adaptive, playerJsPath)
+        val effPlayerJsPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath
+        val effPoToken = poToken?.takeIf { it.isNotBlank() } ?: lastCapturedPoToken
+        val preWarmDiag = preWarmAdaptiveSignatures(adaptive, effPlayerJsPath)
+        if (preWarmDiag != null && traceOut != null && traceOut.none { it.startsWith("JsCipher") }) {
+            traceOut.add(preWarmDiag)
+        }
 
         val mp4Videos = mutableListOf<Pair<Int, String>>()
         val webmVideos = mutableListOf<Pair<Int, String>>()
@@ -2736,25 +2751,27 @@ class YouTubeFeedService {
         val webmAudios = mutableListOf<Pair<Int, String>>()
         var cipherFailCount = 0
 
+        val isMobileClient = sourceLabel.contains("ANDROID", ignoreCase = true) ||
+            sourceLabel.contains("IOS", ignoreCase = true)
+
         for (i in 0 until adaptive.length()) {
             val fmt = adaptive.optJSONObject(i) ?: continue
             val mime = fmt.optString("mimeType").lowercase()
             if (mime.isBlank()) continue
-            val rawUrl = resolveFormatUrl(fmt, playerJsPath)
+            val rawUrl = resolveFormatUrl(fmt, effPlayerJsPath)
             if (rawUrl == null) {
                 cipherFailCount++
                 continue
             }
-            val url = appendPoTokenIfMissing(rawUrl, poToken)
+            val url = appendPoTokenIfMissing(rawUrl, effPoToken)
             if (url.contains(".m3u8", ignoreCase = true) ||
                 url.contains("source=yt_otf", ignoreCase = true) ||
                 url.contains("otf=1", ignoreCase = true)
             ) continue
 
-            val isAndroidClient = sourceLabel.contains("ANDROID", ignoreCase = true)
             val hasPot = !url.contains(".m3u8", ignoreCase = true) && !extractPoTokenFromUrl(url).isNullOrBlank()
-            if (isAndroidClient && !hasPot && mime.startsWith("video/")) {
-                // Unauthenticated ANDROID video tracks cannot download beyond 2,097,152 bytes (HTTP 403)
+            if (shouldExcludeMobileAdaptiveVideoWithoutPot(sourceLabel, mime, hasPot)) {
+                // Unauthenticated ANDROID/IOS video tracks fail with HTTP 403 at/beyond 2,097,152 bytes
                 continue
             }
 
@@ -2791,7 +2808,7 @@ class YouTubeFeedService {
         traceOut?.add(
             "$sourceLabel scan: mp4V=${mp4Videos.size}, mp4A=${mp4Audios.size}, " +
                 "webmV=${webmVideos.size}, webmA=${webmAudios.size}, unresolvedCipher=$cipherFailCount" +
-                if (sourceLabel.contains("ANDROID", ignoreCase = true) && poToken.isNullOrBlank()) " (video tracks excluded without PO token)" else ""
+                if (isMobileClient && effPoToken.isNullOrBlank()) " (video tracks excluded without PO token)" else ""
         )
 
         // First try matching MP4 H.264/MP4 + M4A pair
@@ -3048,7 +3065,15 @@ class YouTubeFeedService {
         }
 
         // 2. Watch page HTML + Web/Embedded InnerTube clients with signature deciphering (progressive only)
-        val watchContext = fetchWatchPageContext(videoId, cookieHeader)
+        val rawWatchContext = fetchWatchPageContext(videoId, cookieHeader)
+        val effectivePlayerJsPath = rawWatchContext?.playerJsPath
+            ?: lastDiscoveredPlayerJsPath
+            ?: discoverPlayerJsPathFallback(videoId, cookieHeader)
+        val effectivePoToken = lastCapturedPoToken
+        val watchContext = rawWatchContext?.let {
+            if (it.playerJsPath == null && effectivePlayerJsPath != null) it.copy(playerJsPath = effectivePlayerJsPath) else it
+        } ?: effectivePlayerJsPath?.let { WatchPageContext(playerJsPath = it) }
+
         for (client in otherClients) {
             val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
                 buildSapisidAuthHeader(cookieHeader, client.origin)
@@ -3099,7 +3124,7 @@ class YouTubeFeedService {
                 preferAudioOnly = preferAudioOnly,
                 allowHls = false,
                 userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
-                playerJsPath = watchContext.playerJsPath,
+                playerJsPath = effectivePlayerJsPath,
                 cookieHeader = cookieHeader
             )
             if (htmlRes is PlaybackResolutionResult.Stream && !htmlRes.isHls && !htmlRes.url.contains(".m3u8", true) &&
@@ -3168,9 +3193,10 @@ class YouTubeFeedService {
                 extractAdaptivePairFromPlayerJson(
                     json = playerJson,
                     userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
-                    playerJsPath = watchContext.playerJsPath,
+                    playerJsPath = effectivePlayerJsPath,
                     cookieHeader = cookieHeader,
                     sourceLabel = "Watch HTML Adaptive Pair",
+                    poToken = effectivePoToken,
                     traceOut = trace
                 )?.let { pair ->
                     return@withContext pair.copy(attemptTrace = trace)
@@ -3192,9 +3218,10 @@ class YouTubeFeedService {
                 extractAdaptivePairFromPlayerJson(
                     json = rawJson,
                     userAgent = client.userAgent,
-                    playerJsPath = watchContext?.playerJsPath,
+                    playerJsPath = effectivePlayerJsPath,
                     cookieHeader = effectiveCookie,
                     sourceLabel = "InnerTube Adaptive (${client.clientName})",
+                    poToken = effectivePoToken,
                     traceOut = trace
                 )?.let { pair ->
                     return@withContext pair.copy(attemptTrace = trace)
@@ -3609,10 +3636,15 @@ class YouTubeFeedService {
             "engine={${JsCipherEngine.getDiagnosticStatus()}}$sampleNDiag, regexOps=$regexOpsCount"
     }
 
-    private fun preWarmAdaptiveSignatures(adaptive: JSONArray, playerJsPath: String?) {
-        val normPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath ?: return
-        if (!JsCipherEngine.isAvailable()) return
-        val rawJs = fetchPlayerJsCode(normPath) ?: return
+    private fun preWarmAdaptiveSignatures(adaptive: JSONArray, playerJsPath: String?): String? {
+        val normPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath
+            ?: return "JsCipher: no playerJsPath for adaptive"
+        val rawJs = fetchPlayerJsCode(normPath)
+            ?: return "JsCipher[${normPath.takeLast(28)}]: fetch=$lastPlayerJsFetchDiag"
+        val avail = JsCipherEngine.isAvailable()
+        if (!avail) {
+            return "JsCipher[${normPath.takeLast(28)}]: fetch=$lastPlayerJsFetchDiag, avail=false(${JsCipherEngine.getDiagnosticStatus()})"
+        }
         val sList = mutableListOf<String>()
         for (i in 0 until adaptive.length()) {
             val fmt = adaptive.optJSONObject(i) ?: continue
@@ -3621,9 +3653,11 @@ class YouTubeFeedService {
                 parseQueryParams(cipherRaw)["s"]?.let { sList += it }
             }
         }
-        if (sList.isNotEmpty()) {
+        val engineOk = JsCipherEngine.ensureLoaded(normPath, rawJs)
+        if (engineOk && sList.isNotEmpty()) {
             JsCipherEngine.decipherBatch(normPath, rawJs, sList)
         }
+        return "JsCipher[${normPath.takeLast(28)}]: fetch=$lastPlayerJsFetchDiag, avail=true, engine={${JsCipherEngine.getDiagnosticStatus()}}"
     }
 
     private fun maybeTransformNParam(streamUrl: String, playerJsPath: String?): String {

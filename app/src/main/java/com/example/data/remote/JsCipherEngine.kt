@@ -113,6 +113,9 @@ object JsCipherEngine {
                             return WebResourceResponse(
                                 "application/javascript",
                                 "utf-8",
+                                200,
+                                "OK",
+                                mapOf("Access-Control-Allow-Origin" to "*"),
                                 ByteArrayInputStream(pendingScriptBytes)
                             )
                         }
@@ -834,7 +837,47 @@ object JsCipherEngine {
         val tier3 = LinkedHashSet<String>() // Enclosing functions around `enhanced_except_` (direct or string table)
         val tier4 = LinkedHashSet<String>() // Window around `alr` & structural `catch(e){return ... + a}` fallback
 
-        // 0. Modern es6-tcl `new Date(g.d[v^NUM])` ISO 1969/1970 timestamp table lookup
+        // 0a. Modern es6-tcl outer VM n-challenge dispatcher:
+        // e.g. `var k=c[g.d[f^6733]](g.d[f^7020]); ... try{l=g.pp(2,f^4569,l)}catch(m){h=g.d[f^4679]+c;break a}`
+        val vmCatchPat = Pattern.compile(
+            """catch\s*\(\s*[a-zA-Z0-9_$]+\s*\)\s*\{\s*[a-zA-Z0-9_$]+\s*=\s*([a-zA-Z0-9_$.]+)\[\s*[a-zA-Z0-9_$]+\s*\^\s*\d+\s*\]\s*\+\s*[a-zA-Z0-9_$]+\s*;\s*break\b"""
+        )
+        val vmCatchM = vmCatchPat.matcher(jsCode)
+        while (vmCatchM.find() && tier0.size < 8) {
+            val tblName = vmCatchM.group(1)?.trim() ?: continue
+            val tbl = tables.firstOrNull { it.varName == tblName } ?: continue
+            val splitIdx = tbl.entries.indexOf("split")
+            val emptyIdx = tbl.entries.indexOf("")
+            if (splitIdx < 0 || emptyIdx < 0) continue
+
+            val lookbackStart = (vmCatchM.start() - 4200).coerceAtLeast(0)
+            val slice = jsCode.substring(lookbackStart, vmCatchM.start())
+            val qTbl = Pattern.quote(tblName)
+            val splitXorM = Pattern.compile(
+                """\[\s*$qTbl\[\s*([a-zA-Z0-9_$]+)\s*\^\s*(\d+)\s*\]\s*\]\(\s*$qTbl\[\s*\1\s*\^\s*(\d+)\s*\]\s*\)"""
+            ).matcher(slice)
+            var matchedXor: Int? = null
+            var matchedPosInSlice = -1
+            while (splitXorM.find()) {
+                val n1 = splitXorM.group(2)?.toIntOrNull() ?: continue
+                val n2 = splitXorM.group(3)?.toIntOrNull() ?: continue
+                val candidateXor = splitIdx xor n1
+                if (candidateXor == (emptyIdx xor n2)) {
+                    matchedXor = candidateXor
+                    matchedPosInSlice = splitXorM.start()
+                    break
+                }
+            }
+            if (matchedXor != null) {
+                val markerPos = lookbackStart + matchedPosInSlice
+                val fnName = findEnclosingDispatcherFnBefore(jsCode, markerPos)
+                if (fnName != null) {
+                    tier0 += buildNXorProbeExpr(fnName, matchedXor)
+                }
+            }
+        }
+
+        // 0b. Modern es6-tcl `new Date(g.d[v^NUM])` ISO 1969/1970 timestamp table lookup
         val isoDateRegex = Regex("""^(?:1969|1970)-\d\d-\d\dT""")
         for (tbl in tables) {
             val dateIndices = tbl.entries.mapIndexedNotNull { idx, entry ->
@@ -1226,7 +1269,7 @@ object JsCipherEngine {
                 }
             }
 
-            val loaded = runCatching { latch.await(5000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            val loaded = runCatching { latch.await(12_000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             pendingScriptBytes = ByteArray(0)
             if (!loaded) {
                 lastDiagStatus = "page load timeout (sigCands=${instrumented.sigCandidateCount}, nCands=${instrumented.nCandidateCount})"
@@ -1236,7 +1279,7 @@ object JsCipherEngine {
             val statusRaw = evalJsLocked(
                 wv,
                 """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
-                timeoutMs = 1500L
+                timeoutMs = 3000L
             )
             val statusJson = statusRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
             hasSigFn = statusJson?.optBoolean("sig", false) == true
@@ -1273,7 +1316,7 @@ object JsCipherEngine {
             val result = evalJsLocked(
                 wv,
                 "(function(){try{return window.__ytSigFn ? String(window.__ytSigFn(${JSONObject.quote(signature)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
-                timeoutMs = 1500L
+                timeoutMs = 3500L
             )
             if (result != null && result.startsWith("ERR:")) {
                 lastRuntimeDiag = "sigCallErr=${result.removePrefix("ERR:")}"
@@ -1317,7 +1360,7 @@ object JsCipherEngine {
             val resultJson = evalJsLocked(
                 wv,
                 "(function(list){try{if(!window.__ytSigFn)return null;var r=[],err=null;for(var i=0;i<list.length;i++){try{var v=window.__ytSigFn(list[i]);r.push((v===null||v===undefined)?null:String(v));}catch(e){err=String(e);r.push(null);}}return JSON.stringify({r:r,err:err});}catch(e){return JSON.stringify({r:[],err:String(e)});}})($arrJson)",
-                timeoutMs = 2000L
+                timeoutMs = 4000L
             )
             if (resultJson == null) {
                 lastRuntimeDiag = "batchEval=timeout"
@@ -1356,7 +1399,7 @@ object JsCipherEngine {
             val result = evalJsLocked(
                 wv,
                 "(function(){try{return window.__ytNFn ? String(window.__ytNFn(${JSONObject.quote(nValue)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
-                timeoutMs = 2000L
+                timeoutMs = 3500L
             )
             if (result != null && result.startsWith("ERR:")) {
                 lastRuntimeDiag = (if (lastRuntimeDiag.isBlank()) "" else "$lastRuntimeDiag, ") + "nErr=${result.removePrefix("ERR:")}"
