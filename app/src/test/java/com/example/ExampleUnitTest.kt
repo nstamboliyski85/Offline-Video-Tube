@@ -1571,4 +1571,63 @@ class ExampleUnitTest {
         val iifeEndPos = instrumented.jsCode.lastIndexOf("})(this._yt_player || {})")
         assertTrue("Exports must be inside (this._yt_player || {}) IIFE", exportPos in 1 until iifeEndPos)
     }
+
+    @Test
+    fun jsCipherEngine_handlesDottedTableXorDispatchersAndBracketCallables() {
+        val validXorJs = """
+            (function(g) {
+                g.d='unused0}split}}reverse}splice}join}length}1970-01-01T09:30:52.000+09:30}1969-12-31T18:16:31.000-05:45'.split("}");
+                var jX = {
+                    lL: function(a, b) { var c = a[0]; a[0] = a[b % a[g.d[6]]]; a[b % a[g.d[6]]] = c; },
+                    Gt: function(a, b) { a[g.d[4]](0, b); },
+                    PU: function(a) { a[g.d[3]](); }
+                };
+                var x = new qG([Lk(decodeURIComponent(a))]);
+                Fz = function(a, b, c) {
+                    var e = b ^ a;
+                    if (a - 7 >= 9 && a - 6 < 25) {
+                        let h = c[g.d[e ^ 11]](g.d[e ^ 8]);
+                        jX[g.d[e ^ 10]](h, 1);
+                        var f = h[g.d[e ^ 15]](g.d[e ^ 8]);
+                    }
+                    return f;
+                };
+                TM = function(a, b, c) {
+                    var e = b ^ a;
+                    if (a << 1 < 31 && a + 9 >= 14) {
+                        var t1 = new Date(g.d[e ^ 11]);
+                        var t2 = new Date(g.d[e ^ 4]);
+                        return c.split("").reverse().join("");
+                    }
+                };
+            })(_yt_player);
+        """.trimIndent()
+        // Check:
+        // Fz xor=10: 10^11=1 ("split"), 10^8=2 (""), 10^15=5 ("join")!
+        // TM xor=12: 12^11=7 ("1970-..."), 12^4=8 ("1969-...")!
+
+        val tables = com.example.data.remote.JsCipherEngine.extractStringTables(validXorJs)
+        assertTrue("Expected g.d table to be extracted: $tables", tables.any { it.varName == "g.d" })
+
+        val sigCands = com.example.data.remote.JsCipherEngine.findSigCandidates(validXorJs, tables)
+        assertFalse("Must never emit malformed [Lk candidate: $sigCands", sigCands.any { it.contains("[Lk") })
+        assertTrue("Expected Lk without leading [ in sigCands: $sigCands", sigCands.contains("Lk"))
+        assertTrue(
+            "Expected Fz XOR probe with xor=10 in sigCands: $sigCands",
+            sigCands.any { it.contains("var __fn=Fz,__x=10,") }
+        )
+
+        val nCands = com.example.data.remote.JsCipherEngine.findNCandidates(validXorJs, tables)
+        assertTrue(
+            "Expected TM XOR probe with xor=12 in nCands: $nCands",
+            nCands.any { it.contains("var __fn=TM,__x=12,") }
+        )
+
+        val instrumented = com.example.data.remote.JsCipherEngine.instrumentPlayerJs(validXorJs)
+        assertTrue(instrumented.iifeInjected)
+        assertFalse(instrumented.jsCode.contains("return [Lk;"))
+        assertTrue(instrumented.jsCode.contains("Fz^10"))
+        assertTrue(instrumented.jsCode.contains("TM^12"))
+    }
 }
+

@@ -3097,7 +3097,8 @@ class YouTubeFeedService {
                     userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
                     playerJsPath = watchContext.playerJsPath,
                     cookieHeader = cookieHeader,
-                    sourceLabel = "Watch HTML Adaptive Pair"
+                    sourceLabel = "Watch HTML Adaptive Pair",
+                    traceOut = trace
                 )?.let { pair ->
                     return@withContext pair.copy(attemptTrace = trace)
                 }
@@ -3120,7 +3121,8 @@ class YouTubeFeedService {
                     userAgent = client.userAgent,
                     playerJsPath = watchContext?.playerJsPath,
                     cookieHeader = effectiveCookie,
-                    sourceLabel = "InnerTube Adaptive (${client.clientName})"
+                    sourceLabel = "InnerTube Adaptive (${client.clientName})",
+                    traceOut = trace
                 )?.let { pair ->
                     return@withContext pair.copy(attemptTrace = trace)
                 }
