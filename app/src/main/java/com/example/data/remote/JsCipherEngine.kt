@@ -40,6 +40,7 @@ internal data class InstrumentedPlayerJs(
 object JsCipherEngine {
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private val engineLock = ReentrantLock()
+    private val appContextRef = AtomicReference<android.content.Context?>(null)
     private val webViewRef = AtomicReference<WebView?>(null)
     private val hostAttached = AtomicBoolean(false)
     private val loadGeneration = AtomicLong(0L)
@@ -65,37 +66,48 @@ object JsCipherEngine {
     @Volatile
     private var lastRuntimeDiag: String = ""
 
+    @Volatile
+    private var lastNRuntimeDiag: String = ""
+
     private val solvedSigCache = ConcurrentHashMap<String, String>()
     private val solvedNCache = ConcurrentHashMap<String, String>()
 
     fun isAvailable(): Boolean = hostAttached.get() && webViewRef.get() != null
 
     fun ensureInitialized(context: android.content.Context): Boolean {
+        val appCtx = context.applicationContext
+        appContextRef.set(appCtx)
         if (hostAttached.get() && webViewRef.get() != null) return true
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            return createAndAttachWebView(context.applicationContext) != null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return createAndAttachWebView(appCtx) != null
         }
-        val latch = java.util.concurrent.CountDownLatch(1)
+        val latch = CountDownLatch(1)
         var ok = false
         mainHandler.post {
-            ok = createAndAttachWebView(context.applicationContext) != null
+            ok = createAndAttachWebView(appCtx) != null
             latch.countDown()
         }
-        runCatching { latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        runCatching { latch.await(2500L, TimeUnit.MILLISECONDS) }
         return ok || (hostAttached.get() && webViewRef.get() != null)
     }
 
-    fun getDiagnosticStatus(): String =
-        if (lastRuntimeDiag.isBlank()) lastDiagStatus else "$lastDiagStatus, $lastRuntimeDiag"
+    fun getDiagnosticStatus(): String = buildList {
+        add(lastDiagStatus)
+        if (lastRuntimeDiag.isNotBlank()) add(lastRuntimeDiag)
+        if (lastNRuntimeDiag.isNotBlank()) add(lastNRuntimeDiag)
+    }.joinToString(", ")
 
     @SuppressLint("SetJavaScriptEnabled")
     fun createAndAttachWebView(context: android.content.Context): WebView? {
+        val appCtx = context.applicationContext
+        appContextRef.set(appCtx)
         return runCatching {
             WebView(context).apply {
                 layoutParams = ViewGroup.LayoutParams(1, 1)
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    @Suppress("DEPRECATION")
                     databaseEnabled = false
                     loadsImagesAutomatically = false
                     blockNetworkImage = true
@@ -133,10 +145,48 @@ object JsCipherEngine {
                         super.onPageFinished(view, url)
                         pendingPageLatch?.countDown()
                     }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: android.webkit.RenderProcessGoneDetail?
+                    ): Boolean {
+                        val crashTag = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && detail != null) {
+                            "crash=${detail.didCrash()}"
+                        } else {
+                            "gone"
+                        }
+                        lastDiagStatus = "renderProcessGone($crashTag)"
+                        val current = webViewRef.get()
+                        if (view == null || current === view) {
+                            webViewRef.set(null)
+                            hostAttached.set(false)
+                            loadedPlayerJsPath = null
+                            hasSigFn = false
+                            hasNFn = false
+                            lastRuntimeDiag = ""
+                            lastNRuntimeDiag = ""
+                            pendingPageLatch?.countDown()
+                        }
+                        runCatching {
+                            view?.stopLoading()
+                            (view?.parent as? ViewGroup)?.removeView(view)
+                            view?.removeAllViews()
+                            view?.destroy()
+                        }
+                        return true
+                    }
                 }
+                loadedPlayerJsPath = null
+                hasSigFn = false
+                hasNFn = false
+                lastRuntimeDiag = ""
+                lastNRuntimeDiag = ""
+                lastDiagStatus = "webview_ready"
                 webViewRef.set(this)
                 hostAttached.set(true)
             }
+        }.onFailure { err ->
+            lastDiagStatus = "webview_init_err=${err::class.java.simpleName}"
         }.getOrNull()
     }
 
@@ -149,6 +199,8 @@ object JsCipherEngine {
             hasSigFn = false
             hasNFn = false
             lastRuntimeDiag = ""
+            lastNRuntimeDiag = ""
+            lastDiagStatus = "detached"
             pendingPageLatch?.countDown()
         }
         runCatching {
@@ -1103,7 +1155,7 @@ object JsCipherEngine {
                 append("var __ts=\"A1b2C3d4E5f6G7h8I9j0K_L-M.N1O2P3Q4R5S6T7U8V9W0X_Y-Z.a1b2c3d4e5f6g7h8i9j0k_l-m.n1o\";")
                 append("var __c=[$thunks];")
                 append("var __n=[$names];")
-                append("var __fb=null,__fbn=null;")
+                append("var __fb=null,__fbn=null,__fe=null;")
                 append("for(var __i=0;__i<__c.length;__i++){try{")
                 append("var __f=__c[__i]();if(typeof __f!=='function')continue;")
                 append("var __o=__f(__ts);")
@@ -1112,8 +1164,9 @@ object JsCipherEngine {
                 append("var __ok=true;for(var __k=0;__k<__o.length;__k++){if(__ts.indexOf(__o.charAt(__k))===-1){__ok=false;break;}}")
                 append("if(__ok){window.__ytSigFn=__f;window.__ytSigExprUsed=__n[__i];return;}")
                 append("}")
-                append("}catch(__e){}}")
+                append("}catch(__e){if(!__fe)__fe=__n[__i]+':'+String(__e);}}")
                 append("if(__fb){window.__ytSigFn=__fb;window.__ytSigExprUsed=__fbn+'(unverified)';}")
+                append("else if(__fe){window.__ytSigFail=__fe;}")
                 append("})();}catch(__ovt_e1){window.__ytExportErr=(window.__ytExportErr?window.__ytExportErr+';':'')+String(__ovt_e1);}")
             }
             if (nCandidates.isNotEmpty()) {
@@ -1123,7 +1176,7 @@ object JsCipherEngine {
                 append("var __tn=\"aBcDeFgHiJkLmNoP\";")
                 append("var __c=[$thunks];")
                 append("var __n=[$names];")
-                append("var __fb=null,__fbn=null;")
+                append("var __fb=null,__fbn=null,__fe=null;")
                 append("for(var __i=0;__i<__c.length;__i++){try{")
                 append("var __f=__c[__i]();if(typeof __f!=='function')continue;")
                 append("var __o=__f(__tn);")
@@ -1132,8 +1185,9 @@ object JsCipherEngine {
                 append("if(typeof __o==='string'&&__o.length>=6&&__o.length<=48&&__o!==__tn&&!__isFbErr&&/^[A-Za-z0-9_.-]+$/.test(__o)){")
                 append("window.__ytNFn=__f;window.__ytNExprUsed=__n[__i];return;")
                 append("}")
-                append("}catch(__e){}}")
+                append("}catch(__e){if(!__fe)__fe=__n[__i]+':'+String(__e);}}")
                 append("if(__fb){window.__ytNFn=__fb;window.__ytNExprUsed=__fbn+'(unverified)';}")
+                append("else if(__fe){window.__ytNFail=__fe;}")
                 append("})();}catch(__ovt_e2){window.__ytExportErr=(window.__ytExportErr?window.__ytExportErr+';':'')+String(__ovt_e2);}")
             }
         }
@@ -1175,25 +1229,30 @@ object JsCipherEngine {
         )
     }
 
+    private fun resolveActiveWebView(): WebView? {
+        webViewRef.get()?.takeIf { hostAttached.get() }?.let { return it }
+        val ctx = appContextRef.get() ?: return null
+        ensureInitialized(ctx)
+        return webViewRef.get()?.takeIf { hostAttached.get() }
+    }
+
     fun ensureLoaded(playerJsPath: String, rawJsCode: String): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             lastDiagStatus = "skipped (called on main thread)"
             return false
         }
-        val wv = webViewRef.get() ?: run {
-            lastDiagStatus = "unavailable (webViewRef=null)"
-            return false
-        }
-        if (!hostAttached.get()) {
-            lastDiagStatus = "unavailable (hostAttached=false)"
+        val wv = resolveActiveWebView() ?: run {
+            lastDiagStatus = "unavailable (webViewRef=${webViewRef.get() != null}, hostAttached=${hostAttached.get()})"
             return false
         }
 
         engineLock.withLock {
+            val lockedWv = resolveActiveWebView() ?: wv
             if (loadedPlayerJsPath == playerJsPath && (hasSigFn || hasNFn)) {
                 return true
             }
             lastRuntimeDiag = ""
+            lastNRuntimeDiag = ""
             val instrumented = instrumentPlayerJs(rawJsCode)
             if (instrumented.sigExpr == null && instrumented.nExpr == null) {
                 lastDiagStatus = "instrument failed (sigExpr=null, nExpr=null, jsLen=${rawJsCode.length})"
@@ -1217,6 +1276,8 @@ object JsCipherEngine {
                       window.__ytNFn = null;
                       window.__ytSigExprUsed = null;
                       window.__ytNExprUsed = null;
+                      window.__ytSigFail = null;
+                      window.__ytNFail = null;
                       window.yt = window.yt || {};
                       window.ytglobal = window.ytglobal || {};
                       window.ytcfg = window.ytcfg || {
@@ -1257,14 +1318,15 @@ object JsCipherEngine {
 
             mainHandler.post {
                 runCatching {
-                    wv.loadDataWithBaseURL(
+                    lockedWv.loadDataWithBaseURL(
                         "https://www.youtube.com/robots.txt",
                         html,
                         "text/html",
                         "utf-8",
                         null
                     )
-                }.onFailure {
+                }.onFailure { err ->
+                    lastDiagStatus = "loadDataErr=${err::class.java.simpleName}"
                     latch.countDown()
                 }
             }
@@ -1276,12 +1338,19 @@ object JsCipherEngine {
                 return false
             }
 
-            val statusRaw = evalJsLocked(
-                wv,
-                """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
+            val statusRes = evalJsWithStatus(
+                lockedWv,
+                """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, sigFail: window.__ytSigFail || null, nFail: window.__ytNFail || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
                 timeoutMs = 3000L
             )
-            val statusJson = statusRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (statusRes.status != EvalStatus.OK || statusRes.value.isNullOrBlank()) {
+                loadedPlayerJsPath = null
+                hasSigFn = false
+                hasNFn = false
+                lastDiagStatus = "statusProbe=${statusRes.status.name.lowercase()}${statusRes.errorDetail?.let { "($it)" } ?: ""}"
+                return false
+            }
+            val statusJson = runCatching { JSONObject(statusRes.value) }.getOrNull()
             hasSigFn = statusJson?.optBoolean("sig", false) == true
             hasNFn = statusJson?.optBoolean("n", false) == true
             val sigUsed = statusJson?.optString("sigUsed").orEmpty().takeIf { it.isNotBlank() && it != "null" }
@@ -1290,15 +1359,25 @@ object JsCipherEngine {
             val nUsed = statusJson?.optString("nUsed").orEmpty().takeIf { it.isNotBlank() && it != "null" }
                 ?: instrumented.nExpr
                 ?: "none"
+            val sigFail = statusJson?.optString("sigFail").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+            val nFail = statusJson?.optString("nFail").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             val loadErr = statusJson?.optString("err").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             val expErr = statusJson?.optString("expErr").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             loadedPlayerJsPath = if (hasSigFn || hasNFn) playerJsPath else null
             lastDiagStatus = "sig=$hasSigFn(expr=$sigUsed/${instrumented.sigCandidateCount}), " +
                 "n=$hasNFn(expr=$nUsed/${instrumented.nCandidateCount}), iife=${instrumented.iifeInjected}" +
+                (sigFail?.let { ", sigFail=${it.take(80)}" } ?: "") +
+                (nFail?.let { ", nFail=${it.take(80)}" } ?: "") +
                 (loadErr?.let { ", loadErr=$it" } ?: "") +
                 (expErr?.let { ", expErr=$it" } ?: "")
             return hasSigFn || hasNFn
         }
+    }
+
+    private fun invalidateLoadedStateLocked() {
+        loadedPlayerJsPath = null
+        hasSigFn = false
+        hasNFn = false
     }
 
     fun decipherSignature(playerJsPath: String, rawJsCode: String?, signature: String): String? {
@@ -1306,18 +1385,37 @@ object JsCipherEngine {
         val cacheKey = "$playerJsPath|$signature"
         solvedSigCache[cacheKey]?.let { return it }
 
-        val wv = webViewRef.get() ?: return null
+        if (resolveActiveWebView() == null) {
+            lastRuntimeDiag = "sigUnavailable"
+            return null
+        }
         engineLock.withLock {
             solvedSigCache[cacheKey]?.let { return it }
             if (loadedPlayerJsPath != playerJsPath || !hasSigFn) {
-                val js = rawJsCode ?: return null
+                val js = rawJsCode ?: run {
+                    lastRuntimeDiag = "sigNoJs"
+                    return null
+                }
                 if (!ensureLoaded(playerJsPath, js) || !hasSigFn) return null
             }
-            val result = evalJsLocked(
-                wv,
-                "(function(){try{return window.__ytSigFn ? String(window.__ytSigFn(${JSONObject.quote(signature)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
-                timeoutMs = 3500L
-            )
+            val script = "(function(){try{if(!window.__ytSigFn)return 'ERR:NO_SIG_FN';var r=window.__ytSigFn(${JSONObject.quote(signature)});return (r===null||r===undefined)?null:String(r);}catch(e){return 'ERR:'+String(e);}})()"
+            var activeWv = resolveActiveWebView() ?: return null
+            var evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 3500L)
+            if (evalRes.value == "ERR:NO_SIG_FN" && rawJsCode != null) {
+                invalidateLoadedStateLocked()
+                val reloaded = ensureLoaded(playerJsPath, rawJsCode) && hasSigFn
+                if (!reloaded) {
+                    lastRuntimeDiag = "sigNoFn(reload=false)"
+                    return null
+                }
+                activeWv = resolveActiveWebView() ?: return null
+                evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 3500L)
+            }
+            if (evalRes.status != EvalStatus.OK) {
+                lastRuntimeDiag = "sigEval=${evalRes.status.name.lowercase()}${evalRes.errorDetail?.let { "($it)" } ?: ""}"
+                return null
+            }
+            val result = evalRes.value
             if (result != null && result.startsWith("ERR:")) {
                 lastRuntimeDiag = "sigCallErr=${result.removePrefix("ERR:")}"
                 return null
@@ -1325,6 +1423,8 @@ object JsCipherEngine {
             val clean = result?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
             if (clean != null) {
                 solvedSigCache[cacheKey] = clean
+            } else {
+                lastRuntimeDiag = "sigEval=blank"
             }
             return clean
         }
@@ -1332,15 +1432,22 @@ object JsCipherEngine {
 
     fun decipherBatch(playerJsPath: String, rawJsCode: String?, signatures: List<String>): Map<String, String> {
         if (signatures.isEmpty() || Looper.myLooper() == Looper.getMainLooper()) return emptyMap()
-        val out = LinkedHashMap<String, String>(signatures.size)
+        val distinctSigs = signatures.distinct()
+        val out = LinkedHashMap<String, String>(distinctSigs.size)
         val missing = mutableListOf<String>()
-        for (s in signatures.distinct()) {
+        for (s in distinctSigs) {
             val cached = solvedSigCache["$playerJsPath|$s"]
             if (cached != null) out[s] = cached else missing += s
         }
-        if (missing.isEmpty()) return out
+        if (missing.isEmpty()) {
+            lastRuntimeDiag = "batch=cached(${out.size}/${distinctSigs.size})"
+            return out
+        }
 
-        val wv = webViewRef.get() ?: return out
+        if (resolveActiveWebView() == null) {
+            lastRuntimeDiag = "batchUnavailable"
+            return out
+        }
         engineLock.withLock {
             val stillMissing = missing.filter { sig ->
                 val cached = solvedSigCache["$playerJsPath|$sig"]
@@ -1351,24 +1458,46 @@ object JsCipherEngine {
                     true
                 }
             }
-            if (stillMissing.isEmpty()) return out
-            if (loadedPlayerJsPath != playerJsPath || !hasSigFn) {
-                val js = rawJsCode ?: return out
-                if (!ensureLoaded(playerJsPath, js) || !hasSigFn) return out
-            }
-            val arrJson = JSONArray(stillMissing).toString()
-            val resultJson = evalJsLocked(
-                wv,
-                "(function(list){try{if(!window.__ytSigFn)return null;var r=[],err=null;for(var i=0;i<list.length;i++){try{var v=window.__ytSigFn(list[i]);r.push((v===null||v===undefined)?null:String(v));}catch(e){err=String(e);r.push(null);}}return JSON.stringify({r:r,err:err});}catch(e){return JSON.stringify({r:[],err:String(e)});}})($arrJson)",
-                timeoutMs = 4000L
-            )
-            if (resultJson == null) {
-                lastRuntimeDiag = "batchEval=timeout"
+            if (stillMissing.isEmpty()) {
+                lastRuntimeDiag = "batch=cached(${out.size}/${distinctSigs.size})"
                 return out
             }
-            val obj = runCatching { JSONObject(resultJson) }.getOrNull()
-            val parsed = obj?.optJSONArray("r")
-            val errMsg = obj?.optString("err").orEmpty().takeIf { it.isNotBlank() && it != "null" }
+            if (loadedPlayerJsPath != playerJsPath || !hasSigFn) {
+                val js = rawJsCode ?: run {
+                    lastRuntimeDiag = "batchNoJs(miss=${stillMissing.size})"
+                    return out
+                }
+                if (!ensureLoaded(playerJsPath, js) || !hasSigFn) {
+                    lastRuntimeDiag = "batchSkip(hasSig=$hasSigFn, miss=${stillMissing.size})"
+                    return out
+                }
+            }
+            val arrJson = JSONArray(stillMissing).toString()
+            val script = "(function(list){try{if(!window.__ytSigFn)return JSON.stringify({noFn:true,r:[],err:'NO_SIG_FN'});var r=[],err=null;for(var i=0;i<list.length;i++){try{var v=window.__ytSigFn(list[i]);r.push((v===null||v===undefined)?null:String(v));}catch(e){err=String(e);r.push(null);}}return JSON.stringify({r:r,err:err});}catch(e){return JSON.stringify({r:[],err:String(e)});}})($arrJson)"
+            var activeWv = resolveActiveWebView() ?: return out
+            var evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 4500L)
+            var reloadedOnMissingFn = false
+            val initialObj = evalRes.value?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (initialObj?.optBoolean("noFn", false) == true && rawJsCode != null) {
+                reloadedOnMissingFn = true
+                invalidateLoadedStateLocked()
+                if (ensureLoaded(playerJsPath, rawJsCode) && hasSigFn) {
+                    activeWv = resolveActiveWebView() ?: return out
+                    evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 4500L)
+                }
+            }
+            if (evalRes.status != EvalStatus.OK) {
+                lastRuntimeDiag = "batchEval=${evalRes.status.name.lowercase()}${evalRes.errorDetail?.let { "($it)" } ?: ""}"
+                return out
+            }
+            val resultJson = evalRes.value
+            val obj = resultJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (obj == null) {
+                lastRuntimeDiag = "batchEval=invalidJson(len=${resultJson?.length ?: 0})"
+                return out
+            }
+            val parsed = obj.optJSONArray("r")
+            val errMsg = obj.optString("err").orEmpty().takeIf { it.isNotBlank() && it != "null" }
             var solvedInBatch = 0
             if (parsed != null) {
                 for (i in 0 until minOf(stillMissing.size, parsed.length())) {
@@ -1379,7 +1508,13 @@ object JsCipherEngine {
                     solvedInBatch++
                 }
             }
-            lastRuntimeDiag = "batch=$solvedInBatch/${stillMissing.size}" + (errMsg?.let { "(err=$it)" } ?: "")
+            val cacheHits = out.size - solvedInBatch
+            lastRuntimeDiag = buildString {
+                append("batch=$solvedInBatch/${stillMissing.size}")
+                if (cacheHits > 0) append("+cached($cacheHits)")
+                if (reloadedOnMissingFn) append("[reloaded]")
+                if (errMsg != null) append("(err=$errMsg)")
+            }
             return out
         }
     }
@@ -1389,53 +1524,87 @@ object JsCipherEngine {
         val cacheKey = "$playerJsPath|$nValue"
         solvedNCache[cacheKey]?.let { return it }
 
-        val wv = webViewRef.get() ?: return null
+        if (resolveActiveWebView() == null) {
+            lastNRuntimeDiag = "nUnavailable"
+            return null
+        }
         engineLock.withLock {
             solvedNCache[cacheKey]?.let { return it }
             if (loadedPlayerJsPath != playerJsPath || !hasNFn) {
-                val js = rawJsCode ?: return null
+                val js = rawJsCode ?: run {
+                    lastNRuntimeDiag = "nNoJs"
+                    return null
+                }
                 if (!ensureLoaded(playerJsPath, js) || !hasNFn) return null
             }
-            val result = evalJsLocked(
-                wv,
-                "(function(){try{return window.__ytNFn ? String(window.__ytNFn(${JSONObject.quote(nValue)})) : null;}catch(e){return 'ERR:'+String(e);}})()",
-                timeoutMs = 3500L
-            )
-            if (result != null && result.startsWith("ERR:")) {
-                lastRuntimeDiag = (if (lastRuntimeDiag.isBlank()) "" else "$lastRuntimeDiag, ") + "nErr=${result.removePrefix("ERR:")}"
+            val script = "(function(){try{if(!window.__ytNFn)return 'ERR:NO_N_FN';var r=window.__ytNFn(${JSONObject.quote(nValue)});return (r===null||r===undefined)?null:String(r);}catch(e){return 'ERR:'+String(e);}})()"
+            var activeWv = resolveActiveWebView() ?: return null
+            var evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 3500L)
+            if (evalRes.value == "ERR:NO_N_FN" && rawJsCode != null) {
+                invalidateLoadedStateLocked()
+                val reloaded = ensureLoaded(playerJsPath, rawJsCode) && hasNFn
+                if (!reloaded) {
+                    lastNRuntimeDiag = "nNoFn(reload=false)"
+                    return null
+                }
+                activeWv = resolveActiveWebView() ?: return null
+                evalRes = evalJsWithStatus(activeWv, script, timeoutMs = 3500L)
+            }
+            if (evalRes.status != EvalStatus.OK) {
+                lastNRuntimeDiag = "nEval=${evalRes.status.name.lowercase()}${evalRes.errorDetail?.let { "($it)" } ?: ""}"
                 return null
             }
-            val clean = result?.takeIf {
-                it.isNotBlank() &&
-                    it != "null" &&
-                    it != "undefined" &&
-                    !it.startsWith("enhanced_except_") &&
-                    !(it.length > nValue.length && it.endsWith(nValue))
+            val result = evalRes.value
+            if (result != null && result.startsWith("ERR:")) {
+                lastNRuntimeDiag = "nErr=${result.removePrefix("ERR:")}"
+                return null
             }
-            if (clean != null) {
-                solvedNCache[cacheKey] = clean
+            if (result.isNullOrBlank() || result == "null" || result == "undefined") {
+                lastNRuntimeDiag = "n=blank"
+                return null
             }
-            return clean
+            if (result.startsWith("enhanced_except_") || (result.length > nValue.length && result.endsWith(nValue))) {
+                lastNRuntimeDiag = "n=rejected(${result.take(28)})"
+                return null
+            }
+            lastNRuntimeDiag = if (result == nValue) "n=unchanged" else "n=ok"
+            solvedNCache[cacheKey] = result
+            return result
         }
     }
 
-    private fun evalJsLocked(webView: WebView, script: String, timeoutMs: Long): String? {
+    internal enum class EvalStatus { OK, JS_NULL, TIMEOUT, DISPATCH_ERROR }
+
+    internal data class EvalResult(
+        val status: EvalStatus,
+        val value: String?,
+        val errorDetail: String? = null
+    )
+
+    private fun evalJsWithStatus(webView: WebView, script: String, timeoutMs: Long): EvalResult {
         val latch = CountDownLatch(1)
-        val resultRef = AtomicReference<String?>(null)
+        val resultRef = AtomicReference<EvalResult?>(null)
         mainHandler.post {
             runCatching {
                 webView.evaluateJavascript(script) { raw ->
-                    resultRef.set(decodeEvalResult(raw))
+                    val decoded = decodeEvalResult(raw)
+                    if (decoded == null) {
+                        resultRef.set(EvalResult(EvalStatus.JS_NULL, null, raw?.take(32)))
+                    } else {
+                        resultRef.set(EvalResult(EvalStatus.OK, decoded))
+                    }
                     latch.countDown()
                 }
-            }.onFailure {
+            }.onFailure { err ->
+                resultRef.set(EvalResult(EvalStatus.DISPATCH_ERROR, null, err::class.java.simpleName))
                 latch.countDown()
             }
         }
-        if (!runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
-            return null
+        val completed = runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed) {
+            return EvalResult(EvalStatus.TIMEOUT, null, "${timeoutMs}ms")
         }
-        return resultRef.get()
+        return resultRef.get() ?: EvalResult(EvalStatus.JS_NULL, null)
     }
 
     internal fun decodeEvalResult(raw: String?): String? {

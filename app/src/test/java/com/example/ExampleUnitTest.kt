@@ -1670,4 +1670,43 @@ class ExampleUnitTest {
         assertFalse(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (IOS)", "video/mp4; codecs=\"avc1.4d401f\"", hasPoToken = true))
         assertFalse(service.shouldExcludeMobileAdaptiveVideoWithoutPot("InnerTube Adaptive (WEB)", "video/mp4; codecs=\"avc1.4d401f\"", hasPoToken = false))
     }
+
+    @Test
+    fun adaptiveScanCipherBreakdown_formatsFailureAndNTransformSummaries() {
+        val clean = YouTubeFeedService.AdaptiveScanCipherBreakdown(
+            nTransformed = 18,
+            nUnchanged = 2,
+            nSkipped = 0
+        )
+        assertEquals(0, clean.totalFailed)
+        assertNull(clean.formatFailureSummary())
+        assertEquals("nTx=18ok/2unchanged", clean.formatNTransformSummary())
+
+        val detailed = YouTubeFeedService.AdaptiveScanCipherBreakdown(
+            noUrlOrCipher = 20,
+            missingBaseUrl = 2,
+            missingJsPath = 1,
+            decipherNull = 3,
+            nTransformed = 0,
+            nUnchanged = 1,
+            nSkipped = 4,
+            sampleMissingKeys = "bitrate,itag,mimeType",
+            sampleCipherKeys = "s,sp",
+            sampleDecipherMeta = "sLen=100, sp=sig, jsAvail=true, ops=0"
+        )
+        assertEquals(26, detailed.totalFailed)
+        val failSummary = detailed.formatFailureSummary()!!
+        assertTrue(failSummary.contains("noUrlOrCipher=20[bitrate,itag,mimeType]"))
+        assertTrue(failSummary.contains("missingBaseUrl=2[s,sp]"))
+        assertTrue(failSummary.contains("missingJsPath=1"))
+        assertTrue(failSummary.contains("decipherNull=3[sLen=100, sp=sig, jsAvail=true, ops=0]"))
+        assertEquals("nTx=0ok/1unchanged/4skip", detailed.formatNTransformSummary())
+    }
+
+    @Test
+    fun jsCipherEngine_decodeEvalResultRejectsNullLiteralsInUnitJvm() {
+        assertNull(com.example.data.remote.JsCipherEngine.decodeEvalResult(null))
+        assertNull(com.example.data.remote.JsCipherEngine.decodeEvalResult("null"))
+        assertNull(com.example.data.remote.JsCipherEngine.decodeEvalResult("undefined"))
+    }
 }

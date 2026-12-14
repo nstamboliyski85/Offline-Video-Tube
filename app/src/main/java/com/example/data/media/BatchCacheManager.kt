@@ -659,9 +659,10 @@ class BatchCacheManager(
                 if (!currentStack.isNullOrBlank()) {
                     append(currentStack.trim())
                 }
-                if (!lastStackTrace.isNullOrBlank() && lastStackTrace != currentStack) {
+                val prevStack = lastStackTrace
+                if (!prevStack.isNullOrBlank() && prevStack != currentStack) {
                     if (isNotEmpty()) appendLine("\n--- Earlier Attempt Stack Trace ---")
-                    append(lastStackTrace!!.trim())
+                    append(prevStack.trim())
                 }
             }.ifBlank { null }
             val partialStatus = AppCache.getClipCacheStatus(
@@ -761,11 +762,20 @@ class BatchCacheManager(
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
-            JsCipherEngine.ensureInitialized(appContext)
-            AppCache.getLatestPlayerJsPath(appContext)?.let { feedService.setLastDiscoveredPlayerJsPath(it) }
-            AppCache.getLatestPoToken(appContext)?.let { feedService.setLastCapturedPoToken(it) }
+            val jsEngineInitOk = JsCipherEngine.ensureInitialized(appContext)
+            val cachedGlobalJs = AppCache.getLatestPlayerJsPath(appContext)?.also {
+                feedService.setLastDiscoveredPlayerJsPath(it)
+            }
+            val cachedGlobalPot = AppCache.getLatestPoToken(appContext)?.also {
+                feedService.setLastCapturedPoToken(it)
+            }
 
-            val preTrace = mutableListOf<String>()
+            val preTrace = mutableListOf(
+                "Attempt context: mode=${if (skipRegisteredWebCapture) "fresh-retry" else if (forceFresh) "force-fresh" else "primary"}, " +
+                    "jsAvail=$jsEngineInitOk (${JsCipherEngine.getDiagnosticStatus()}), " +
+                    "globalJs=${cachedGlobalJs?.takeLast(32) ?: "none"}, " +
+                    "globalPot=${if (cachedGlobalPot.isNullOrBlank()) "no" else "yes(${cachedGlobalPot.length})"}"
+            )
             if (!skipRegisteredWebCapture) {
                 val webCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
                 webCapture.playerJsPath?.let { feedService.setLastDiscoveredPlayerJsPath(it) }
