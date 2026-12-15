@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Cached
@@ -49,10 +51,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -137,260 +142,286 @@ fun CachedScreen(
         cachedClips.count { it.cacheJob?.isActive == true }
     }
 
+    var selectedTab by remember { mutableIntStateOf(0) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .testTag("cached_screen")
     ) {
-        // Cache Summary Banner with Storage Bar
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-                .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Storage,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Storage & Stream Cache",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "${cachedClips.size} items (${pinnedCount} pinned) • ${formatBytes(storageUsageBreakdown.cacheBytes)} / ${storageUsageBreakdown.maxCacheSizeGb} GB cap",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = extendedColors.mutedText
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = { onOpenCacheInfo(null) },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("cached_info_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Info,
-                                contentDescription = "Cache & download diagnostics",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        if (activeJobsCount > 0) {
-                            OutlinedButton(
-                                onClick = onCancelAllCacheJobs,
-                                modifier = Modifier
-                                    .height(40.dp)
-                                    .testTag("cancel_active_cache_button")
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Stop")
-                            }
-                        }
-                        if (cachedClips.isNotEmpty()) {
-                            OutlinedButton(
-                                onClick = { showClearConfirm = true },
-                                modifier = Modifier
-                                    .height(40.dp)
-                                    .testTag("clear_cache_button")
-                            ) {
-                                Icon(
-                                    Icons.Rounded.DeleteSweep,
-                                    contentDescription = "Clear cache",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Clear")
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // Visual Storage Bar (Videos vs MP3s vs Cache vs Free)
-                val maxCapBytes = storageUsageBreakdown.maxCacheBytes.coerceAtLeast(1L).toFloat()
-                val cacheFrac = (storageUsageBreakdown.cacheBytes.toFloat() / maxCapBytes).coerceIn(0f, 1f)
-
-                LinearProgressIndicator(
-                    progress = { cacheFrac },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.scheduledAmber,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Videos: ${formatBytes(storageUsageBreakdown.offlineVideosBytes)} • Audio: ${formatBytes(storageUsageBreakdown.offlineAudioBytes)} • Cache: ${formatBytes(storageUsageBreakdown.cacheBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extendedColors.mutedText
-                    )
-                    Text(
-                        text = "${(cacheFrac * 100).toInt()}% of ${storageUsageBreakdown.maxCacheSizeGb} GB limit",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.offlineReady
-                    )
-                }
-
-                if (downloadedCount > 0) {
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onCleanOfflineDuplicates,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("clean_offline_duplicates_button")
-                    ) {
-                        Icon(
-                            Icons.Rounded.CleaningServices,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Clean $downloadedCount Saved Clip${if (downloadedCount == 1) "" else "s"} from Cache")
-                    }
-                }
-            }
+        TabRow(selectedTabIndex = selectedTab) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("Clips & Progress (${cachedClips.size})") },
+                modifier = Modifier.testTag("cached_tab_clips")
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("Storage & Cleanup") },
+                modifier = Modifier.testTag("cached_tab_storage")
+            )
         }
 
-        // Search Filter Bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text("Search cached clips by title or channel...") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(
-                        onClick = { onSearchChange("") },
-                        modifier = Modifier.testTag("clear_cached_search_button")
-                    ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp)
-                .testTag("cached_search_input")
-        )
-
-        if (filteredClips.isEmpty()) {
-            Box(
+        if (selectedTab == 1) {
+            // Storage & Cleanup Tab Content
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(28.dp),
-                contentAlignment = Alignment.Center
+                    .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Rounded.Cached,
-                        contentDescription = null,
-                        tint = extendedColors.mutedText,
-                        modifier = Modifier.size(48.dp)
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = if (cachedClips.isEmpty()) "No cached clips yet" else "No matching cached clips",
-                        style = MaterialTheme.typography.titleMedium,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = if (cachedClips.isEmpty()) {
-                            "Watch any clip in the Watch tab to cache it locally, then download it offline directly from cache here."
-                        } else {
-                            "Try clearing or changing your search filter."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extendedColors.mutedText,
-                        textAlign = TextAlign.Center
-                    )
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surface
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Storage,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Storage & Stream Cache",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "${cachedClips.size} items (${pinnedCount} pinned) • ${formatBytes(storageUsageBreakdown.cacheBytes)} / ${storageUsageBreakdown.maxCacheSizeGb} GB cap",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(
+                                    onClick = { onOpenCacheInfo(null) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("cached_info_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Info,
+                                        contentDescription = "Cache & download diagnostics",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (activeJobsCount > 0) {
+                                    OutlinedButton(
+                                        onClick = onCancelAllCacheJobs,
+                                        modifier = Modifier
+                                            .height(40.dp)
+                                            .testTag("cancel_active_cache_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Stop")
+                                    }
+                                }
+                                if (cachedClips.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = { showClearConfirm = true },
+                                        modifier = Modifier
+                                            .height(40.dp)
+                                            .testTag("clear_cache_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteSweep,
+                                            contentDescription = "Clear cache",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Clear")
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+
+                        val maxCapBytes = storageUsageBreakdown.maxCacheBytes.coerceAtLeast(1L).toFloat()
+                        val cacheFrac = (storageUsageBreakdown.cacheBytes.toFloat() / maxCapBytes).coerceIn(0f, 1f)
+
+                        LinearProgressIndicator(
+                            progress = { cacheFrac },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.scheduledAmber,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Videos: ${formatBytes(storageUsageBreakdown.offlineVideosBytes)} • Audio: ${formatBytes(storageUsageBreakdown.offlineAudioBytes)} • Cache: ${formatBytes(storageUsageBreakdown.cacheBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = extendedColors.mutedText
+                            )
+                            Text(
+                                text = "${(cacheFrac * 100).toInt()}% of ${storageUsageBreakdown.maxCacheSizeGb} GB limit",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.offlineReady
+                            )
+                        }
+
+                        if (downloadedCount > 0) {
+                            Spacer(Modifier.height(14.dp))
+                            OutlinedButton(
+                                onClick = onCleanOfflineDuplicates,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("clean_offline_duplicates_button")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CleaningServices,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Clean $downloadedCount Saved Clip${if (downloadedCount == 1) "" else "s"} from Cache")
+                            }
+                        }
+                    }
                 }
             }
         } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("cached_clips_list"),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(filteredClips, key = { it.clip.id }) { item ->
-                    CachedClipCard(
-                        item = item,
-                        onWatchClip = { onWatchClip(item.clip) },
-                        onPlayOffline = { audioOnly ->
-                            item.savedEntity?.let { onPlayOffline(it, audioOnly) }
-                        },
-                        onDownloadFromCache = { onDownloadFromCache(item.clip) },
-                        onExtractAudio = { onExtractAudioFromClip(item.clip) },
-                        onRemoveFromCache = { onRemoveFromCache(item.clip) },
-                        onRetryCache = { onCacheClip(item.clip) },
-                        onCancelJob = { onCancelCacheJob(item.clip.id) },
-                        onShareOffline = { audioOnly ->
-                            item.savedEntity?.let { onShareOffline(it, audioOnly) }
-                        },
-                        onExportVideoToMovies = {
-                            item.savedEntity?.let(onExportVideoToMovies)
-                        },
-                        onPlayNext = {
-                            item.savedEntity?.let(onPlayNext)
-                        },
-                        onAddToQueue = {
-                            item.savedEntity?.let(onAddToQueue)
-                        },
-                        onTogglePin = {
-                            onTogglePin(item.clip)
-                        },
-                        onRepeatDownload = {
-                            onRepeatDownload(item.clip)
-                        },
-                        onShowInfo = {
-                            onOpenCacheInfo(item.clip.id)
+            // Clips & Progress Tab Content
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text("Search cached clips by title or channel...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onSearchChange("") },
+                            modifier = Modifier.testTag("clear_cached_search_button")
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
                         }
-                    )
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .testTag("cached_search_input")
+            )
+
+            if (filteredClips.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cached,
+                            contentDescription = null,
+                            tint = extendedColors.mutedText,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = if (cachedClips.isEmpty()) "No cached clips yet" else "No matching cached clips",
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (cachedClips.isEmpty()) {
+                                "Watch any clip in the Watch tab to cache it locally, then download it offline directly from cache here."
+                            } else {
+                                "Try clearing or changing your search filter."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
-                item { Spacer(Modifier.height(72.dp)) }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("cached_clips_list"),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(filteredClips, key = { it.clip.id }) { item ->
+                        CachedClipCard(
+                            item = item,
+                            onWatchClip = { onWatchClip(item.clip) },
+                            onPlayOffline = { audioOnly ->
+                                item.savedEntity?.let { onPlayOffline(it, audioOnly) }
+                            },
+                            onDownloadFromCache = { onDownloadFromCache(item.clip) },
+                            onExtractAudio = { onExtractAudioFromClip(item.clip) },
+                            onRemoveFromCache = { onRemoveFromCache(item.clip) },
+                            onRetryCache = { onCacheClip(item.clip) },
+                            onCancelJob = { onCancelCacheJob(item.clip.id) },
+                            onShareOffline = { audioOnly ->
+                                item.savedEntity?.let { onShareOffline(it, audioOnly) }
+                            },
+                            onExportVideoToMovies = {
+                                item.savedEntity?.let(onExportVideoToMovies)
+                            },
+                            onPlayNext = {
+                                item.savedEntity?.let(onPlayNext)
+                            },
+                            onAddToQueue = {
+                                item.savedEntity?.let(onAddToQueue)
+                            },
+                            onTogglePin = {
+                                onTogglePin(item.clip)
+                            },
+                            onRepeatDownload = {
+                                onRepeatDownload(item.clip)
+                            },
+                            onShowInfo = {
+                                onOpenCacheInfo(item.clip.id)
+                            }
+                        )
+                    }
+                    item { Spacer(Modifier.height(72.dp)) }
+                }
             }
         }
+
     }
 
     if (showClearConfirm) {

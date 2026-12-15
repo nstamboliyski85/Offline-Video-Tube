@@ -371,7 +371,19 @@ fun FullOfflinePlayerScreen(
                     .fillMaxSize()
                     .windowInsetsPadding(WindowInsets.safeDrawing)
             ) {
-                val driveArtworkSize = minOf(240.dp, maxHeight * 0.34f).coerceAtLeast(110.dp)
+                val isLandscapeDrive = maxWidth > maxHeight
+                val driveArtworkSize = if (isLandscapeDrive) {
+                    minOf(240.dp, maxHeight * 0.34f).coerceAtLeast(110.dp)
+                } else {
+                    minOf(150.dp, maxHeight * 0.22f).coerceAtLeast(80.dp)
+                }
+                val playPauseBtnSize = if (isLandscapeDrive) 96.dp else 72.dp
+                val playPauseIconSize = if (isLandscapeDrive) 52.dp else 36.dp
+                val skipBtnSize = if (isLandscapeDrive) 72.dp else 54.dp
+                val skipIconSize = if (isLandscapeDrive) 38.dp else 28.dp
+                val seekBtnSize = if (isLandscapeDrive) 64.dp else 46.dp
+                val seekIconSize = if (isLandscapeDrive) 32.dp else 22.dp
+
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -437,7 +449,7 @@ fun FullOfflinePlayerScreen(
                             contentScale = ContentScale.Crop
                         )
                     }
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(16.dp))
                     Text(
                         text = liveItem.title,
                         style = MaterialTheme.typography.titleLarge,
@@ -447,7 +459,7 @@ fun FullOfflinePlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         text = liveItem.channelName,
                         style = MaterialTheme.typography.bodyLarge,
@@ -482,7 +494,7 @@ fun FullOfflinePlayerScreen(
                         Text(formatMillis(playerState.durationMs), style = MaterialTheme.typography.bodyMedium, color = extendedColors.mutedText)
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -492,46 +504,46 @@ fun FullOfflinePlayerScreen(
                         FilledIconButton(
                             onClick = { onSeekBy(-15_000L) },
                             modifier = Modifier
-                                .size(64.dp)
+                                .size(seekBtnSize)
                                 .testTag("drive_mode_rewind_15s")
                         ) {
-                            Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 15s", modifier = Modifier.size(32.dp))
+                            Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 15s", modifier = Modifier.size(seekIconSize))
                         }
                         FilledIconButton(
                             onClick = onPrevious,
                             modifier = Modifier
-                                .size(72.dp)
+                                .size(skipBtnSize)
                                 .testTag("drive_mode_previous")
                         ) {
-                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(38.dp))
+                            Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", modifier = Modifier.size(skipIconSize))
                         }
                         FilledIconButton(
                             onClick = onTogglePlayPause,
                             modifier = Modifier
-                                .size(96.dp)
+                                .size(playPauseBtnSize)
                                 .testTag("drive_mode_play_pause")
                         ) {
                             Icon(
                                 imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(52.dp)
+                                modifier = Modifier.size(playPauseIconSize)
                             )
                         }
                         FilledIconButton(
                             onClick = onNext,
                             modifier = Modifier
-                                .size(72.dp)
+                                .size(skipBtnSize)
                                 .testTag("drive_mode_next")
                         ) {
-                            Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(38.dp))
+                            Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(skipIconSize))
                         }
                         FilledIconButton(
                             onClick = { onSeekBy(15_000L) },
                             modifier = Modifier
-                                .size(64.dp)
+                                .size(seekBtnSize)
                                 .testTag("drive_mode_forward_15s")
                         ) {
-                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 15s", modifier = Modifier.size(32.dp))
+                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 15s", modifier = Modifier.size(seekIconSize))
                         }
                     }
                 }
@@ -753,6 +765,17 @@ fun FullOfflinePlayerScreen(
                             imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (playerState.isPlaying) "Pause" else "Play",
                             modifier = Modifier.size(if (compactControls) 30.dp else 34.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onStop,
+                        modifier = Modifier.testTag("full_player_stop")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Stop,
+                            contentDescription = "Stop playback",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(if (compactControls) 26.dp else 30.dp)
                         )
                     }
                     IconButton(onClick = { onSeekBy(10_000L) }) {

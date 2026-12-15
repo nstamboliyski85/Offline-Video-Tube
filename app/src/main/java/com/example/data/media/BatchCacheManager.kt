@@ -935,7 +935,7 @@ class BatchCacheManager(
             "https://www.youtube.com"
         }
         val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
-            ?: if (isYouTubeRelated && isBrowserUa) feedService.getYouTubeCookieHeader()
+            ?: if (isYouTubeRelated) feedService.getYouTubeCookieHeader()
             else if (!isYouTubeRelated) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
             else null
 
@@ -944,12 +944,14 @@ class BatchCacheManager(
             .header("Accept", "*/*")
         if (!userAgent.isNullOrBlank()) {
             reqBuilder.header("User-Agent", userAgent)
+        } else {
+            reqBuilder.header("User-Agent", YouTubeFeedService.MOBILE_USER_AGENT)
         }
-        if (isYouTubeRelated && isBrowserUa) {
+        if (isYouTubeRelated) {
             reqBuilder.header("Referer", refererUrl ?: "$effectiveOrigin/")
             reqBuilder.header("Origin", effectiveOrigin)
         }
-        if (!effectiveCookie.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
+        if (!effectiveCookie.isNullOrBlank()) {
             reqBuilder.header("Cookie", effectiveCookie)
         }
 

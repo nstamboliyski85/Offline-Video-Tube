@@ -89,6 +89,7 @@ import com.example.data.media.CacheJobState
 import com.example.data.media.ClipCacheJob
 import com.example.data.media.isValidLocalMediaFile
 import com.example.data.model.MediaItemEntity
+import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
 import java.io.File
 import com.example.ui.WatchUiState
@@ -144,6 +145,7 @@ fun WatchScreen(
     onClearRecentSearches: () -> Unit = {},
     onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
     onOpenCacheInfo: (String?) -> Unit = {},
+    playlists: List<PlaylistWithItems> = emptyList(),
     keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -496,6 +498,7 @@ fun WatchScreen(
                     pauseExternalNonce = watchState.pauseMainPlayerNonce,
                     onMainPlayerStartedPlaying = onMainPlayerStartedPlaying,
                     onOpenCacheInfo = { onOpenCacheInfo(activeClip.id) },
+                    playlists = playlists,
                     keepScreenAwake = keepScreenAwake
                 )
             }

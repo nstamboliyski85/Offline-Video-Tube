@@ -110,6 +110,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.model.MediaItemEntity
+import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
@@ -163,6 +164,7 @@ fun WatchPlayerCard(
     pauseExternalNonce: Long = 0L,
     onMainPlayerStartedPlaying: () -> Unit = {},
     onOpenCacheInfo: () -> Unit = {},
+    playlists: List<PlaylistWithItems> = emptyList(),
     keepScreenAwake: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -2067,10 +2069,13 @@ fun WatchPlayerCard(
                         )
                     }
 
+                    val isInAnyPlaylist = remember(clip.id, playlists) {
+                        playlists.any { p -> p.items.any { it.id == clip.id } }
+                    }
                     QuickActionPill(
                         icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                        label = "Playlist",
-                        highlighted = false,
+                        label = if (!isInAnyPlaylist) "Add to Playlist" else "Playlist",
+                        highlighted = !isInAnyPlaylist,
                         onClick = onAddToPlaylist,
                         testTag = "quick_playlist_button"
                     )
