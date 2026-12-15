@@ -202,7 +202,7 @@ fun CachedScreen(
                                     modifier = Modifier.size(22.dp),
                                     tint = MaterialTheme.colorScheme.primary
                                 )
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "Storage & Stream Cache",
                                         style = MaterialTheme.typography.titleMedium,

@@ -1099,7 +1099,8 @@ fun OfflineYouTubeApp(
                         )
                     }
                 },
-                onRepeatDownload = viewModel::repeatDownloadMediaItem
+                onRepeatDownload = viewModel::repeatDownloadMediaItem,
+                onAddToPlaylist = { mediaItem -> viewModel.showPlaylistPickerForIds(listOf(mediaItem.id)) }
             )
         }
     }

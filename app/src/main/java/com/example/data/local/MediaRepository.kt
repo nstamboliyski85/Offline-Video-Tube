@@ -414,6 +414,17 @@ class MediaRepository(
                 if (existing == null) {
                     dao.insertMediaIfMissing(clip)
                     clipsRestored++
+                } else {
+                    // Update metadata if restored backup has valid local/direct paths or titles
+                    val merged = existing.copy(
+                        title = clip.title.ifBlank { existing.title },
+                        channelName = clip.channelName.ifBlank { existing.channelName },
+                        localVideoPath = clip.localVideoPath?.takeIf { File(it).exists() } ?: existing.localVideoPath,
+                        localAudioPath = clip.localAudioPath?.takeIf { File(it).exists() } ?: existing.localAudioPath,
+                        downloadStatus = if (clip.localVideoPath != null || clip.localAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
+                        savedLocationLabel = clip.savedLocationLabel?.takeIf { it.isNotBlank() } ?: existing.savedLocationLabel
+                    )
+                    dao.upsertMedia(merged)
                 }
             }
         }
@@ -445,7 +456,7 @@ class MediaRepository(
             }
             orderedMediaIds.forEach { mediaId ->
                 if (dao.getMediaById(mediaId) != null) {
-                    addMediaToFolder(targetFolder.id, mediaId)
+                    runCatching { addMediaToFolder(targetFolder.id, mediaId) }
                 }
             }
         }
@@ -482,7 +493,7 @@ class MediaRepository(
             }
             orderedMediaIds.forEach { mediaId ->
                 if (dao.getMediaById(mediaId) != null) {
-                    addMediaToPlaylist(targetPlaylist.id, mediaId)
+                    runCatching { addMediaToPlaylist(targetPlaylist.id, mediaId) }
                 }
             }
         }

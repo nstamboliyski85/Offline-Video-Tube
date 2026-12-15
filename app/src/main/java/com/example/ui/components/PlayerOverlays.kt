@@ -334,7 +334,8 @@ fun FullOfflinePlayerScreen(
     onWatchSuggestedClip: (YouTubeFeedClip) -> Unit = {},
     onCacheSuggestedClip: (YouTubeFeedClip) -> Unit = {},
     onDownloadSuggestedClip: (YouTubeFeedClip) -> Unit = {},
-    onRepeatDownload: (MediaItemEntity) -> Unit = {}
+    onRepeatDownload: (MediaItemEntity) -> Unit = {},
+    onAddToPlaylist: (MediaItemEntity) -> Unit = {}
 ) {
     val baseItem = playerState.currentItem ?: return
     val liveItem = allMediaMap[baseItem.id] ?: baseItem
@@ -375,14 +376,14 @@ fun FullOfflinePlayerScreen(
                 val driveArtworkSize = if (isLandscapeDrive) {
                     minOf(240.dp, maxHeight * 0.34f).coerceAtLeast(110.dp)
                 } else {
-                    minOf(150.dp, maxHeight * 0.22f).coerceAtLeast(80.dp)
+                    minOf(120.dp, maxHeight * 0.18f).coerceAtLeast(64.dp)
                 }
-                val playPauseBtnSize = if (isLandscapeDrive) 96.dp else 72.dp
-                val playPauseIconSize = if (isLandscapeDrive) 52.dp else 36.dp
-                val skipBtnSize = if (isLandscapeDrive) 72.dp else 54.dp
-                val skipIconSize = if (isLandscapeDrive) 38.dp else 28.dp
-                val seekBtnSize = if (isLandscapeDrive) 64.dp else 46.dp
-                val seekIconSize = if (isLandscapeDrive) 32.dp else 22.dp
+                val playPauseBtnSize = if (isLandscapeDrive) 96.dp else 60.dp
+                val playPauseIconSize = if (isLandscapeDrive) 52.dp else 30.dp
+                val skipBtnSize = if (isLandscapeDrive) 72.dp else 46.dp
+                val skipIconSize = if (isLandscapeDrive) 38.dp else 22.dp
+                val seekBtnSize = if (isLandscapeDrive) 64.dp else 40.dp
+                val seekIconSize = if (isLandscapeDrive) 32.dp else 18.dp
 
                 Column(
                     modifier = Modifier
@@ -1027,6 +1028,14 @@ fun FullOfflinePlayerScreen(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            FilledTonalButton(
+                                onClick = { onAddToPlaylist(liveItem) },
+                                modifier = Modifier.testTag("full_player_add_playlist")
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add to Playlist")
+                            }
                             if (hasMp4Video) {
                                 FilledTonalButton(
                                     onClick = { onShareItem(liveItem, false) },
