@@ -767,6 +767,7 @@ fun OfflineYouTubeApp(
                                         focusedDiagnosticClipId = clipId
                                         showCacheDiagnosticsDialog = true
                                     },
+                                    playlists = playlists,
                                     keepScreenAwake = settings.keepScreenAwakeDuringPlayback
                                 )
                             }

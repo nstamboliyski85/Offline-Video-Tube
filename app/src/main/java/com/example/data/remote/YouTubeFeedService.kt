@@ -1496,6 +1496,7 @@ class YouTubeFeedService {
             val isAudioOnly: Boolean,
             val userAgent: String? = null,
             val cookieHeader: String? = null,
+            val refererUrl: String? = null,
             val sourceLabel: String,
             val attemptTrace: List<String> = emptyList()
         ) : CacheStreamResolutionResult()
@@ -2081,6 +2082,7 @@ class YouTubeFeedService {
         videoId: String,
         cookieHeader: String?,
         allowHls: Boolean = true,
+        poToken: String? = null,
         diagOut: StringBuilder? = null
     ): PlaybackResolutionResult.Stream? {
         return runCatching {
@@ -2145,6 +2147,7 @@ class YouTubeFeedService {
                         userAgent = DESKTOP_USER_AGENT,
                         playerJsPath = playerJsPath,
                         cookieHeader = cookieHeader,
+                        poToken = poToken,
                         diagOut = diagOut
                     )
                 ) {
@@ -2611,6 +2614,7 @@ class YouTubeFeedService {
                         isAudioOnly = isAudio,
                         userAgent = effUa,
                         cookieHeader = effCookie,
+                        refererUrl = effReferer,
                         sourceLabel = "Web Player Progressive",
                         attemptTrace = trace
                     )
@@ -2663,6 +2667,7 @@ class YouTubeFeedService {
                                     isAudioOnly = isAudio,
                                     userAgent = effUa,
                                     cookieHeader = effCookie,
+                                    refererUrl = effReferer,
                                     sourceLabel = "Web Player JSON Progressive",
                                     attemptTrace = trace
                                 )
@@ -3077,7 +3082,8 @@ class YouTubeFeedService {
         client: InnerTubeClientConfig,
         cookieHeader: String?,
         sapisidAuth: String?,
-        watchContext: WatchPageContext?
+        watchContext: WatchPageContext?,
+        poToken: String? = null
     ): RawPlayerJsonFetchResult {
         return runCatching {
             val isWebOrTvClient = client.youtubeClientId != null
@@ -3103,11 +3109,20 @@ class YouTubeFeedService {
                     })
                 }
             }
+            val effPot = poToken?.takeIf { it.isNotBlank() }
             val payload = JSONObject().apply {
                 put("videoId", videoId)
                 put("context", contextObj)
                 put("contentCheckOk", true)
                 put("racyCheckOk", true)
+                if (isWebOrTvClient && effPot != null) {
+                    put(
+                        "serviceIntegrityDimensions",
+                        JSONObject().apply {
+                            put("poToken", effPot)
+                        }
+                    )
+                }
                 if (isWebOrTvClient) {
                     watchContext?.sts?.let { sts ->
                         put(
@@ -3175,7 +3190,8 @@ class YouTubeFeedService {
 
     suspend fun resolveProgressiveStreamForCache(
         videoId: String,
-        preferAudioOnly: Boolean = false
+        preferAudioOnly: Boolean = false,
+        excludeSourceLabels: Set<String> = emptySet()
     ): CacheStreamResolutionResult = withContext(Dispatchers.IO) {
         val cookieHeader = getYouTubeCookieHeader()
         val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
@@ -3184,34 +3200,53 @@ class YouTubeFeedService {
         var lastBlockReason: String? = null
         var sawHlsOnly = false
 
+        fun isSourceExcluded(label: String): Boolean {
+            if (excludeSourceLabels.isEmpty()) return false
+            return excludeSourceLabels.any { excluded ->
+                label.equals(excluded, ignoreCase = true) ||
+                    (excluded.endsWith(" (WebM)", ignoreCase = true) &&
+                        label.equals(excluded.removeSuffix(" (WebM)"), ignoreCase = true)) ||
+                    label.equals("$excluded (WebM)", ignoreCase = true)
+            }
+        }
+
         val allClients = buildInnerTubeClientList(signedIn = signedIn)
         val fastClients = if (!signedIn) allClients.filter { !it.sendAuth && it.youtubeClientId == null } else emptyList()
         val otherClients = if (!signedIn) allClients.filterNot { !it.sendAuth && it.youtubeClientId == null } else allClients
-        trace += "Resolver context: signedIn=$signedIn (cookie=${!cookieHeader.isNullOrBlank()}, sapisid=$hasSapisidAuth), fastClients=${fastClients.size}, mainClients=${otherClients.size}"
+        trace += "Resolver context: signedIn=$signedIn (cookie=${!cookieHeader.isNullOrBlank()}, sapisid=$hasSapisidAuth), fastClients=${fastClients.size}, mainClients=${otherClients.size}" +
+            if (excludeSourceLabels.isNotEmpty()) ", excluded=${excludeSourceLabels.joinToString(",")}" else ""
 
         // 1. Public privacy mirrors (Piped / Invidious / Cobalt) first for instant unblocked MP4/Audio
-        fetchPublicMirrorStream(
-            videoId = videoId,
-            preferAudioOnly = preferAudioOnly,
-            allowHls = false,
-            timeoutMs = 7000L
-        )?.let { mirrorRes ->
-            if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
-                val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
-                return@withContext CacheStreamResolutionResult.DirectStream(
-                    url = mirrorRes.url,
-                    isAudioOnly = isAudio,
-                    userAgent = mirrorRes.userAgent,
-                    cookieHeader = null,
-                    sourceLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive",
-                    attemptTrace = trace
-                )
+        if (!isSourceExcluded("Public Mirror Progressive")) {
+            fetchPublicMirrorStream(
+                videoId = videoId,
+                preferAudioOnly = preferAudioOnly,
+                allowHls = false,
+                timeoutMs = 7000L
+            )?.let { mirrorRes ->
+                val mirrorLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive"
+                if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true) && !isSourceExcluded(mirrorLabel)) {
+                    val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
+                    return@withContext CacheStreamResolutionResult.DirectStream(
+                        url = mirrorRes.url,
+                        isAudioOnly = isAudio,
+                        userAgent = mirrorRes.userAgent,
+                        cookieHeader = null,
+                        sourceLabel = mirrorLabel,
+                        attemptTrace = trace
+                    )
+                }
             }
         }
         trace += "Public mirrors: no progressive stream on initial check"
 
         // 2. Fast native progressive InnerTube clients (ANDROID_VR, ANDROID, ANDROID_MUSIC, ANDROID_TESTSUITE, etc.)
         for (client in fastClients) {
+            val clientLabel = "InnerTube (${client.clientName})"
+            if (isSourceExcluded(clientLabel)) {
+                trace += "$clientLabel: skipped (excluded from retry)"
+                continue
+            }
             when (
                 val res = fetchInnerTubeStream(
                     videoId = videoId,
@@ -3240,7 +3275,7 @@ class YouTubeFeedService {
                                 isAudioOnly = isAudio,
                                 userAgent = res.userAgent,
                                 cookieHeader = null,
-                                sourceLabel = "InnerTube (${client.clientName})",
+                                sourceLabel = clientLabel,
                                 attemptTrace = trace
                             )
                         }
@@ -3272,11 +3307,18 @@ class YouTubeFeedService {
         } ?: effectivePlayerJsPath?.let { WatchPageContext(playerJsPath = it) }
 
         for (client in otherClients) {
+            val clientLabel = "InnerTube (${client.clientName})"
+            if (isSourceExcluded(clientLabel)) {
+                trace += "$clientLabel: skipped (excluded from retry)"
+                continue
+            }
             val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
                 buildSapisidAuthHeader(cookieHeader, client.origin)
             } else {
                 null
             }
+            val clientPoToken = if (client.youtubeClientId != null) effectivePoToken else null
+            val clientReferer = if (client.youtubeClientId != null) "${client.origin}/" else null
             val progDiag = StringBuilder()
             when (
                 val res = fetchInnerTubeStream(
@@ -3287,6 +3329,7 @@ class YouTubeFeedService {
                     cookieHeader = cookieHeader,
                     sapisidAuth = clientSapisidAuth,
                     watchContext = watchContext,
+                    poToken = clientPoToken,
                     diagOut = progDiag
                 )
             ) {
@@ -3298,7 +3341,8 @@ class YouTubeFeedService {
                             allowHls = false,
                             allowUmp = false,
                             userAgent = res.userAgent,
-                            cookieHeader = res.cookieHeader
+                            cookieHeader = res.cookieHeader,
+                            refererUrl = clientReferer
                         )
                         if (ok) {
                             val isAudio = preferAudioOnly || res.url.contains("mime=audio", ignoreCase = true)
@@ -3307,7 +3351,8 @@ class YouTubeFeedService {
                                 isAudioOnly = isAudio,
                                 userAgent = res.userAgent,
                                 cookieHeader = res.cookieHeader,
-                                sourceLabel = "InnerTube (${client.clientName})",
+                                refererUrl = clientReferer,
+                                sourceLabel = clientLabel,
                                 attemptTrace = trace
                             )
                         }
@@ -3325,131 +3370,170 @@ class YouTubeFeedService {
         }
 
         // 3. Direct HTML ytInitialPlayerResponse progressive formats
-        watchContext?.playerResponse?.let { playerJson ->
-            val hlsUrl = playerJson.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty()
-            if (hlsUrl.startsWith("http")) sawHlsOnly = true
-            val htmlDiag = StringBuilder()
-            val htmlRes = extractPlayableFromPlayerJson(
-                json = playerJson,
-                preferAudioOnly = preferAudioOnly,
-                allowHls = false,
-                userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
-                playerJsPath = effectivePlayerJsPath,
-                cookieHeader = cookieHeader,
-                diagOut = htmlDiag
-            )
-            if (htmlRes is PlaybackResolutionResult.Stream && !htmlRes.isHls && !htmlRes.url.contains(".m3u8", true)) {
-                val (ok, detail) = Companion.verifyStreamWithDiagnostics(
-                    client = httpClient,
-                    streamUrl = htmlRes.url,
+        if (!isSourceExcluded("YouTube Watch HTML")) {
+            watchContext?.playerResponse?.let { playerJson ->
+                val hlsUrl = playerJson.optJSONObject("streamingData")?.optString("hlsManifestUrl").orEmpty()
+                if (hlsUrl.startsWith("http")) sawHlsOnly = true
+                val htmlDiag = StringBuilder()
+                val htmlRes = extractPlayableFromPlayerJson(
+                    json = playerJson,
+                    preferAudioOnly = preferAudioOnly,
                     allowHls = false,
-                    allowUmp = false,
-                    userAgent = htmlRes.userAgent,
-                    cookieHeader = htmlRes.cookieHeader
+                    userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
+                    playerJsPath = effectivePlayerJsPath,
+                    cookieHeader = cookieHeader,
+                    poToken = effectivePoToken,
+                    diagOut = htmlDiag
                 )
-                if (ok) {
-                    val isAudio = preferAudioOnly || htmlRes.url.contains("mime=audio", ignoreCase = true)
-                    return@withContext CacheStreamResolutionResult.DirectStream(
-                        url = htmlRes.url,
-                        isAudioOnly = isAudio,
+                if (htmlRes is PlaybackResolutionResult.Stream && !htmlRes.isHls && !htmlRes.url.contains(".m3u8", true)) {
+                    val watchRef = if (watchContext.userAgent?.contains("Mobile", ignoreCase = true) == true) {
+                        "https://m.youtube.com/"
+                    } else {
+                        "https://www.youtube.com/"
+                    }
+                    val (ok, detail) = Companion.verifyStreamWithDiagnostics(
+                        client = httpClient,
+                        streamUrl = htmlRes.url,
+                        allowHls = false,
+                        allowUmp = false,
                         userAgent = htmlRes.userAgent,
                         cookieHeader = htmlRes.cookieHeader,
-                        sourceLabel = "YouTube Watch HTML",
-                        attemptTrace = trace
+                        refererUrl = watchRef
                     )
+                    if (ok) {
+                        val isAudio = preferAudioOnly || htmlRes.url.contains("mime=audio", ignoreCase = true)
+                        return@withContext CacheStreamResolutionResult.DirectStream(
+                            url = htmlRes.url,
+                            isAudioOnly = isAudio,
+                            userAgent = htmlRes.userAgent,
+                            cookieHeader = htmlRes.cookieHeader,
+                            refererUrl = watchRef,
+                            sourceLabel = "YouTube Watch HTML",
+                            attemptTrace = trace
+                        )
+                    }
+                    trace += "Watch HTML: stream rejected ($detail) [${summarizeStreamUrlForLog(htmlRes.url)}]"
+                } else if (htmlRes is PlaybackResolutionResult.Blocked) {
+                    val extra = htmlDiag.toString().takeIf { it.isNotBlank() }?.let { " [$it]" } ?: ""
+                    trace += "Watch HTML: ${htmlRes.reason}$extra"
+                } else {
+                    trace += "Watch HTML: skipped HLS progressive stream"
                 }
-                trace += "Watch HTML: stream rejected ($detail) [${summarizeStreamUrlForLog(htmlRes.url)}]"
-            } else if (htmlRes is PlaybackResolutionResult.Blocked) {
-                val extra = htmlDiag.toString().takeIf { it.isNotBlank() }?.let { " [$it]" } ?: ""
-                trace += "Watch HTML: ${htmlRes.reason}$extra"
-            } else {
-                trace += "Watch HTML: skipped HLS progressive stream"
+            } ?: run {
+                trace += "Watch HTML: unavailable"
             }
-        } ?: run {
-            trace += "Watch HTML: unavailable"
+        } else {
+            trace += "YouTube Watch HTML: skipped (excluded from retry)"
         }
 
         // 4. YouTube Embed page progressive formats
-        val embedDiag = StringBuilder()
-        val embedRes = fetchEmbedPageStream(videoId, cookieHeader, allowHls = false, diagOut = embedDiag)
-        if (embedRes != null && !embedRes.isHls && !embedRes.url.contains(".m3u8", ignoreCase = true)) {
-            val (ok, detail) = Companion.verifyStreamWithDiagnostics(
-                client = httpClient,
-                streamUrl = embedRes.url,
+        if (!isSourceExcluded("YouTube Embed HTML")) {
+            val embedDiag = StringBuilder()
+            val embedRes = fetchEmbedPageStream(
+                videoId = videoId,
+                cookieHeader = cookieHeader,
                 allowHls = false,
-                allowUmp = false,
-                userAgent = embedRes.userAgent,
-                cookieHeader = embedRes.cookieHeader
+                poToken = effectivePoToken,
+                diagOut = embedDiag
             )
-            if (ok) {
-                val isAudio = preferAudioOnly || embedRes.url.contains("mime=audio", ignoreCase = true)
-                return@withContext CacheStreamResolutionResult.DirectStream(
-                    url = embedRes.url,
-                    isAudioOnly = isAudio,
+            if (embedRes != null && !embedRes.isHls && !embedRes.url.contains(".m3u8", ignoreCase = true)) {
+                val (ok, detail) = Companion.verifyStreamWithDiagnostics(
+                    client = httpClient,
+                    streamUrl = embedRes.url,
+                    allowHls = false,
+                    allowUmp = false,
                     userAgent = embedRes.userAgent,
                     cookieHeader = embedRes.cookieHeader,
-                    sourceLabel = "YouTube Embed HTML",
-                    attemptTrace = trace
+                    refererUrl = "https://www.youtube.com/"
                 )
+                if (ok) {
+                    val isAudio = preferAudioOnly || embedRes.url.contains("mime=audio", ignoreCase = true)
+                    return@withContext CacheStreamResolutionResult.DirectStream(
+                        url = embedRes.url,
+                        isAudioOnly = isAudio,
+                        userAgent = embedRes.userAgent,
+                        cookieHeader = embedRes.cookieHeader,
+                        refererUrl = "https://www.youtube.com/",
+                        sourceLabel = "YouTube Embed HTML",
+                        attemptTrace = trace
+                    )
+                }
+                trace += "Embed HTML: stream rejected ($detail) [${summarizeStreamUrlForLog(embedRes.url)}]"
+            } else {
+                val reasonText = embedDiag.toString().ifBlank { "no progressive format" }
+                trace += "Embed HTML: $reasonText"
             }
-            trace += "Embed HTML: stream rejected ($detail) [${summarizeStreamUrlForLog(embedRes.url)}]"
         } else {
-            val reasonText = embedDiag.toString().ifBlank { "no progressive format" }
-            trace += "Embed HTML: $reasonText"
+            trace += "YouTube Embed HTML: skipped (excluded from retry)"
         }
 
         // 5. Public privacy mirrors (progressive MP4/WebM or Cobalt only; allowHls = false)
-        fetchPublicMirrorStream(
-            videoId = videoId,
-            preferAudioOnly = preferAudioOnly,
-            allowHls = false,
-            timeoutMs = 8500L
-        )?.let { mirrorRes ->
-            if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true)) {
-                val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
-                return@withContext CacheStreamResolutionResult.DirectStream(
-                    url = mirrorRes.url,
-                    isAudioOnly = isAudio,
-                    userAgent = mirrorRes.userAgent,
-                    cookieHeader = null,
-                    sourceLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive",
-                    attemptTrace = trace
-                )
+        if (!isSourceExcluded("Public Mirror Progressive")) {
+            fetchPublicMirrorStream(
+                videoId = videoId,
+                preferAudioOnly = preferAudioOnly,
+                allowHls = false,
+                timeoutMs = 8500L
+            )?.let { mirrorRes ->
+                val mirrorLabel = mirrorRes.sourceLabel ?: "Public Mirror Progressive"
+                if (!mirrorRes.isHls && !mirrorRes.url.contains(".m3u8", ignoreCase = true) && !isSourceExcluded(mirrorLabel)) {
+                    val isAudio = preferAudioOnly || mirrorRes.url.contains("mime=audio", ignoreCase = true)
+                    return@withContext CacheStreamResolutionResult.DirectStream(
+                        url = mirrorRes.url,
+                        isAudioOnly = isAudio,
+                        userAgent = mirrorRes.userAgent,
+                        cookieHeader = null,
+                        sourceLabel = mirrorLabel,
+                        attemptTrace = trace
+                    )
+                }
             }
         }
         trace += "Public mirrors: no progressive ${if (preferAudioOnly) "audio" else "MP4"} stream"
 
         // 6. Adaptive Video + Audio pair from Watch HTML or InnerTube (muxed locally into MP4/WebM)
         if (!preferAudioOnly) {
-            watchContext?.playerResponse?.let { playerJson ->
-                extractAdaptivePairFromPlayerJson(
-                    json = playerJson,
-                    userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
-                    playerJsPath = effectivePlayerJsPath,
-                    cookieHeader = cookieHeader,
-                    sourceLabel = "Watch HTML Adaptive Pair",
-                    poToken = effectivePoToken,
-                    traceOut = trace
-                )?.let { pair ->
-                    return@withContext pair.copy(attemptTrace = trace)
+            if (!isSourceExcluded("Watch HTML Adaptive Pair")) {
+                watchContext?.playerResponse?.let { playerJson ->
+                    extractAdaptivePairFromPlayerJson(
+                        json = playerJson,
+                        userAgent = watchContext.userAgent ?: DESKTOP_USER_AGENT,
+                        playerJsPath = effectivePlayerJsPath,
+                        cookieHeader = cookieHeader,
+                        sourceLabel = "Watch HTML Adaptive Pair",
+                        poToken = effectivePoToken,
+                        refererUrl = if (watchContext.userAgent?.contains("Mobile", true) == true) "https://m.youtube.com/" else "https://www.youtube.com/",
+                        traceOut = trace
+                    )?.let { pair ->
+                        return@withContext pair.copy(attemptTrace = trace)
+                    }
                 }
+            } else {
+                trace += "Watch HTML Adaptive Pair: skipped (excluded from retry)"
             }
             for (client in allClients) {
+                val adaptiveLabel = "InnerTube Adaptive (${client.clientName})"
+                if (isSourceExcluded(adaptiveLabel)) {
+                    trace += "$adaptiveLabel: skipped (excluded from retry)"
+                    continue
+                }
                 val clientSapisidAuth = if (client.sendAuth && !cookieHeader.isNullOrBlank()) {
                     buildSapisidAuthHeader(cookieHeader, client.origin)
                 } else {
                     null
                 }
+                val clientPoToken = if (client.youtubeClientId != null) effectivePoToken else null
                 val fetchRes = fetchInnerTubeRawPlayerJson(
                     videoId = videoId,
                     client = client,
                     cookieHeader = cookieHeader,
                     sapisidAuth = clientSapisidAuth,
-                    watchContext = watchContext
+                    watchContext = watchContext,
+                    poToken = clientPoToken
                 )
                 val rawJson = fetchRes.json
                 if (rawJson == null) {
-                    trace += "InnerTube Adaptive (${client.clientName}): player JSON failed (${fetchRes.errorDetail ?: "unknown"})"
+                    trace += "$adaptiveLabel: player JSON failed (${fetchRes.errorDetail ?: "unknown"})"
                     continue
                 }
                 extractAdaptivePairFromPlayerJson(
@@ -3457,8 +3541,9 @@ class YouTubeFeedService {
                     userAgent = client.userAgent,
                     playerJsPath = effectivePlayerJsPath,
                     cookieHeader = fetchRes.effectiveCookie,
-                    sourceLabel = "InnerTube Adaptive (${client.clientName})",
+                    sourceLabel = adaptiveLabel,
                     poToken = effectivePoToken,
+                    refererUrl = if (client.youtubeClientId != null) "${client.origin}/" else null,
                     traceOut = trace
                 )?.let { pair ->
                     return@withContext pair.copy(attemptTrace = trace)
@@ -3596,6 +3681,7 @@ class YouTubeFeedService {
         cookieHeader: String?,
         sapisidAuth: String?,
         watchContext: WatchPageContext?,
+        poToken: String? = null,
         diagOut: StringBuilder? = null
     ): PlaybackResolutionResult {
         return runCatching {
@@ -3622,11 +3708,20 @@ class YouTubeFeedService {
                     })
                 }
             }
+            val effPot = poToken?.takeIf { it.isNotBlank() }
             val payload = JSONObject().apply {
                 put("videoId", videoId)
                 put("context", contextObj)
                 put("contentCheckOk", true)
                 put("racyCheckOk", true)
+                if (isWebOrTvClient && effPot != null) {
+                    put(
+                        "serviceIntegrityDimensions",
+                        JSONObject().apply {
+                            put("poToken", effPot)
+                        }
+                    )
+                }
                 if (isWebOrTvClient) {
                     watchContext?.sts?.let { sts ->
                         put(
@@ -3697,6 +3792,7 @@ class YouTubeFeedService {
                     userAgent = client.userAgent,
                     playerJsPath = watchContext?.playerJsPath,
                     cookieHeader = effectiveCookie,
+                    poToken = if (isWebOrTvClient) poToken else null,
                     diagOut = diagOut
                 )
             }
@@ -3715,6 +3811,7 @@ class YouTubeFeedService {
         userAgent: String,
         playerJsPath: String?,
         cookieHeader: String? = null,
+        poToken: String? = null,
         diagOut: StringBuilder? = null
     ): PlaybackResolutionResult {
         val playability = json.optJSONObject("playabilityStatus")
@@ -3756,7 +3853,7 @@ class YouTubeFeedService {
             }
             if (bestAudioUrl != null) {
                 return PlaybackResolutionResult.Stream(
-                    url = bestAudioUrl,
+                    url = appendPoTokenIfMissing(bestAudioUrl, poToken),
                     isHls = false,
                     userAgent = userAgent,
                     cookieHeader = cookieHeader
@@ -3790,7 +3887,7 @@ class YouTubeFeedService {
         }
         if (bestVideoUrl != null) {
             return PlaybackResolutionResult.Stream(
-                url = bestVideoUrl,
+                url = appendPoTokenIfMissing(bestVideoUrl, poToken),
                 isHls = false,
                 userAgent = userAgent,
                 cookieHeader = cookieHeader
@@ -4804,30 +4901,42 @@ class YouTubeFeedService {
                         return@use false to "rejected UMP payload (allowUmp=false)"
                     }
                     if (resp.isSuccessful || resp.code == 405 || resp.code == 416 || resp.code == 206) {
-                        // Guard against unauthenticated ANDROID streams that allow bytes 0..2MB and HTTP 403 at 2MB+
-                        val isGoogleVideoWithoutPot = streamUrl.contains("googlevideo.com", ignoreCase = true) &&
+                        // Guard against 2MB/4MB-capped googlevideo streams (e.g. unauthenticated or non-browser ANDROID/IOS)
+                        val shouldProbeDeepOffsets = streamUrl.contains("googlevideo.com", ignoreCase = true) &&
                             !streamUrl.contains(".m3u8", ignoreCase = true) &&
-                            extractPoTokenFromUrl(streamUrl).isNullOrBlank()
-                        if (isGoogleVideoWithoutPot) {
-                            val deepReqBuilder = Request.Builder()
-                                .url(streamUrl)
-                                .header("User-Agent", effectiveUa)
-                                .header("Accept", "*/*")
-                                .header("Range", "bytes=2200000-2201023")
-                            if (isYouTubeRelated && isBrowserUa) {
-                                deepReqBuilder.header("Origin", origin)
-                                deepReqBuilder.header("Referer", refererUrl?.takeIf { it.isNotBlank() } ?: "$origin/")
-                            }
-                            if (!cookieHeader.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
-                                deepReqBuilder.header("Cookie", cookieHeader)
-                            }
-                            val deepBlockedCode = runCatching {
-                                client.newCall(deepReqBuilder.build()).execute().use { deepResp ->
-                                    if (deepResp.code == 403 || deepResp.code == 401) deepResp.code else null
+                            (extractPoTokenFromUrl(streamUrl).isNullOrBlank() || !isBrowserUa)
+                        if (shouldProbeDeepOffsets) {
+                            for (offset in selectDeepProbeOffsets(streamUrl)) {
+                                val deepReqBuilder = Request.Builder()
+                                    .url(streamUrl)
+                                    .header("User-Agent", effectiveUa)
+                                    .header("Accept", "*/*")
+                                    .header("Range", "bytes=$offset-${offset + 1023L}")
+                                if (isYouTubeRelated && isBrowserUa) {
+                                    deepReqBuilder.header("Origin", origin)
+                                    deepReqBuilder.header("Referer", refererUrl?.takeIf { it.isNotBlank() } ?: "$origin/")
                                 }
-                            }.getOrNull()
-                            if (deepBlockedCode != null) {
-                                return@use false to "HTTP $deepBlockedCode at 2.2MB offset (2MB-capped without pot)"
+                                if (!cookieHeader.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
+                                    deepReqBuilder.header("Cookie", cookieHeader)
+                                }
+                                var stopProbingOffsets = false
+                                val deepBlockedCode = runCatching {
+                                    client.newCall(deepReqBuilder.build()).execute().use { deepResp ->
+                                        if (deepResp.code == 416) {
+                                            stopProbingOffsets = true
+                                            null
+                                        } else if (deepResp.code == 403 || deepResp.code == 401) {
+                                            deepResp.code
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                }.getOrNull()
+                                if (deepBlockedCode != null) {
+                                    val mbLabel = String.format(java.util.Locale.US, "%.1fMB", offset / 1_000_000.0)
+                                    return@use false to "HTTP $deepBlockedCode at $mbLabel offset (range-capped stream)"
+                                }
+                                if (stopProbingOffsets) break
                             }
                         }
                         val containerTag = when {
@@ -4842,6 +4951,27 @@ class YouTubeFeedService {
             }.getOrElse { err ->
                 false to "exception: ${err::class.java.simpleName}: ${err.message ?: "unknown"}"
             }
+        }
+
+        internal fun selectDeepProbeOffsets(streamUrl: String): List<Long> {
+            val clen = Pattern.compile("""[?&]clen=(\d+)""").matcher(streamUrl).let { m ->
+                if (m.find()) m.group(1)?.toLongOrNull() else null
+            }
+            if (clen != null) {
+                if (clen <= 65_536L) return emptyList()
+                val candidates = mutableListOf<Long>()
+                if (clen > 2_201_024L) {
+                    candidates += 2_200_000L
+                }
+                if (clen > 4_501_024L) {
+                    candidates += 4_500_000L
+                } else if (clen > 2_300_000L) {
+                    val tailProbe = (clen - 1024L).coerceAtLeast(2_200_000L)
+                    if (tailProbe !in candidates) candidates += tailProbe
+                }
+                return candidates
+            }
+            return listOf(2_200_000L, 4_500_000L)
         }
 
         suspend fun probeHealthyMirrorEmbedUrls(

@@ -1709,4 +1709,24 @@ class ExampleUnitTest {
         assertNull(com.example.data.remote.JsCipherEngine.decodeEvalResult("null"))
         assertNull(com.example.data.remote.JsCipherEngine.decodeEvalResult("undefined"))
     }
+
+    @Test
+    fun selectDeepProbeOffsets_covers2MbAnd4MbWithoutExceedingClen() {
+        assertEquals(
+            listOf(2_200_000L, 4_500_000L),
+            YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136")
+        )
+        assertEquals(
+            listOf(2_200_000L, 4_500_000L),
+            YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=12000000")
+        )
+        assertEquals(
+            listOf(2_200_000L, 3_500_000L - 1024L),
+            YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=3500000")
+        )
+        assertEquals(
+            emptyList<Long>(),
+            YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=32000")
+        )
+    }
 }

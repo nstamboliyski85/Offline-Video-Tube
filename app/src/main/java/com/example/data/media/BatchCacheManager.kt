@@ -381,164 +381,141 @@ class BatchCacheManager(
                     )
                 )
 
-                var resolvedStream = resolvePlayableStream(
-                    appContext = appContext,
-                    clip = clip,
-                    savedDirectUrl = if (forceRedownload) null else existing?.directStreamUrl,
-                    forceFresh = forceRedownload,
-                    skipRegisteredWebCapture = false
-                )
-                resolvedForSummary = resolvedStream
-                lastSourceLabel = resolvedStream.sourceLabel
-                if (resolvedStream.attemptTrace.isNotEmpty()) {
-                    accumulatedTrace.addAll(resolvedStream.attemptTrace)
-                }
-                streamHint = resolvedStream.url
-                resolvedAudioFallback = resolvedStream.isAudioOnly
+                val failedSources = linkedSetOf<String>()
+                val maxAttempts = if (clip.youtubeVideoId != null) 3 else 2
+                var attemptIndex = 0
+                var succeeded = false
+                var resolvedStream: ResolvedCacheStream? = null
 
-                repository.saveOrMarkWatched(
-                    clip.copy(
-                        directStreamUrl = if (resolvedStream.isAdaptivePair) null else resolvedStream.url,
-                        isDirectDownloadable = true
-                    )
-                )
-                if (!resolvedStream.isAdaptivePair) {
-                    AppCache.registerClipStream(
-                        context = appContext,
-                        clipId = clip.id,
-                        streamUrl = resolvedStream.url,
-                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
-                        userAgent = resolvedStream.userAgent,
-                        cookieHeader = resolvedStream.cookieHeader,
-                        refererUrl = resolvedStream.refererUrl
-                    )
-                }
-                recordDiagnostic(
-                    CacheDownloadDiagnosticEntry(
-                        clipId = clip.id,
-                        title = clip.title,
-                        stage = CacheDownloadStage.IN_PROGRESS,
-                        statusHeadline = if (resolvedStream.isAdaptivePair) {
-                            "Downloading & muxing adaptive video + audio..."
-                        } else {
-                            "Downloading stream to cache..."
-                        },
-                        sourceLabel = lastSourceLabel,
-                        attemptDetails = accumulatedTrace.takeIf { it.isNotEmpty() }?.joinToString("\n"),
-                        streamDebugSummary = buildCurrentDebugSummary()
-                    )
-                )
-
-                var validationError: String? = null
-                var attemptError: Throwable? = null
-                try {
-                    if (resolvedStream.isAdaptivePair) {
-                        downloadAndMuxAdaptivePairToSimpleCache(
+                while (attemptIndex < maxAttempts) {
+                    val isRetryAttempt = attemptIndex > 0
+                    if (isRetryAttempt) {
+                        accumulatedTrace += "--- Retrying with fresh fallback resolution (attempt ${attemptIndex + 1}/$maxAttempts, excluding=${failedSources.joinToString(",")}) ---"
+                        updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING, progressPercent = 0) }
+                        resolvedStream = resolvePlayableStream(
                             appContext = appContext,
                             clip = clip,
-                            resolved = resolvedStream
+                            savedDirectUrl = null,
+                            forceFresh = true,
+                            skipRegisteredWebCapture = true,
+                            excludeSourceLabels = failedSources
                         )
                     } else {
-                        writeStreamToSimpleCache(
+                        resolvedStream = resolvePlayableStream(
                             appContext = appContext,
-                            clipId = clip.id,
-                            streamUrl = resolvedStream.url,
-                            userAgent = resolvedStream.userAgent,
-                            cookieHeader = resolvedStream.cookieHeader,
-                            refererUrl = resolvedStream.refererUrl
+                            clip = clip,
+                            savedDirectUrl = if (forceRedownload) null else existing?.directStreamUrl,
+                            forceFresh = forceRedownload,
+                            skipRegisteredWebCapture = false,
+                            excludeSourceLabels = emptySet()
                         )
                     }
-                    validationError = AppCache.validateCachedClip(
-                        context = appContext,
-                        clipId = clip.id,
-                        expectedDurationSeconds = clip.durationSeconds,
-                        isAudioOnly = resolvedAudioFallback,
-                        directStreamUrl = resolvedStream.url,
-                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                    )
-                    if (validationError != null) {
-                        accumulatedTrace += "First attempt validation (${resolvedStream.sourceLabel}): $validationError"
-                    }
-                } catch (firstErr: Throwable) {
-                    if (firstErr is CancellationException) throw firstErr
-                    attemptError = firstErr
-                    lastStackTrace = firstErr.stackTraceToString()
-                    accumulatedTrace += "First attempt (${resolvedStream.sourceLabel}) failed: ${firstErr.localizedMessage ?: firstErr::class.java.simpleName}"
-                }
 
-                if (attemptError != null || validationError != null) {
+                    val activeStream = resolvedStream
+                    resolvedForSummary = activeStream
+                    lastSourceLabel = activeStream.sourceLabel
+                    if (activeStream.attemptTrace.isNotEmpty()) {
+                        accumulatedTrace.addAll(activeStream.attemptTrace)
+                    }
+                    streamHint = activeStream.url
+                    resolvedAudioFallback = activeStream.isAudioOnly
+
+                    repository.saveOrMarkWatched(
+                        clip.copy(
+                            directStreamUrl = if (activeStream.isAdaptivePair) null else activeStream.url,
+                            isDirectDownloadable = true
+                        )
+                    )
+                    if (!activeStream.isAdaptivePair) {
+                        AppCache.registerClipStream(
+                            context = appContext,
+                            clipId = clip.id,
+                            streamUrl = activeStream.url,
+                            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
+                            userAgent = activeStream.userAgent,
+                            cookieHeader = activeStream.cookieHeader,
+                            refererUrl = activeStream.refererUrl
+                        )
+                    }
+                    recordDiagnostic(
+                        CacheDownloadDiagnosticEntry(
+                            clipId = clip.id,
+                            title = clip.title,
+                            stage = CacheDownloadStage.IN_PROGRESS,
+                            statusHeadline = if (activeStream.isAdaptivePair) {
+                                "Downloading & muxing adaptive video + audio..."
+                            } else {
+                                "Downloading stream to cache..."
+                            },
+                            sourceLabel = lastSourceLabel,
+                            attemptDetails = accumulatedTrace.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+                            streamDebugSummary = buildCurrentDebugSummary()
+                        )
+                    )
+
+                    var validationError: String? = null
+                    var attemptError: Throwable? = null
+                    try {
+                        if (activeStream.isAdaptivePair) {
+                            downloadAndMuxAdaptivePairToSimpleCache(
+                                appContext = appContext,
+                                clip = clip,
+                                resolved = activeStream
+                            )
+                        } else {
+                            writeStreamToSimpleCache(
+                                appContext = appContext,
+                                clipId = clip.id,
+                                streamUrl = activeStream.url,
+                                userAgent = activeStream.userAgent,
+                                cookieHeader = activeStream.cookieHeader,
+                                refererUrl = activeStream.refererUrl
+                            )
+                        }
+                        validationError = AppCache.validateCachedClip(
+                            context = appContext,
+                            clipId = clip.id,
+                            expectedDurationSeconds = clip.durationSeconds,
+                            isAudioOnly = resolvedAudioFallback,
+                            directStreamUrl = activeStream.url,
+                            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                        )
+                        if (validationError != null) {
+                            accumulatedTrace += "Attempt ${attemptIndex + 1} validation (${activeStream.sourceLabel}): $validationError"
+                        }
+                    } catch (err: Throwable) {
+                        if (err is CancellationException) throw err
+                        attemptError = err
+                        lastStackTrace = err.stackTraceToString()
+                        accumulatedTrace += "Attempt ${attemptIndex + 1} (${activeStream.sourceLabel}) failed: ${err.localizedMessage ?: err::class.java.simpleName}"
+                    }
+
+                    if (attemptError == null && validationError == null) {
+                        succeeded = true
+                        break
+                    }
+
                     // Purge only buffered media bytes while preserving WebView capture metadata for retries
                     AppCache.clearBufferedCacheOnly(
                         context = appContext,
                         clipId = clip.id,
-                        directStreamUrl = resolvedStream.url,
+                        directStreamUrl = activeStream.url,
                         youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                     )
-                    val canRetryFresh = resolvedStream.fromRegisteredCache || !forceRedownload
-                    if (!canRetryFresh && attemptError != null) {
-                        throw attemptError
+                    if (!activeStream.fromRegisteredCache) {
+                        failedSources += activeStream.sourceLabel
                     }
-                    if (validationError != null && forceRedownload && !resolvedStream.fromRegisteredCache) {
-                        throw IllegalStateException(validationError)
+
+                    val hasNextAttempt = attemptIndex + 1 < maxAttempts &&
+                        (activeStream.fromRegisteredCache || clip.youtubeVideoId != null)
+                    if (!hasNextAttempt) {
+                        if (attemptError != null) throw attemptError
+                        throw IllegalStateException(validationError ?: "Cached stream validation failed.")
                     }
-                    accumulatedTrace += "--- Retrying with fresh fallback resolution ---"
-                    updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING, progressPercent = 0) }
-                    resolvedStream = resolvePlayableStream(
-                        appContext = appContext,
-                        clip = clip,
-                        savedDirectUrl = null,
-                        forceFresh = true,
-                        skipRegisteredWebCapture = true
-                    )
-                    resolvedForSummary = resolvedStream
-                    lastSourceLabel = resolvedStream.sourceLabel
-                    if (resolvedStream.attemptTrace.isNotEmpty()) {
-                        accumulatedTrace.addAll(resolvedStream.attemptTrace)
-                    }
-                    streamHint = resolvedStream.url
-                    resolvedAudioFallback = resolvedStream.isAudioOnly
-                    if (!resolvedStream.isAdaptivePair) {
-                        AppCache.registerClipStream(
-                            context = appContext,
-                            clipId = clip.id,
-                            streamUrl = resolvedStream.url,
-                            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
-                            userAgent = resolvedStream.userAgent,
-                            cookieHeader = resolvedStream.cookieHeader,
-                            refererUrl = resolvedStream.refererUrl
-                        )
-                        writeStreamToSimpleCache(
-                            appContext = appContext,
-                            clipId = clip.id,
-                            streamUrl = resolvedStream.url,
-                            userAgent = resolvedStream.userAgent,
-                            cookieHeader = resolvedStream.cookieHeader,
-                            refererUrl = resolvedStream.refererUrl
-                        )
-                    } else {
-                        downloadAndMuxAdaptivePairToSimpleCache(
-                            appContext = appContext,
-                            clip = clip,
-                            resolved = resolvedStream
-                        )
-                    }
-                    val retryValidation = AppCache.validateCachedClip(
-                        context = appContext,
-                        clipId = clip.id,
-                        expectedDurationSeconds = clip.durationSeconds,
-                        isAudioOnly = resolvedAudioFallback,
-                        directStreamUrl = resolvedStream.url,
-                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                    )
-                    if (retryValidation != null) {
-                        AppCache.clearBufferedCacheOnly(
-                            context = appContext,
-                            clipId = clip.id,
-                            directStreamUrl = resolvedStream.url,
-                            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                        )
-                        throw IllegalStateException(retryValidation)
-                    }
+                    attemptIndex++
+                }
+                if (!succeeded) {
+                    throw IllegalStateException("All stream download attempts failed.")
                 }
                 AppCache.markClipFullyBuffered(appContext, clip.id)
             }
@@ -758,7 +735,8 @@ class BatchCacheManager(
         clip: YouTubeFeedClip,
         savedDirectUrl: String?,
         forceFresh: Boolean,
-        skipRegisteredWebCapture: Boolean = false
+        skipRegisteredWebCapture: Boolean = false,
+        excludeSourceLabels: Set<String> = emptySet()
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
@@ -820,7 +798,11 @@ class BatchCacheManager(
                 }
             }
 
-            val res = feedService.resolveProgressiveStreamForCache(videoId, preferAudioOnly = false)
+            val res = feedService.resolveProgressiveStreamForCache(
+                videoId = videoId,
+                preferAudioOnly = false,
+                excludeSourceLabels = excludeSourceLabels
+            )
             feedService.getLastDiscoveredPlayerJsPath()?.let { discoveredPath ->
                 AppCache.registerGlobalPlayerJsPath(appContext, discoveredPath)
             }
@@ -828,6 +810,7 @@ class BatchCacheManager(
                 is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
                     return ResolvedCacheStream(
                         url = res.url,
+                        refererUrl = res.refererUrl,
                         userAgent = res.userAgent,
                         cookieHeader = res.cookieHeader,
                         isAudioOnly = res.isAudioOnly,
@@ -935,7 +918,7 @@ class BatchCacheManager(
             "https://www.youtube.com"
         }
         val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
-            ?: if (isYouTubeRelated) feedService.getYouTubeCookieHeader()
+            ?: if (isYouTubeRelated && isBrowserUa) feedService.getYouTubeCookieHeader()
             else if (!isYouTubeRelated) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
             else null
 
@@ -947,11 +930,11 @@ class BatchCacheManager(
         } else {
             reqBuilder.header("User-Agent", YouTubeFeedService.MOBILE_USER_AGENT)
         }
-        if (isYouTubeRelated) {
-            reqBuilder.header("Referer", refererUrl ?: "$effectiveOrigin/")
+        if (isYouTubeRelated && isBrowserUa) {
+            reqBuilder.header("Referer", refererUrl?.takeIf { it.isNotBlank() } ?: "$effectiveOrigin/")
             reqBuilder.header("Origin", effectiveOrigin)
         }
-        if (!effectiveCookie.isNullOrBlank()) {
+        if (!effectiveCookie.isNullOrBlank() && (isBrowserUa || !isYouTubeRelated)) {
             reqBuilder.header("Cookie", effectiveCookie)
         }
 
