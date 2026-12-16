@@ -1,9 +1,17 @@
 package com.example
 
 import com.example.data.local.AudioAnimationMode
+import com.example.data.local.ContainerTrackTarget
+import com.example.data.local.RestoredContainerReconciler
+import com.example.data.local.RestoredContainerRuleStore
+import com.example.data.local.RestoredContainerType
 import com.example.data.local.UserSettings
+import com.example.data.local.buildRuleFromTarget
+import com.example.data.local.extractCanonicalYouTubeId
 import com.example.data.local.filterSearchSuggestions
 import com.example.data.local.mergeRecentSearchQueries
+import com.example.data.local.normalizeLooseSongTitleKey
+import com.example.data.local.scoreEntityMatchForRule
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
 import com.example.data.media.CacheSpanRecord
@@ -1906,4 +1914,247 @@ class ExampleUnitTest {
         assertEquals(setOf(clipA.id, clipB.id), fakeDao.getPlaylistCrossRefs(p1).map { it.mediaId }.toSet())
         assertEquals(setOf(clipB.id), fakeDao.getPlaylistCrossRefs(p2).map { it.mediaId }.toSet())
     }
+
+    @Test
+    fun normalizeMediaMatchKey_preservesDistinctUnicodeSongNames() {
+        val cyrillicA = normalizeMediaMatchKey("Papi Hans - Умирам да живея (Official Video).mp4")
+        val cyrillicB = normalizeMediaMatchKey("Papi Hans - Кеф (Official Video).mp4")
+        assertTrue(cyrillicA.isNotBlank())
+        assertTrue(cyrillicB.isNotBlank())
+        assertTrue(cyrillicA != cyrillicB)
+    }
+
+    @Test
+    fun restoredContainerMatcher_matchesByYouTubeIdAndLooseSongTitleAndDecodesLegacyBackups() {
+        assertEquals(
+            "6iaxDxHUWP8",
+            extractCanonicalYouTubeId(sourceUrl = "https://youtu.be/6iaxDxHUWP8?si=abc")
+        )
+        assertEquals(
+            "6iaxDxHUWP8",
+            extractCanonicalYouTubeId(mediaId = "yt_6iaxDxHUWP8")
+        )
+        assertEquals(
+            normalizeLooseSongTitleKey("Rammstein - Mein Land"),
+            normalizeLooseSongTitleKey("Rammstein - Mein Land (Official 4K Video)_a1b2.mp4")
+        )
+
+        val legacyJson = """
+            {
+              "themePreference": "DARK",
+              "wifiOnlyDownload": false,
+              "chargingOnlyOvernight": false,
+              "overnightEnabled": false,
+              "overnightHour": 2,
+              "overnightMinute": 0,
+              "audioQualityKbps": 320,
+              "autoExtractAudioOnDownload": true,
+              "audioAnimationMode": "ANIMATED",
+              "backgroundPlaybackEnabled": true,
+              "audioVisualizerStyle": "Vinyl Video",
+              "recentSearches": [],
+              "youtubeCookieHeader": null,
+              "clips": [
+                { "id": "local_dead1234", "title": "Rammstein - Mein Land", "sourceUrl": "" }
+              ],
+              "playlists": [
+                { "name": "Rock Mix", "mediaIds": ["local_dead1234", "yt_6iaxDxHUWP8"] },
+                { "name": "Gym Mix", "mediaIds": ["local_dead1234"] }
+              ]
+            }
+        """.trimIndent()
+        val decoded = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            .decodeFromString<AppSettingsBackup>(legacyJson)
+        assertEquals(1, decoded.clips.size)
+        assertEquals("", decoded.clips[0].sourceUrl)
+        assertEquals(2, decoded.playlists.size)
+        assertEquals(listOf("local_dead1234", "yt_6iaxDxHUWP8"), decoded.playlists[0].mediaIds)
+    }
+
+    @Test
+    fun restoredContainerReconciler_relinksDownloadedYouTubeClipsToTwoPlaylistsAndReplacesDeadStubs() =
+        kotlinx.coroutines.test.runTest {
+            val mediaRows = linkedMapOf<String, com.example.data.model.MediaItemEntity>()
+            val playlists = mutableListOf<com.example.data.model.PlaylistEntity>()
+            val playlistRefs = mutableListOf<com.example.data.model.PlaylistMediaCrossRef>()
+            var nextId = 1L
+
+            val fakeDao = object : com.example.data.local.MediaDao {
+                override fun observeAllMedia() = kotlinx.coroutines.flow.flowOf(mediaRows.values.toList())
+                override fun observeWatchedClips() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+                override fun observeOfflineVideos() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+                override fun observeOfflineAudio() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+                override fun observeQueueAndBookmarks() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+                override suspend fun getMediaById(id: String) = mediaRows[id]
+                override suspend fun getMediaByIds(ids: List<String>) = ids.mapNotNull { mediaRows[it] }
+                override suspend fun getAllMediaSnapshot() = mediaRows.values.toList()
+                override suspend fun getPendingDownloadItems() = emptyList<com.example.data.model.MediaItemEntity>()
+                override suspend fun getBookmarkedNotCompleted() = emptyList<com.example.data.model.MediaItemEntity>()
+                override suspend fun insertMediaIfMissingWithRowId(item: com.example.data.model.MediaItemEntity): Long =
+                    if (mediaRows.containsKey(item.id)) -1L else {
+                        mediaRows[item.id] = item
+                        1L
+                    }
+                override suspend fun insertMediaIfMissing(item: com.example.data.model.MediaItemEntity) {
+                    mediaRows.putIfAbsent(item.id, item)
+                }
+                override suspend fun updateMedia(item: com.example.data.model.MediaItemEntity) {
+                    if (mediaRows.containsKey(item.id)) mediaRows[item.id] = item
+                }
+                override suspend fun markWatched(id: String, watchedAt: Long) {}
+                override suspend fun updatePlaybackPosition(id: String, positionMs: Long) {}
+                override suspend fun setBookmarked(id: String, bookmarked: Boolean) {}
+                override suspend fun updateDirectStreamUrl(id: String, streamUrl: String) {}
+                override suspend fun updateDownloadQueueState(
+                    id: String,
+                    status: com.example.data.model.DownloadStatus,
+                    downloadType: com.example.data.model.DownloadMediaType,
+                    scheduledTimeMillis: Long?,
+                    errorMessage: String?
+                ) {}
+                override suspend fun updateDownloadProgress(
+                    id: String,
+                    status: com.example.data.model.DownloadStatus,
+                    progress: Int,
+                    downloadedBytes: Long,
+                    totalBytes: Long,
+                    localVideoPath: String?,
+                    localAudioPath: String?,
+                    errorMessage: String?
+                ) {}
+                override suspend fun updateAudioExtraction(
+                    id: String,
+                    status: com.example.data.model.ExtractionStatus,
+                    progress: Int,
+                    localAudioPath: String?,
+                    bitrateKbps: Int,
+                    errorMessage: String?
+                ) {}
+                override suspend fun updateSavedLocationLabel(id: String, locationLabel: String?) {}
+                override suspend fun updateTitleAndArtist(id: String, title: String, artist: String) {}
+                override suspend fun deleteMediaById(id: String) {
+                    mediaRows.remove(id)
+                    playlistRefs.removeAll { it.mediaId == id }
+                }
+                override fun observeFoldersWithContent() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.FolderWithContent>())
+                override suspend fun getAllFoldersSnapshot() = emptyList<com.example.data.model.FolderEntity>()
+                override suspend fun insertFolder(folder: com.example.data.model.FolderEntity) = 1L
+                override suspend fun updateFolder(folderId: Long, name: String, description: String, iconKey: String) {}
+                override suspend fun deleteFolder(folderId: Long) {}
+                override suspend fun addMediaToFolder(crossRef: com.example.data.model.FolderMediaCrossRef) {}
+                override suspend fun removeMediaFromFolder(folderId: Long, mediaId: String) {}
+                override suspend fun getMaxFolderSortOrder(folderId: Long) = -1
+                override suspend fun getFolderCrossRefs(folderId: Long) = emptyList<com.example.data.model.FolderMediaCrossRef>()
+                override suspend fun updateFolderItemSortOrder(folderId: Long, mediaId: String, sortOrder: Int) {}
+                override fun observeFolderItemsOrdered(folderId: Long) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+                override fun observePlaylistsWithItems() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.PlaylistWithItems>())
+                override suspend fun getAllPlaylistsSnapshot() = playlists.toList()
+                override suspend fun insertPlaylist(playlist: com.example.data.model.PlaylistEntity): Long {
+                    val id = nextId++
+                    playlists += playlist.copy(id = id)
+                    return id
+                }
+                override suspend fun updatePlaylist(playlistId: Long, name: String, description: String, folderId: Long?) {}
+                override suspend fun movePlaylistToFolder(playlistId: Long, folderId: Long?) {}
+                override suspend fun deletePlaylist(playlistId: Long) {}
+                override suspend fun addMediaToPlaylist(crossRef: com.example.data.model.PlaylistMediaCrossRef) {
+                    if (playlistRefs.none { it.playlistId == crossRef.playlistId && it.mediaId == crossRef.mediaId }) {
+                        playlistRefs += crossRef
+                    }
+                }
+                override suspend fun removeMediaFromPlaylist(playlistId: Long, mediaId: String) {
+                    playlistRefs.removeAll { it.playlistId == playlistId && it.mediaId == mediaId }
+                }
+                override suspend fun getMaxPlaylistSortOrder(playlistId: Long) =
+                    playlistRefs.filter { it.playlistId == playlistId }.maxOfOrNull { it.sortOrder } ?: -1
+                override suspend fun getPlaylistCrossRefs(playlistId: Long) =
+                    playlistRefs.filter { it.playlistId == playlistId }.sortedBy { it.sortOrder }
+                override suspend fun updatePlaylistItemSortOrder(playlistId: Long, mediaId: String, sortOrder: Int) {
+                    playlistRefs.replaceAll { ref ->
+                        if (ref.playlistId == playlistId && ref.mediaId == mediaId) ref.copy(sortOrder = sortOrder) else ref
+                    }
+                }
+                override fun observePlaylistItemsOrdered(playlistId: Long) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            }
+
+            val ruleStore = RestoredContainerRuleStore.inMemory()
+            val reconciler = RestoredContainerReconciler(fakeDao, ruleStore)
+
+            val p1 = fakeDao.insertPlaylist(com.example.data.model.PlaylistEntity(name = "Rock Favorites"))
+            val p2 = fakeDao.insertPlaylist(com.example.data.model.PlaylistEntity(name = "Driving Mix"))
+
+            // Stub from backup that had a local_* ID before wipe (no file on disk)
+            val deadStub = com.example.data.model.MediaItemEntity(
+                id = "local_old999",
+                title = "Rammstein - Mein Land",
+                channelName = "Rammstein Official",
+                sourceUrl = ""
+            )
+            fakeDao.insertMediaIfMissing(deadStub)
+
+            val meinLandTarget = ContainerTrackTarget(
+                mediaId = "local_old999",
+                title = "Rammstein - Mein Land",
+                channelName = "Rammstein Official",
+                sourceUrl = ""
+            )
+            val laichzeitTarget = ContainerTrackTarget(
+                mediaId = "yt_yh6lt1QgPQQ",
+                title = "Laichzeit",
+                channelName = "Rammstein Official",
+                sourceUrl = "https://www.youtube.com/watch?v=yh6lt1QgPQQ",
+                youtubeVideoId = "yh6lt1QgPQQ"
+            )
+
+            reconciler.recordRules(
+                listOf(
+                    buildRuleFromTarget(RestoredContainerType.PLAYLIST, "Rock Favorites", meinLandTarget, 0),
+                    buildRuleFromTarget(RestoredContainerType.PLAYLIST, "Rock Favorites", laichzeitTarget, 1),
+                    buildRuleFromTarget(RestoredContainerType.PLAYLIST, "Driving Mix", meinLandTarget, 0)
+                )
+            )
+            reconciler.reconcileAllRules()
+
+            // Before downloading yt_6iaxDxHUWP8, local_old999 stub is in both playlists
+            assertEquals(listOf("local_old999"), fakeDao.getPlaylistCrossRefs(p1).map { it.mediaId })
+            assertEquals(listOf("local_old999"), fakeDao.getPlaylistCrossRefs(p2).map { it.mediaId })
+
+            // Now user searches/caches/downloads Mein Land & Laichzeit from YouTube (with valid offline files)
+            val tempMeinLand = java.io.File.createTempFile("mein_land", ".mp4").apply {
+                writeBytes(ByteArray(64) { 1 })
+                deleteOnExit()
+            }
+            val tempLaichzeit = java.io.File.createTempFile("laichzeit", ".mp4").apply {
+                writeBytes(ByteArray(64) { 2 })
+                deleteOnExit()
+            }
+            val ytMeinLand = com.example.data.model.MediaItemEntity(
+                id = "yt_6iaxDxHUWP8",
+                title = "Rammstein - Mein Land (Official 4K Video)",
+                channelName = "Rammstein Official",
+                sourceUrl = "https://www.youtube.com/watch?v=6iaxDxHUWP8",
+                youtubeVideoId = "6iaxDxHUWP8",
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED,
+                localVideoPath = tempMeinLand.absolutePath
+            )
+            val ytLaichzeit = com.example.data.model.MediaItemEntity(
+                id = "yt_yh6lt1QgPQQ",
+                title = "Laichzeit",
+                channelName = "Rammstein Official",
+                sourceUrl = "https://www.youtube.com/watch?v=yh6lt1QgPQQ",
+                youtubeVideoId = "yh6lt1QgPQQ",
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED,
+                localVideoPath = tempLaichzeit.absolutePath
+            )
+
+            assertTrue(scoreEntityMatchForRule(ytMeinLand, ruleStore.getRules()[0]) > scoreEntityMatchForRule(deadStub, ruleStore.getRules()[0]))
+
+            fakeDao.upsertMedia(ytMeinLand)
+            reconciler.reconcileForMedia(ytMeinLand)
+            fakeDao.upsertMedia(ytLaichzeit)
+            reconciler.reconcileForMedia(ytLaichzeit)
+
+            assertEquals(listOf("yt_6iaxDxHUWP8", "yt_yh6lt1QgPQQ"), fakeDao.getPlaylistCrossRefs(p1).map { it.mediaId })
+            assertEquals(listOf("yt_6iaxDxHUWP8"), fakeDao.getPlaylistCrossRefs(p2).map { it.mediaId })
+        }
 }

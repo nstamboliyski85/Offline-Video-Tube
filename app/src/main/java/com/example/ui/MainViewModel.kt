@@ -6,10 +6,16 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.AudioAnimationMode
+import com.example.data.local.ContainerTrackTarget
 import com.example.data.local.MediaRepository
+import com.example.data.local.RestoredFolderRestoreSpec
+import com.example.data.local.RestoredPlaylistRestoreSpec
 import com.example.data.local.StorageDestination
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.UserSettings
+import com.example.data.local.extractCanonicalYouTubeId
+import com.example.data.local.hasValidLocalMedia
+import com.example.data.local.normalizeLooseSongTitleKey
 import com.example.data.media.AppCache
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
@@ -1369,6 +1375,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val appContext = getApplication<Application>()
         if (isClipAlreadyOffline(clip)) {
+            viewModelScope.launch {
+                repository.reconcileRestoredLinksForMediaId(clip.id)
+            }
             if (autoExtractAudio) {
                 val saved = allMedia.value.firstOrNull { it.id == clip.id }
                 if (saved != null && !saved.isOfflineAudioAvailable) {
@@ -1409,6 +1418,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (clips.isEmpty()) return
         val appContext = getApplication<Application>()
+        val alreadyOfflineClips = clips.filter { isClipAlreadyOffline(it) }
+        if (alreadyOfflineClips.isNotEmpty()) {
+            viewModelScope.launch {
+                alreadyOfflineClips.forEach { repository.reconcileRestoredLinksForMediaId(it.id) }
+            }
+        }
         val pendingClips = clips.filterNot { clip ->
             isClipAlreadyOffline(clip) && (!autoExtractAudio || allMedia.value.firstOrNull { it.id == clip.id }?.isOfflineAudioAvailable == true)
         }
@@ -1687,6 +1702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bitrateKbps = userSettings.value.audioQualityKbps
                     )
                 }
+                repository.reconcileRestoredLinksForMediaId(entity.id)
 
                 var resolvedLocationLabel = "App Offline Storage (${if (isAudioOnly) "offline_audio" else "offline_videos"}/${outFile.name})"
                 when (destination) {
@@ -1932,6 +1948,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             localAudioPath = item.localAudioPath,
                             errorMessage = null
                         )
+                        repository.reconcileRestoredLinksForMediaId(item.id)
                     }
                 }
             }
@@ -2834,7 +2851,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         audioExtractionProgress = 100,
                         savedLocationLabel = savedLabel
                     )
-                    database.mediaDao().upsertMedia(cutEntity)
+                    repository.saveCutMedia(cutEntity)
 
                     _mp3CutterState.update {
                         it.copy(
@@ -3219,12 +3236,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportAppSettingsJson(): String {
         val mediaById = linkedMapOf<String, MediaClipBackup>()
         allMedia.value.forEach { entity ->
-            if (entity.sourceUrl.isNotBlank()) {
-                mediaById[entity.id] = entity.toBackupRecord()
-            }
+            mediaById[entity.id] = entity.toBackupRecord()
         }
         cachedClips.value.forEach { cached ->
-            if (cached.clip.sourceUrl.isNotBlank() && cached.clip.id !in mediaById) {
+            if (cached.clip.id !in mediaById) {
                 mediaById[cached.clip.id] = cached.clip.toBackupRecord()
             }
         }
@@ -3234,7 +3249,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 name = entry.folder.name,
                 description = entry.folder.description,
                 iconKey = entry.folder.iconKey,
-                mediaIds = entry.items.map { it.id }
+                mediaIds = entry.items.map { it.id },
+                trackRefs = entry.items.map { item ->
+                    val record = mediaById[item.id]
+                    ContainerTrackTarget(
+                        mediaId = item.id,
+                        title = item.title,
+                        channelName = item.channelName,
+                        sourceUrl = record?.sourceUrl ?: item.sourceUrl,
+                        youtubeVideoId = extractCanonicalYouTubeId(
+                            youtubeVideoId = item.youtubeVideoId,
+                            mediaId = item.id,
+                            sourceUrl = record?.sourceUrl ?: item.sourceUrl
+                        )
+                    )
+                }
             )
         }
         val playlistBackups = playlistsWithItems.value.map { entry ->
@@ -3242,7 +3271,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 name = entry.playlist.name,
                 description = entry.playlist.description,
                 folderName = entry.playlist.folderId?.let { folderNameById[it] },
-                mediaIds = entry.items.map { it.id }
+                mediaIds = entry.items.map { it.id },
+                trackRefs = entry.items.map { item ->
+                    val record = mediaById[item.id]
+                    ContainerTrackTarget(
+                        mediaId = item.id,
+                        title = item.title,
+                        channelName = item.channelName,
+                        sourceUrl = record?.sourceUrl ?: item.sourceUrl,
+                        youtubeVideoId = extractCanonicalYouTubeId(
+                            youtubeVideoId = item.youtubeVideoId,
+                            mediaId = item.id,
+                            sourceUrl = record?.sourceUrl ?: item.sourceUrl
+                        )
+                    )
+                }
             )
         }
         return encodeBackupObject(
@@ -3255,12 +3298,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun buildFullBackupJsonFromDatabase(): String {
         val mediaById = linkedMapOf<String, MediaClipBackup>()
         repository.getAllMediaSnapshot().forEach { entity ->
-            if (entity.sourceUrl.isNotBlank()) {
-                mediaById[entity.id] = entity.toBackupRecord()
-            }
+            mediaById[entity.id] = entity.toBackupRecord()
         }
         cachedClips.value.forEach { cached ->
-            if (cached.clip.sourceUrl.isNotBlank() && cached.clip.id !in mediaById) {
+            if (cached.clip.id !in mediaById) {
                 mediaById[cached.clip.id] = cached.clip.toBackupRecord()
             }
         }
@@ -3272,7 +3313,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 name = folder.name,
                 description = folder.description,
                 iconKey = folder.iconKey,
-                mediaIds = refs.map { it.mediaId }
+                mediaIds = refs.map { it.mediaId },
+                trackRefs = refs.map { ref ->
+                    val record = mediaById[ref.mediaId]
+                    ContainerTrackTarget(
+                        mediaId = ref.mediaId,
+                        title = record?.title.orEmpty(),
+                        channelName = record?.channelName.orEmpty(),
+                        sourceUrl = record?.sourceUrl.orEmpty(),
+                        youtubeVideoId = record?.youtubeVideoId
+                            ?: extractCanonicalYouTubeId(mediaId = ref.mediaId, sourceUrl = record?.sourceUrl)
+                    )
+                }
             )
         }
         val playlistBackups = repository.getAllPlaylistsSnapshot().map { playlist ->
@@ -3281,7 +3333,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 name = playlist.name,
                 description = playlist.description,
                 folderName = playlist.folderId?.let { folderNameById[it] },
-                mediaIds = refs.map { it.mediaId }
+                mediaIds = refs.map { it.mediaId },
+                trackRefs = refs.map { ref ->
+                    val record = mediaById[ref.mediaId]
+                    ContainerTrackTarget(
+                        mediaId = ref.mediaId,
+                        title = record?.title.orEmpty(),
+                        channelName = record?.channelName.orEmpty(),
+                        sourceUrl = record?.sourceUrl.orEmpty(),
+                        youtubeVideoId = record?.youtubeVideoId
+                            ?: extractCanonicalYouTubeId(mediaId = ref.mediaId, sourceUrl = record?.sourceUrl)
+                    )
+                }
             )
         }
         return encodeBackupObject(
@@ -3376,10 +3439,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             runCatching {
-                setThemePreference(ThemePreference.valueOf(backup.themePreference))
+                runCatching { ThemePreference.valueOf(backup.themePreference) }.getOrNull()?.let {
+                    setThemePreference(it)
+                }
                 setAudioQualityKbps(backup.audioQualityKbps)
                 setAutoExtractAudio(backup.autoExtractAudioOnDownload)
-                setAudioAnimationMode(AudioAnimationMode.valueOf(backup.audioAnimationMode))
+                runCatching { AudioAnimationMode.valueOf(backup.audioAnimationMode) }.getOrNull()?.let {
+                    setAudioAnimationMode(it)
+                }
                 setAudioVisualizerStyle(backup.audioVisualizerStyle)
                 setVinylTurntableTheme(backup.vinylTurntableTheme)
                 setBackgroundPlaybackEnabled(backup.backgroundPlaybackEnabled)
@@ -3413,6 +3480,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     refreshYouTubeSignInStatus()
                 }
 
+                val backupClipById = backup.clips.associateBy { it.id }
+                fun mergeOrderedTargets(
+                    trackRefs: List<ContainerTrackTarget>,
+                    mediaIds: List<String>
+                ): List<ContainerTrackTarget> {
+                    val merged = linkedMapOf<String, ContainerTrackTarget>()
+                    trackRefs.forEach { target ->
+                        if (target.mediaId.isNotBlank()) {
+                            val clip = backupClipById[target.mediaId]
+                            val ytId = extractCanonicalYouTubeId(
+                                youtubeVideoId = target.youtubeVideoId ?: clip?.youtubeVideoId,
+                                mediaId = target.mediaId,
+                                sourceUrl = target.sourceUrl.ifBlank { clip?.sourceUrl }
+                            )
+                            val fallbackUrl = target.sourceUrl
+                                .ifBlank { clip?.sourceUrl.orEmpty() }
+                                .ifBlank { ytId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty() }
+                            merged[target.mediaId] = target.copy(
+                                title = target.title.ifBlank { clip?.title.orEmpty() },
+                                channelName = target.channelName.ifBlank { clip?.channelName.orEmpty() },
+                                sourceUrl = fallbackUrl,
+                                youtubeVideoId = ytId
+                            )
+                        }
+                    }
+                    mediaIds.forEach { id ->
+                        if (id.isNotBlank() && id !in merged) {
+                            val clip = backupClipById[id]
+                            val ytId = extractCanonicalYouTubeId(
+                                youtubeVideoId = clip?.youtubeVideoId,
+                                mediaId = id,
+                                sourceUrl = clip?.sourceUrl
+                            )
+                            val fallbackUrl = clip?.sourceUrl.orEmpty().ifBlank {
+                                ytId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+                            }
+                            merged[id] = ContainerTrackTarget(
+                                mediaId = id,
+                                title = clip?.title.orEmpty(),
+                                channelName = clip?.channelName.orEmpty(),
+                                sourceUrl = fallbackUrl,
+                                youtubeVideoId = ytId
+                            )
+                        }
+                    }
+                    return merged.values.toList()
+                }
+
                 val restoredStats = if (
                     backup.clips.isNotEmpty() ||
                     backup.folders.isNotEmpty() ||
@@ -3420,27 +3535,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     val clipEntities = backup.clips.map { it.toEntity() }
                     val folderSpecs = backup.folders.map { folder ->
-                        Triple(
-                            FolderEntity(
+                        RestoredFolderRestoreSpec(
+                            folder = FolderEntity(
                                 name = folder.name,
                                 description = folder.description,
                                 iconKey = folder.iconKey
                             ),
-                            folder.mediaIds,
-                            Unit
+                            orderedTargets = mergeOrderedTargets(folder.trackRefs, folder.mediaIds)
                         )
                     }
                     val playlistSpecs = backup.playlists.map { playlist ->
-                        Triple(
-                            PlaylistEntity(
+                        RestoredPlaylistRestoreSpec(
+                            playlist = PlaylistEntity(
                                 name = playlist.name,
                                 description = playlist.description
                             ),
-                            playlist.folderName,
-                            playlist.mediaIds
+                            parentFolderName = playlist.folderName,
+                            orderedTargets = mergeOrderedTargets(playlist.trackRefs, playlist.mediaIds)
                         )
                     }
-                    repository.restoreLibraryFromBackup(clipEntities, folderSpecs, playlistSpecs)
+                    repository.restoreLibraryFromBackupWithTargets(clipEntities, folderSpecs, playlistSpecs)
                 } else {
                     Triple(0, 0, 0)
                 }
@@ -3448,35 +3562,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Auto-scan device OfflineVideoTube folders to relink any surviving local files
                 val discovered = MediaExportHelper.scanPublicOfflineFoldersForMedia(getApplication())
                 val (relinkedCount, importedCount) = repository.relinkOrImportDiscoveredMedia(discovered)
+                repository.reconcileAllRestoredContainerLinks()
 
-                // Check which restored remote clips still lack offline files to optionally offer batch download
-                if (backup.clips.isNotEmpty()) {
-                    val restoredIds = backup.clips.map { it.id }.distinct()
-                    val latestEntities = repository.getMediaByIds(restoredIds).associateBy { it.id }
-                    val missingDownloadableClips = backup.clips.mapNotNull { clip ->
-                        if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) return@mapNotNull null
-                        val current = latestEntities[clip.id]
-                        val hasVideo = current?.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
-                        val hasAudio = current?.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
-                        if (hasVideo || hasAudio) return@mapNotNull null
-                        if (clip.sourceUrl.isBlank()) return@mapNotNull null
-                        YouTubeFeedClip(
-                            id = clip.id,
-                            title = clip.title,
-                            channelName = clip.channelName,
-                            sourceUrl = clip.sourceUrl,
-                            directStreamUrl = if (clip.youtubeVideoId.isNullOrBlank()) clip.directStreamUrl else null,
-                            embedUrl = clip.embedUrl,
-                            platformName = clip.platformName,
-                            youtubeVideoId = clip.youtubeVideoId,
-                            thumbnailUrl = clip.thumbnailUrl,
-                            durationSeconds = clip.durationSeconds,
-                            isDirectDownloadable = !clip.directStreamUrl.isNullOrBlank()
-                        )
+                // Collect missing remote clips from backup.clips AND from playlist/folder track targets
+                val allSnapshot = repository.getAllMediaSnapshot()
+                val latestById = allSnapshot.associateBy { it.id }
+                val offlineYtIds = allSnapshot
+                    .filter { it.hasValidLocalMedia() }
+                    .mapNotNull { extractCanonicalYouTubeId(it.youtubeVideoId, it.id, it.sourceUrl) }
+                    .toSet()
+                val offlineLooseTitles = allSnapshot
+                    .filter { it.hasValidLocalMedia() }
+                    .map { normalizeLooseSongTitleKey(it.title) }
+                    .filter { it.length >= 4 }
+                    .toSet()
+
+                val candidateBackupClips = linkedMapOf<String, MediaClipBackup>()
+                backup.clips.forEach { clip ->
+                    if (clip.id.isNotBlank()) candidateBackupClips[clip.id] = clip
+                }
+                (backup.playlists.flatMap { it.trackRefs } + backup.folders.flatMap { it.trackRefs }).forEach { target ->
+                    if (target.mediaId.isNotBlank() && target.mediaId !in candidateBackupClips) {
+                        val ytId = extractCanonicalYouTubeId(target.youtubeVideoId, target.mediaId, target.sourceUrl)
+                        val url = target.sourceUrl.ifBlank {
+                            ytId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+                        }
+                        if (!ytId.isNullOrBlank() || url.startsWith("http", ignoreCase = true)) {
+                            candidateBackupClips[target.mediaId] = MediaClipBackup(
+                                id = target.mediaId,
+                                title = target.title.ifBlank { ytId?.let { "YouTube Video ($it)" } ?: target.mediaId },
+                                channelName = target.channelName.ifBlank { "YouTube" },
+                                sourceUrl = url,
+                                platformName = if (!ytId.isNullOrBlank()) "YouTube" else "Clip",
+                                youtubeVideoId = ytId,
+                                thumbnailUrl = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+                            )
+                        }
                     }
-                    if (missingDownloadableClips.isNotEmpty()) {
-                        _pendingRestoredClipsToDownload.value = missingDownloadableClips
+                }
+
+                val missingDownloadableClips = candidateBackupClips.values.mapNotNull { clip ->
+                    if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) return@mapNotNull null
+                    val current = latestById[clip.id]
+                    if (current?.hasValidLocalMedia() == true) return@mapNotNull null
+                    val ytId = extractCanonicalYouTubeId(clip.youtubeVideoId, clip.id, clip.sourceUrl)
+                    if (ytId != null && ytId in offlineYtIds) return@mapNotNull null
+                    val looseTitle = normalizeLooseSongTitleKey(clip.title)
+                    if (looseTitle.length >= 4 && looseTitle in offlineLooseTitles) return@mapNotNull null
+                    val resolvedUrl = clip.sourceUrl.ifBlank {
+                        ytId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
                     }
+                    if (resolvedUrl.isBlank()) return@mapNotNull null
+                    YouTubeFeedClip(
+                        id = clip.id,
+                        title = clip.title.ifBlank { ytId?.let { "YouTube Video ($it)" } ?: clip.id },
+                        channelName = clip.channelName,
+                        sourceUrl = resolvedUrl,
+                        directStreamUrl = if (ytId.isNullOrBlank()) clip.directStreamUrl else null,
+                        embedUrl = clip.embedUrl,
+                        platformName = clip.platformName,
+                        youtubeVideoId = ytId,
+                        thumbnailUrl = clip.thumbnailUrl ?: ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" },
+                        durationSeconds = clip.durationSeconds,
+                        isDirectDownloadable = !clip.directStreamUrl.isNullOrBlank()
+                    )
+                }
+                if (missingDownloadableClips.isNotEmpty()) {
+                    _pendingRestoredClipsToDownload.value = missingDownloadableClips
                 }
 
                 if (emitSuccessSnackbar) {
@@ -3494,6 +3646,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _snackbarEvents.tryEmit("Restored settings & profile from backup file")
                     }
                 }
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit("Backup restore failed: ${err.localizedMessage ?: "invalid backup"}")
             }
         }
         return true
@@ -3506,60 +3660,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
-private fun MediaItemEntity.toBackupRecord(): MediaClipBackup = MediaClipBackup(
-    id = id,
-    title = title,
-    channelName = channelName,
-    sourceUrl = sourceUrl,
-    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
-    embedUrl = embedUrl,
-    platformName = platformName,
-    youtubeVideoId = youtubeVideoId,
-    thumbnailUrl = thumbnailUrl,
-    durationSeconds = durationSeconds,
-    watchedAt = watchedAt,
-    createdAt = createdAt,
-    lastPlaybackPositionMs = lastPlaybackPositionMs,
-    isBookmarkedForDownload = isBookmarkedForDownload
-)
+private fun MediaItemEntity.toBackupRecord(): MediaClipBackup {
+    val resolvedYtId = extractCanonicalYouTubeId(youtubeVideoId, id, sourceUrl)
+    val resolvedSourceUrl = sourceUrl.ifBlank {
+        resolvedYtId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+    }
+    return MediaClipBackup(
+        id = id,
+        title = title,
+        channelName = channelName,
+        sourceUrl = resolvedSourceUrl,
+        directStreamUrl = if (resolvedYtId.isNullOrBlank()) directStreamUrl else null,
+        embedUrl = embedUrl,
+        platformName = platformName,
+        youtubeVideoId = resolvedYtId,
+        thumbnailUrl = thumbnailUrl,
+        durationSeconds = durationSeconds,
+        watchedAt = watchedAt,
+        createdAt = createdAt,
+        lastPlaybackPositionMs = lastPlaybackPositionMs,
+        isBookmarkedForDownload = isBookmarkedForDownload
+    )
+}
 
-private fun YouTubeFeedClip.toBackupRecord(): MediaClipBackup = MediaClipBackup(
-    id = id,
-    title = title,
-    channelName = channelName,
-    sourceUrl = sourceUrl,
-    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
-    embedUrl = embedUrl,
-    platformName = platformName,
-    youtubeVideoId = youtubeVideoId,
-    thumbnailUrl = thumbnailUrl,
-    durationSeconds = durationSeconds
-)
+private fun YouTubeFeedClip.toBackupRecord(): MediaClipBackup {
+    val resolvedYtId = extractCanonicalYouTubeId(youtubeVideoId, id, sourceUrl)
+    val resolvedSourceUrl = sourceUrl.ifBlank {
+        resolvedYtId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+    }
+    return MediaClipBackup(
+        id = id,
+        title = title,
+        channelName = channelName,
+        sourceUrl = resolvedSourceUrl,
+        directStreamUrl = if (resolvedYtId.isNullOrBlank()) directStreamUrl else null,
+        embedUrl = embedUrl,
+        platformName = platformName,
+        youtubeVideoId = resolvedYtId,
+        thumbnailUrl = thumbnailUrl,
+        durationSeconds = durationSeconds
+    )
+}
 
-private fun MediaClipBackup.toEntity(): MediaItemEntity = MediaItemEntity(
-    id = id,
-    title = title,
-    channelName = channelName,
-    sourceUrl = sourceUrl,
-    directStreamUrl = if (youtubeVideoId.isNullOrBlank()) directStreamUrl else null,
-    embedUrl = embedUrl,
-    platformName = platformName,
-    youtubeVideoId = youtubeVideoId,
-    thumbnailUrl = thumbnailUrl,
-    durationSeconds = durationSeconds,
-    watchedAt = if (watchedAt > 0L) watchedAt else System.currentTimeMillis(),
-    lastPlaybackPositionMs = lastPlaybackPositionMs,
-    isBookmarkedForDownload = isBookmarkedForDownload,
-    downloadStatus = DownloadStatus.NONE,
-    createdAt = if (createdAt > 0L) createdAt else System.currentTimeMillis()
-)
+private fun MediaClipBackup.toEntity(): MediaItemEntity {
+    val resolvedYtId = extractCanonicalYouTubeId(youtubeVideoId, id, sourceUrl)
+    val resolvedSourceUrl = sourceUrl.ifBlank {
+        resolvedYtId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+    }
+    return MediaItemEntity(
+        id = id,
+        title = title,
+        channelName = channelName,
+        sourceUrl = resolvedSourceUrl,
+        directStreamUrl = if (resolvedYtId.isNullOrBlank()) directStreamUrl else null,
+        embedUrl = embedUrl,
+        platformName = platformName,
+        youtubeVideoId = resolvedYtId,
+        thumbnailUrl = thumbnailUrl ?: resolvedYtId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" },
+        durationSeconds = durationSeconds,
+        watchedAt = if (watchedAt > 0L) watchedAt else System.currentTimeMillis(),
+        lastPlaybackPositionMs = lastPlaybackPositionMs,
+        isBookmarkedForDownload = isBookmarkedForDownload,
+        downloadStatus = DownloadStatus.NONE,
+        createdAt = if (createdAt > 0L) createdAt else System.currentTimeMillis()
+    )
+}
 
 @kotlinx.serialization.Serializable
 data class MediaClipBackup(
     val id: String,
     val title: String,
     val channelName: String = "",
-    val sourceUrl: String,
+    val sourceUrl: String = "",
     val directStreamUrl: String? = null,
     val embedUrl: String? = null,
     val platformName: String = "YouTube",
@@ -3577,7 +3749,8 @@ data class FolderBackup(
     val name: String,
     val description: String = "",
     val iconKey: String = "folder",
-    val mediaIds: List<String> = emptyList()
+    val mediaIds: List<String> = emptyList(),
+    val trackRefs: List<ContainerTrackTarget> = emptyList()
 )
 
 @kotlinx.serialization.Serializable
@@ -3585,7 +3758,8 @@ data class PlaylistBackup(
     val name: String,
     val description: String = "",
     val folderName: String? = null,
-    val mediaIds: List<String> = emptyList()
+    val mediaIds: List<String> = emptyList(),
+    val trackRefs: List<ContainerTrackTarget> = emptyList()
 )
 
 @kotlinx.serialization.Serializable

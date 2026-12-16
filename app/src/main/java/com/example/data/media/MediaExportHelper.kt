@@ -150,14 +150,19 @@ data class DiscoveredOfflineMedia(
     val localFilePath: String? = null
 )
 
+private val STRIP_KNOWN_EXT_REGEX = Regex(
+    "\\.(mp4|webm|mkv|mov|m4v|mp3|m4a|ogg|opus|wav|aac|flac)$",
+    RegexOption.IGNORE_CASE
+)
+
 fun normalizeMediaMatchKey(rawNameOrTitle: String): String {
-    val withoutExt = rawNameOrTitle.substringBeforeLast('.', rawNameOrTitle)
+    val withoutExt = rawNameOrTitle.trim().replace(STRIP_KNOWN_EXT_REGEX, "")
     val withoutCutSuffix = withoutExt
         .replace(Regex("_[0-9a-fA-F]{4}$"), "")
         .replace(Regex("_\\d{1,4}$"), "")
     return withoutCutSuffix
-        .lowercase()
-        .replace(Regex("[^a-z0-9]+"), "")
+        .lowercase(java.util.Locale.ROOT)
+        .replace(Regex("[^\\p{L}\\p{N}]+"), "")
 }
 
 object MediaExportHelper {

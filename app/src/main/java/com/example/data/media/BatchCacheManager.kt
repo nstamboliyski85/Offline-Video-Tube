@@ -304,6 +304,7 @@ class BatchCacheManager(
                         downloadedBytes = fileSize
                     )
                 )
+                repository.reconcileRestoredLinksForMediaId(clip.id)
                 AppCache.notifyCacheChanged()
                 return
             }
@@ -561,6 +562,8 @@ class BatchCacheManager(
                     )
                 }
             }
+
+            repository.reconcileRestoredLinksForMediaId(clip.id)
 
             val finalStatus = AppCache.getClipCacheStatus(
                 context = appContext,

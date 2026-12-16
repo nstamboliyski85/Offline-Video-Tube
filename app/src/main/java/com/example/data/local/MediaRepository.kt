@@ -29,8 +29,11 @@ import java.util.UUID
 
 class MediaRepository(
     private val context: Context,
-    private val dao: MediaDao
+    private val dao: MediaDao,
+    private val restoredRuleStore: RestoredContainerRuleStore = RestoredContainerRuleStore.fromContext(context)
 ) {
+    private val restoredReconciler = RestoredContainerReconciler(dao, restoredRuleStore)
+
     val allMedia: Flow<List<MediaItemEntity>> = dao.observeAllMedia()
     val watchedClips: Flow<List<MediaItemEntity>> = dao.observeWatchedClips()
     val offlineVideos: Flow<List<MediaItemEntity>> = dao.observeOfflineVideos()
@@ -45,37 +48,65 @@ class MediaRepository(
     fun observeOrderedFolderItems(folderId: Long): Flow<List<MediaItemEntity>> =
         dao.observeFolderItemsOrdered(folderId)
 
+    suspend fun reconcileRestoredLinksForMediaId(mediaId: String) {
+        val entity = dao.getMediaById(mediaId) ?: return
+        restoredReconciler.reconcileForMedia(entity)
+    }
+
+    suspend fun reconcileAllRestoredContainerLinks() {
+        restoredReconciler.reconcileAllRules()
+    }
+
+    suspend fun saveCutMedia(entity: MediaItemEntity): MediaItemEntity {
+        dao.upsertMedia(entity)
+        restoredReconciler.reconcileForMedia(entity)
+        return entity
+    }
+
     suspend fun saveOrMarkWatched(clip: YouTubeFeedClip): MediaItemEntity {
         val existing = dao.getMediaById(clip.id)
         val now = System.currentTimeMillis()
-        val persistedDirectUrl = if (!clip.youtubeVideoId.isNullOrBlank()) {
+        val resolvedYoutubeId = extractCanonicalYouTubeId(
+            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
+            mediaId = clip.id,
+            sourceUrl = clip.sourceUrl.ifBlank { existing?.sourceUrl }
+        )
+        val resolvedTitle = when {
+            existing != null && !isPlaceholderYouTubeTitle(existing.title) && isPlaceholderYouTubeTitle(clip.title) ->
+                existing.title
+            else -> clip.title.ifBlank { existing?.title.orEmpty() }
+        }
+        val persistedDirectUrl = if (!resolvedYoutubeId.isNullOrBlank()) {
             null
         } else {
             clip.directStreamUrl ?: existing?.directStreamUrl
         }
         val updated = existing?.copy(
-            title = clip.title.ifBlank { existing.title },
+            title = resolvedTitle,
             channelName = clip.channelName.ifBlank { existing.channelName },
+            sourceUrl = clip.sourceUrl.ifBlank { existing.sourceUrl },
             directStreamUrl = persistedDirectUrl,
             embedUrl = clip.embedUrl ?: existing.embedUrl,
             platformName = clip.platformName.ifBlank { existing.platformName },
+            youtubeVideoId = resolvedYoutubeId ?: existing.youtubeVideoId,
             thumbnailUrl = clip.thumbnailUrl ?: existing.thumbnailUrl,
             durationSeconds = if (clip.durationSeconds > 0L) clip.durationSeconds else existing.durationSeconds,
             watchedAt = now
         ) ?: MediaItemEntity(
             id = clip.id,
-            title = clip.title,
+            title = resolvedTitle.ifBlank { clip.id },
             channelName = clip.channelName,
             sourceUrl = clip.sourceUrl,
             directStreamUrl = persistedDirectUrl,
             embedUrl = clip.embedUrl,
             platformName = clip.platformName,
-            youtubeVideoId = clip.youtubeVideoId,
+            youtubeVideoId = resolvedYoutubeId,
             thumbnailUrl = clip.thumbnailUrl,
             durationSeconds = clip.durationSeconds,
             watchedAt = now
         )
         dao.upsertMedia(updated)
+        restoredReconciler.reconcileForMedia(updated)
         return updated
     }
 
@@ -120,23 +151,35 @@ class MediaRepository(
     ): MediaItemEntity {
         val existing = dao.getMediaById(clip.id)
         val status = if (scheduledTimeMillis != null) DownloadStatus.SCHEDULED else DownloadStatus.QUEUED
-        val persistedDirectUrl = if (!clip.youtubeVideoId.isNullOrBlank()) {
+        val resolvedYoutubeId = extractCanonicalYouTubeId(
+            youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId,
+            mediaId = clip.id,
+            sourceUrl = clip.sourceUrl.ifBlank { existing?.sourceUrl }
+        )
+        val resolvedTitle = when {
+            existing != null && !isPlaceholderYouTubeTitle(existing.title) && isPlaceholderYouTubeTitle(clip.title) ->
+                existing.title
+            else -> clip.title.ifBlank { existing?.title.orEmpty() }
+        }
+        val persistedDirectUrl = if (!resolvedYoutubeId.isNullOrBlank()) {
             null
         } else {
             clip.directStreamUrl ?: existing?.directStreamUrl
         }
         val entity = (existing ?: MediaItemEntity(
             id = clip.id,
-            title = clip.title,
+            title = resolvedTitle.ifBlank { clip.id },
             channelName = clip.channelName,
             sourceUrl = clip.sourceUrl,
             directStreamUrl = persistedDirectUrl,
             embedUrl = clip.embedUrl,
             platformName = clip.platformName,
-            youtubeVideoId = clip.youtubeVideoId,
+            youtubeVideoId = resolvedYoutubeId,
             thumbnailUrl = clip.thumbnailUrl,
             durationSeconds = clip.durationSeconds
         )).copy(
+            title = resolvedTitle.ifBlank { existing?.title ?: clip.id },
+            youtubeVideoId = resolvedYoutubeId ?: existing?.youtubeVideoId,
             directStreamUrl = persistedDirectUrl,
             embedUrl = clip.embedUrl ?: existing?.embedUrl,
             downloadStatus = status,
@@ -146,6 +189,7 @@ class MediaRepository(
             errorMessage = null
         )
         dao.upsertMedia(entity)
+        restoredReconciler.reconcileForMedia(entity)
         return entity
     }
 
@@ -241,6 +285,7 @@ class MediaRepository(
             savedLocationLabel = "App Offline Storage (${if (isAudio) "offline_audio" else "offline_videos"}/${targetFile.name})"
         )
         dao.upsertMedia(entity)
+        restoredReconciler.reconcileForMedia(entity)
         entity
     }
 
@@ -406,38 +451,140 @@ class MediaRepository(
         clips: List<MediaItemEntity>,
         folders: List<Triple<FolderEntity, List<String>, Unit>>,
         playlists: List<Triple<PlaylistEntity, String?, List<String>>>
+    ): Triple<Int, Int, Int> {
+        val clipById = clips.associateBy { it.id }
+        val folderSpecs = folders.map { (folderMeta, ids, _) ->
+            RestoredFolderRestoreSpec(
+                folder = folderMeta,
+                orderedTargets = ids.map { id ->
+                    val clip = clipById[id]
+                    ContainerTrackTarget(
+                        mediaId = id,
+                        title = clip?.title.orEmpty(),
+                        channelName = clip?.channelName.orEmpty(),
+                        sourceUrl = clip?.sourceUrl.orEmpty(),
+                        youtubeVideoId = clip?.youtubeVideoId
+                    )
+                }
+            )
+        }
+        val playlistSpecs = playlists.map { (playlistMeta, parentFolderName, ids) ->
+            RestoredPlaylistRestoreSpec(
+                playlist = playlistMeta,
+                parentFolderName = parentFolderName,
+                orderedTargets = ids.map { id ->
+                    val clip = clipById[id]
+                    ContainerTrackTarget(
+                        mediaId = id,
+                        title = clip?.title.orEmpty(),
+                        channelName = clip?.channelName.orEmpty(),
+                        sourceUrl = clip?.sourceUrl.orEmpty(),
+                        youtubeVideoId = clip?.youtubeVideoId
+                    )
+                }
+            )
+        }
+        return restoreLibraryFromBackupWithTargets(clips, folderSpecs, playlistSpecs)
+    }
+
+    suspend fun restoreLibraryFromBackupWithTargets(
+        clips: List<MediaItemEntity>,
+        folders: List<RestoredFolderRestoreSpec>,
+        playlists: List<RestoredPlaylistRestoreSpec>
     ): Triple<Int, Int, Int> = withContext(Dispatchers.IO) {
         var clipsRestored = 0
-        clips.forEach { clip ->
-            if (clip.id.isNotBlank() && clip.sourceUrl.isNotBlank()) {
-                val existing = dao.getMediaById(clip.id)
-                if (existing == null) {
-                    dao.insertMediaIfMissing(clip)
-                    clipsRestored++
-                } else {
-                    val resolvedVideoPath = clip.localVideoPath?.takeIf { File(it).exists() } ?: existing.localVideoPath
-                    val resolvedAudioPath = clip.localAudioPath?.takeIf { File(it).exists() } ?: existing.localAudioPath
-                    val merged = existing.copy(
-                        title = clip.title.ifBlank { existing.title },
-                        channelName = clip.channelName.ifBlank { existing.channelName },
-                        localVideoPath = resolvedVideoPath,
-                        localAudioPath = resolvedAudioPath,
-                        downloadStatus = if (resolvedVideoPath != null || resolvedAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
-                        savedLocationLabel = clip.savedLocationLabel?.takeIf { it.isNotBlank() } ?: existing.savedLocationLabel
-                    )
-                    dao.upsertMedia(merged)
+        val clipById = linkedMapOf<String, MediaItemEntity>()
+        clips.forEach { rawClip ->
+            if (rawClip.id.isBlank()) return@forEach
+            val resolvedYtId = extractCanonicalYouTubeId(
+                youtubeVideoId = rawClip.youtubeVideoId,
+                mediaId = rawClip.id,
+                sourceUrl = rawClip.sourceUrl
+            )
+            val normalizedSourceUrl = rawClip.sourceUrl.ifBlank {
+                if (!resolvedYtId.isNullOrBlank()) "https://www.youtube.com/watch?v=$resolvedYtId" else ""
+            }
+            val clip = rawClip.copy(
+                sourceUrl = normalizedSourceUrl,
+                youtubeVideoId = resolvedYtId,
+                thumbnailUrl = rawClip.thumbnailUrl ?: resolvedYtId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
+            )
+            clipById[clip.id] = clip
+            val existing = dao.getMediaById(clip.id)
+            if (existing == null) {
+                dao.insertMediaIfMissing(clip)
+                clipsRestored++
+            } else {
+                val resolvedVideoPath = clip.localVideoPath?.takeIf { File(it).exists() } ?: existing.localVideoPath
+                val resolvedAudioPath = clip.localAudioPath?.takeIf { File(it).exists() } ?: existing.localAudioPath
+                val betterTitle = when {
+                    !isPlaceholderYouTubeTitle(clip.title) -> clip.title
+                    existing.title.isNotBlank() -> existing.title
+                    else -> clip.title
                 }
+                val merged = existing.copy(
+                    title = betterTitle,
+                    channelName = clip.channelName.ifBlank { existing.channelName },
+                    sourceUrl = clip.sourceUrl.ifBlank { existing.sourceUrl },
+                    youtubeVideoId = clip.youtubeVideoId ?: existing.youtubeVideoId,
+                    thumbnailUrl = clip.thumbnailUrl ?: existing.thumbnailUrl,
+                    localVideoPath = resolvedVideoPath,
+                    localAudioPath = resolvedAudioPath,
+                    downloadStatus = if (resolvedVideoPath != null || resolvedAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
+                    savedLocationLabel = clip.savedLocationLabel?.takeIf { it.isNotBlank() } ?: existing.savedLocationLabel
+                )
+                dao.upsertMedia(merged)
             }
         }
+
+        // Synthesize missing entities referenced by folders/playlists when clips list omitted them
+        val allTargets = folders.flatMap { it.orderedTargets } + playlists.flatMap { it.orderedTargets }
+        allTargets.forEach { target ->
+            if (target.mediaId.isBlank()) return@forEach
+            if (dao.getMediaById(target.mediaId) != null) return@forEach
+            val fromClips = clipById[target.mediaId]
+            if (fromClips != null) {
+                dao.insertMediaIfMissing(fromClips)
+                return@forEach
+            }
+            val ytId = extractCanonicalYouTubeId(target.youtubeVideoId, target.mediaId, target.sourceUrl)
+            val fallbackSourceUrl = target.sourceUrl.ifBlank {
+                if (!ytId.isNullOrBlank()) "https://www.youtube.com/watch?v=$ytId" else ""
+            }
+            val hasUsefulInfo = target.title.isNotBlank() || !ytId.isNullOrBlank() || fallbackSourceUrl.isNotBlank()
+            if (hasUsefulInfo) {
+                val stubTitle = target.title.ifBlank {
+                    if (!ytId.isNullOrBlank()) "YouTube Video ($ytId)" else "Restored Track (${target.mediaId})"
+                }
+                dao.insertMediaIfMissing(
+                    MediaItemEntity(
+                        id = target.mediaId,
+                        title = stubTitle,
+                        channelName = target.channelName.ifBlank { if (!ytId.isNullOrBlank()) "YouTube" else "Restored" },
+                        sourceUrl = fallbackSourceUrl,
+                        platformName = if (!ytId.isNullOrBlank()) "YouTube" else "Restored",
+                        youtubeVideoId = ytId,
+                        thumbnailUrl = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" },
+                        watchedAt = System.currentTimeMillis(),
+                        downloadStatus = DownloadStatus.NONE
+                    )
+                )
+                clipsRestored++
+            }
+        }
+
+        val generatedRules = mutableListOf<RestoredContainerRule>()
 
         val folderByName = dao.getAllFoldersSnapshot()
             .associateBy { it.name.trim().lowercase() }
             .toMutableMap()
         var foldersRestored = 0
-        folders.forEach { (folderMeta, orderedMediaIds, _) ->
+        folders.forEach { spec ->
+            val folderMeta = spec.folder
             val key = folderMeta.name.trim().lowercase()
             if (key.isBlank()) return@forEach
-            val targetFolder = folderByName[key] ?: run {
+            val existingFolder = folderByName[key]
+            if (existingFolder == null) {
                 val newId = dao.insertFolder(
                     FolderEntity(
                         name = folderMeta.name.trim(),
@@ -445,20 +592,22 @@ class MediaRepository(
                         iconKey = folderMeta.iconKey.ifBlank { "folder" }
                     )
                 )
-                val created = FolderEntity(
+                folderByName[key] = FolderEntity(
                     id = newId,
                     name = folderMeta.name.trim(),
                     description = folderMeta.description.trim(),
                     iconKey = folderMeta.iconKey.ifBlank { "folder" }
                 )
-                folderByName[key] = created
                 foldersRestored++
-                created
             }
-            orderedMediaIds.forEach { mediaId ->
-                if (dao.getMediaById(mediaId) != null) {
-                    runCatching { addMediaToFolder(targetFolder.id, mediaId) }
-                }
+            spec.orderedTargets.forEachIndexed { index, target ->
+                val enrichedTarget = enrichTargetFromClips(target, clipById[target.mediaId])
+                generatedRules += buildRuleFromTarget(
+                    containerType = RestoredContainerType.FOLDER,
+                    containerDisplayName = folderMeta.name.trim(),
+                    target = enrichedTarget,
+                    sortIndex = index
+                )
             }
         }
 
@@ -466,15 +615,17 @@ class MediaRepository(
             .associateBy { it.name.trim().lowercase() }
             .toMutableMap()
         var playlistsRestored = 0
-        playlists.forEach { (playlistMeta, parentFolderName, orderedMediaIds) ->
+        playlists.forEach { spec ->
+            val playlistMeta = spec.playlist
             val key = playlistMeta.name.trim().lowercase()
             if (key.isBlank()) return@forEach
-            val resolvedFolderId = parentFolderName
+            val resolvedFolderId = spec.parentFolderName
                 ?.trim()
                 ?.lowercase()
                 ?.takeIf { it.isNotBlank() }
                 ?.let { folderByName[it]?.id }
-            val targetPlaylist = playlistByName[key] ?: run {
+            val existingPlaylist = playlistByName[key]
+            if (existingPlaylist == null) {
                 val newId = dao.insertPlaylist(
                     PlaylistEntity(
                         name = playlistMeta.name.trim(),
@@ -482,24 +633,42 @@ class MediaRepository(
                         folderId = resolvedFolderId
                     )
                 )
-                val created = PlaylistEntity(
+                playlistByName[key] = PlaylistEntity(
                     id = newId,
                     name = playlistMeta.name.trim(),
                     description = playlistMeta.description.trim(),
                     folderId = resolvedFolderId
                 )
-                playlistByName[key] = created
                 playlistsRestored++
-                created
             }
-            orderedMediaIds.forEach { mediaId ->
-                if (dao.getMediaById(mediaId) != null) {
-                    runCatching { addMediaToPlaylist(targetPlaylist.id, mediaId) }
-                }
+            spec.orderedTargets.forEachIndexed { index, target ->
+                val enrichedTarget = enrichTargetFromClips(target, clipById[target.mediaId])
+                generatedRules += buildRuleFromTarget(
+                    containerType = RestoredContainerType.PLAYLIST,
+                    containerDisplayName = playlistMeta.name.trim(),
+                    target = enrichedTarget,
+                    sortIndex = index
+                )
             }
         }
 
+        restoredReconciler.recordRules(generatedRules)
+        restoredReconciler.reconcileAllRules()
+
         Triple(clipsRestored, foldersRestored, playlistsRestored)
+    }
+
+    private fun enrichTargetFromClips(
+        target: ContainerTrackTarget,
+        clip: MediaItemEntity?
+    ): ContainerTrackTarget {
+        if (clip == null) return target
+        return target.copy(
+            title = target.title.takeUnless { isPlaceholderYouTubeTitle(it) } ?: clip.title,
+            channelName = target.channelName.ifBlank { clip.channelName },
+            sourceUrl = target.sourceUrl.ifBlank { clip.sourceUrl },
+            youtubeVideoId = target.youtubeVideoId ?: clip.youtubeVideoId
+        )
     }
 
     suspend fun relinkOrImportDiscoveredMedia(
@@ -646,6 +815,7 @@ class MediaRepository(
             }
         }
 
+        reconcileAllRestoredContainerLinks()
         relinkedCount to importedCount
     }
 
