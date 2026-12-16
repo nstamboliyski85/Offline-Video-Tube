@@ -39,10 +39,8 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -522,25 +520,10 @@ fun WatchScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Search videos above or paste a clip link from any supported platform. Your latest cached or searched clip will load here automatically.",
+                            text = "Search videos above or tap the paste icon in the search bar to load any supported video link.",
                             style = MaterialTheme.typography.bodySmall,
                             color = extendedColors.mutedText
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FilledTonalButtonCompat(
-                                onClick = onOpenPasteUrlSheet,
-                                icon = Icons.Rounded.Link,
-                                label = "Paste Clip URL"
-                            )
-                            OutlinedButton(onClick = onImportLocalMedia) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Import Local")
-                            }
-                        }
                     }
                 }
             }
@@ -605,24 +588,6 @@ fun WatchScreen(
                         Text(if (watchState.isYouTubeSignedIn) "Signed In" else "Account Sign-In")
                     },
                     modifier = Modifier.testTag("watch_youtube_signin_chip")
-                )
-                FilterChip(
-                    selected = false,
-                    onClick = onOpenPasteUrlSheet,
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                    },
-                    label = { Text("Paste Clip URL") },
-                    modifier = Modifier.testTag("watch_paste_external_url_chip")
-                )
-                FilterChip(
-                    selected = false,
-                    onClick = onImportLocalMedia,
-                    leadingIcon = {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    },
-                    label = { Text("Import Local") },
-                    modifier = Modifier.testTag("watch_import_local")
                 )
                 IconButton(
                     onClick = onRefreshFeeds,
@@ -1018,19 +983,6 @@ fun WatchScreen(
         }
 
         item { Spacer(Modifier.height(72.dp)) }
-    }
-}
-
-@Composable
-private fun FilledTonalButtonCompat(
-    onClick: () -> Unit,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String
-) {
-    androidx.compose.material3.FilledTonalButton(onClick = onClick) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(label)
     }
 }
 

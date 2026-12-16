@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.remote.BackgroundWebCaptureEngine
 import com.example.data.remote.JsCipherEngine
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cached
@@ -65,7 +66,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -73,8 +73,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -102,6 +100,7 @@ import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.PasteExternalUrlSheet
 import com.example.data.media.AppCache
 import com.example.data.media.CacheDownloadStage
+import com.example.data.media.StorageItemCategory
 import com.example.data.media.sanitizeMediaFileName
 import com.example.ui.Mp3CutDestination
 import com.example.ui.components.CacheDownloadDiagnosticsDialog
@@ -278,8 +277,6 @@ fun OfflineYouTubeApp(
     val offlineSuggestionsState by viewModel.offlineSuggestionsState.collectAsStateWithLifecycle()
     val isScanningFolders by viewModel.isScanningDeviceFolders.collectAsStateWithLifecycle()
     val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
-    val mirrorDirectorySnapshot by viewModel.mirrorDirectorySnapshot.collectAsStateWithLifecycle()
-    val isRefreshingMirrors by viewModel.isRefreshingMirrors.collectAsStateWithLifecycle()
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
     val cacheDiagnostics by viewModel.cacheDownloadDiagnostics.collectAsStateWithLifecycle()
@@ -423,6 +420,22 @@ fun OfflineYouTubeApp(
                     .alpha(0f)
             )
         }
+        val bgCaptureWebView = remember(appContextForJs) {
+            BackgroundWebCaptureEngine.createAndAttachWebView(appContextForJs)
+        }
+        if (bgCaptureWebView != null) {
+            DisposableEffect(bgCaptureWebView) {
+                onDispose {
+                    BackgroundWebCaptureEngine.detachWebView(bgCaptureWebView)
+                }
+            }
+            AndroidView(
+                factory = { bgCaptureWebView },
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0f)
+            )
+        }
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
@@ -469,26 +482,6 @@ fun OfflineYouTubeApp(
                                     }
                                 )
                             }
-                        }
-                        IconButton(
-                            onClick = { showEqualizerSheet = true },
-                            modifier = Modifier.testTag("top_equalizer_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Equalizer,
-                                contentDescription = "Audio Equalizer",
-                                tint = if (settings.equalizerEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        IconButton(
-                            onClick = { showSleepTimerSheet = true },
-                            modifier = Modifier.testTag("top_sleep_timer_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bedtime,
-                                contentDescription = "Sleep Timer",
-                                tint = if (sleepTimerState.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                            )
                         }
                         IconButton(
                             onClick = { viewModel.openPasteExternalUrlSheet() },
@@ -818,8 +811,6 @@ fun OfflineYouTubeApp(
                                     openedFolder = openedFolder,
                                     openedFolderOrderedItems = openedFolderOrderedItems,
                                     playlists = playlists,
-                                    openedPlaylist = openedPlaylist,
-                                    openedPlaylistOrderedItems = openedPlaylistOrderedItems,
                                     filter = libraryFilter,
                                     searchQuery = librarySearch,
                                     selectedBatchIds = selectedBatchIds,
@@ -867,17 +858,16 @@ fun OfflineYouTubeApp(
                                     onRemoveFromFolder = viewModel::removeMediaFromFolder,
                                     onMoveFolderTrackOrder = viewModel::moveFolderTrackOrder,
                                     onMoveFolderTrackToPosition = viewModel::moveFolderTrackToPosition,
-                                    onOpenPlaylist = viewModel::openPlaylistDetail,
+                                    onOpenPlaylistInTab = { playlistId ->
+                                        viewModel.openPlaylistDetail(playlistId)
+                                        navigateTab(PlaylistsRoute)
+                                    },
                                     onCreatePlaylist = { name, desc, folderId ->
                                         viewModel.createPlaylist(name, desc, folderId = folderId)
                                     },
                                     onRenamePlaylist = viewModel::renamePlaylist,
                                     onMovePlaylistToFolder = viewModel::movePlaylistToFolder,
                                     onDeletePlaylist = viewModel::deletePlaylist,
-                                    onAssignMediaToPlaylist = viewModel::assignMediaToPlaylist,
-                                    onRemoveFromPlaylist = viewModel::removeMediaFromPlaylist,
-                                    onMovePlaylistTrackOrder = viewModel::movePlaylistTrackOrder,
-                                    onMovePlaylistTrackToPosition = viewModel::movePlaylistTrackToPosition,
                                     onShowPlaylistPickerForSingle = { id ->
                                         viewModel.showPlaylistPickerForIds(listOf(id))
                                     },
@@ -989,7 +979,29 @@ fun OfflineYouTubeApp(
                                     onOpenCacheInfo = { clipId ->
                                         focusedDiagnosticClipId = clipId
                                         showCacheDiagnosticsDialog = true
-                                    }
+                                    },
+                                    onHeavyItemClick = { heavy ->
+                                        val media = allMediaMap[heavy.clipId]
+                                        when (heavy.category) {
+                                            StorageItemCategory.VIDEO -> if (media != null && media.isOfflineVideoAvailable) {
+                                                viewModel.playbackController.playItem(media, audioOnly = false)
+                                            } else {
+                                                focusedDiagnosticClipId = heavy.clipId
+                                                showCacheDiagnosticsDialog = true
+                                            }
+                                            StorageItemCategory.AUDIO -> if (media != null && media.isOfflineAudioAvailable) {
+                                                viewModel.playbackController.playItem(media, audioOnly = true)
+                                            } else {
+                                                focusedDiagnosticClipId = heavy.clipId
+                                                showCacheDiagnosticsDialog = true
+                                            }
+                                            StorageItemCategory.CACHE -> {
+                                                focusedDiagnosticClipId = heavy.clipId
+                                                showCacheDiagnosticsDialog = true
+                                            }
+                                        }
+                                    },
+                                    smartStoragePolicyEnabled = settings.smartStoragePolicyEnabled
                                 )
                             }
                         }
@@ -1127,10 +1139,6 @@ fun OfflineYouTubeApp(
         )
     }
 
-    var exportBackupJsonText by remember { mutableStateOf<String?>(null) }
-    var showImportBackupDialog by remember { mutableStateOf(false) }
-    var importBackupJsonInput by remember { mutableStateOf("") }
-
     // Settings Modal Bottom Sheet
     if (showSettingsSheet) {
         SettingsSheet(
@@ -1156,8 +1164,6 @@ fun OfflineYouTubeApp(
                 showEqualizerSheet = true
             },
             onCrossfadeSecondsSelect = viewModel::setCrossfadeSeconds,
-            onLoudnessNormalizationChange = viewModel::setLoudnessNormalizationEnabled,
-            onScanDeviceFolders = { viewModel.scanDeviceFoldersForOfflineMedia(treeUri = null) },
             onPickFolderToScan = { pickScanFolderLauncher.launch(null) },
             isScanningFolders = isScanningFolders,
             onExportBackupToFile = {
@@ -1167,19 +1173,11 @@ fun OfflineYouTubeApp(
             onImportBackupFromFile = {
                 importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
             },
-            onExportBackupJsonDialog = {
-                exportBackupJsonText = viewModel.exportAppSettingsJson()
-            },
-            onImportBackupJsonDialog = {
-                showImportBackupDialog = true
-            },
-            onCustomMirrorUrlSave = viewModel::setCustomMirrorUrl,
-            mirrorDirectorySnapshot = mirrorDirectorySnapshot,
-            isRefreshingMirrors = isRefreshingMirrors,
-            onRefreshMirrorDirectory = { viewModel.refreshMirrorDirectory(rotateOthers = true) },
             onMaxCacheSizeGbSelect = viewModel::setMaxCacheSizeGb,
             onCacheAutoCleanupDaysSelect = viewModel::setCacheAutoCleanupDays,
-            onRemoveFromCacheAfterDownloadChange = viewModel::setRemoveFromCacheAfterDownload
+            onRemoveFromCacheAfterDownloadChange = viewModel::setRemoveFromCacheAfterDownload,
+            onSmartStoragePolicyChange = viewModel::setSmartStoragePolicyEnabled,
+            storageUsageBreakdown = storageUsageBreakdown
         )
     }
 
@@ -1254,88 +1252,6 @@ fun OfflineYouTubeApp(
             onDismiss = viewModel::dismissStorageLocationPrompt,
             onConfirm = { destination, rememberChoice ->
                 viewModel.onStorageDestinationChosen(clip, destination, rememberChoice)
-            }
-        )
-    }
-
-    if (exportBackupJsonText != null) {
-        val jsonStr = exportBackupJsonText!!
-        AlertDialog(
-            onDismissRequest = { exportBackupJsonText = null },
-            title = { Text("Export App Settings & Profile") },
-            text = {
-                Column {
-                    Text("Copy this backup JSON string. When you reinstall or switch devices, use Import Backup to restore your settings, search history, and account sign-in profile.")
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = jsonStr,
-                        onValueChange = {},
-                        readOnly = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp)
-                    )
-                }
-            },
-            confirmButton = {
-                val ctx = LocalContext.current
-                Button(
-                    onClick = {
-                        val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("OfflineTube Backup", jsonStr))
-                        exportBackupJsonText = null
-                    }
-                ) {
-                    Text("Copy to Clipboard")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { exportBackupJsonText = null }) {
-                    Text("Close")
-                }
-            }
-        )
-    }
-
-    if (showImportBackupDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportBackupDialog = false },
-            title = { Text("Import Backup & Profile") },
-            text = {
-                Column {
-                    Text("Paste your exported backup JSON string below to restore app settings, search history, and account sign-in credentials.")
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = importBackupJsonInput,
-                        onValueChange = { importBackupJsonInput = it },
-                        placeholder = { Text("Paste JSON backup here...") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp)
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.importAppSettingsJson(importBackupJsonInput, emitSuccessSnackbar = true)
-                        showImportBackupDialog = false
-                        importBackupJsonInput = ""
-                    },
-                    enabled = importBackupJsonInput.isNotBlank()
-                ) {
-                    Text("Restore Backup")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(
-                    onClick = {
-                        showImportBackupDialog = false
-                        importBackupJsonInput = ""
-                    }
-                ) {
-                    Text("Cancel")
-                }
             }
         )
     }

@@ -15,6 +15,8 @@ import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import android.media.MediaMetadataRetriever
+import android.os.Environment
+import android.os.StatFs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -153,15 +155,68 @@ fun validateExportedMediaFile(
     return null
 }
 
+enum class StorageItemCategory(val label: String) {
+    VIDEO("Offline Video"),
+    AUDIO("Offline Audio"),
+    CACHE("Stream Cache")
+}
+
+data class StorageHeavyItem(
+    val clipId: String,
+    val title: String,
+    val channelName: String,
+    val category: StorageItemCategory,
+    val bytes: Long,
+    val isPinned: Boolean = false
+)
+
 data class StorageUsageBreakdown(
     val offlineVideosBytes: Long = 0L,
     val offlineAudioBytes: Long = 0L,
     val cacheBytes: Long = 0L,
     val maxCacheBytes: Long = 10L * 1024L * 1024L * 1024L,
-    val maxCacheSizeGb: Int = 10
+    val maxCacheSizeGb: Int = 10,
+    val offlineVideosCount: Int = 0,
+    val offlineAudioCount: Int = 0,
+    val cachedClipsCount: Int = 0,
+    val pinnedCacheBytes: Long = 0L,
+    val pinnedCacheCount: Int = 0,
+    val deviceTotalBytes: Long = 0L,
+    val deviceAvailableBytes: Long = 0L,
+    val topLargestItems: List<StorageHeavyItem> = emptyList()
 ) {
     val totalUsedBytes: Long
         get() = (offlineVideosBytes + offlineAudioBytes + cacheBytes).coerceAtLeast(0L)
+
+    val unpinnedCacheBytes: Long
+        get() = (cacheBytes - pinnedCacheBytes).coerceAtLeast(0L)
+
+    val videosFractionOfApp: Float
+        get() = if (totalUsedBytes <= 0L) 0f
+        else (offlineVideosBytes.toFloat() / totalUsedBytes.toFloat()).coerceIn(0f, 1f)
+
+    val audioFractionOfApp: Float
+        get() = if (totalUsedBytes <= 0L) 0f
+        else (offlineAudioBytes.toFloat() / totalUsedBytes.toFloat()).coerceIn(0f, 1f)
+
+    val cacheFractionOfApp: Float
+        get() = if (totalUsedBytes <= 0L) 0f
+        else (cacheBytes.toFloat() / totalUsedBytes.toFloat()).coerceIn(0f, 1f)
+
+    val deviceUsedBytes: Long
+        get() = (deviceTotalBytes - deviceAvailableBytes).coerceAtLeast(0L)
+
+    val appShareOfDevice: Float
+        get() = if (deviceTotalBytes <= 0L) 0f
+        else (totalUsedBytes.toFloat() / deviceTotalBytes.toFloat()).coerceIn(0f, 1f)
+
+    val otherAppsShareOfDevice: Float
+        get() = if (deviceTotalBytes <= 0L) 0f
+        else ((deviceUsedBytes - totalUsedBytes).coerceAtLeast(0L).toFloat() / deviceTotalBytes.toFloat()).coerceIn(0f, 1f)
+
+    val deviceUsedFraction: Float
+        get() = if (deviceTotalBytes <= 0L) 0f
+        else (deviceUsedBytes.toFloat() / deviceTotalBytes.toFloat()).coerceIn(0f, 1f)
 
     val isCacheUnlimited: Boolean
         get() = maxCacheBytes <= 0L || maxCacheBytes == Long.MAX_VALUE
@@ -172,6 +227,32 @@ data class StorageUsageBreakdown(
     val cacheUsageFraction: Float
         get() = if (isCacheUnlimited || maxCacheBytes <= 0L) 0f
         else (cacheBytes.toFloat() / maxCacheBytes.toFloat()).coerceIn(0f, 1f)
+
+    val isOverSmartCapacityThreshold: Boolean
+        get() = isStorageOverCapacityThreshold(
+            cacheBytes = cacheBytes,
+            maxCacheBytes = maxCacheBytes,
+            deviceTotalBytes = deviceTotalBytes,
+            deviceAvailableBytes = deviceAvailableBytes
+        )
+}
+
+internal const val SMART_POLICY_CAPACITY_THRESHOLD: Double = 0.85
+internal const val SMART_POLICY_MAX_AGE_DAYS: Int = 30
+
+data class OfflineCacheTarget(
+    val clipId: String,
+    val directStreamUrl: String?,
+    val youtubeVideoId: String?
+)
+
+data class SmartStoragePolicyResult(
+    val offlineDuplicatesRemoved: Int = 0,
+    val expiredRemoved: Int = 0,
+    val triggeredCapacityCleanup: Boolean = false
+) {
+    val totalRemoved: Int
+        get() = offlineDuplicatesRemoved + expiredRemoved
 }
 
 internal fun maxCacheBytesForGb(maxCacheSizeGb: Int): Long =
@@ -180,6 +261,21 @@ internal fun maxCacheBytesForGb(maxCacheSizeGb: Int): Long =
 internal fun isCacheCapReached(usedCacheBytes: Long, maxCacheSizeGb: Int): Boolean {
     if (maxCacheSizeGb <= 0) return false
     return usedCacheBytes >= maxCacheBytesForGb(maxCacheSizeGb)
+}
+
+internal fun isStorageOverCapacityThreshold(
+    cacheBytes: Long,
+    maxCacheBytes: Long,
+    deviceTotalBytes: Long,
+    deviceAvailableBytes: Long,
+    threshold: Double = SMART_POLICY_CAPACITY_THRESHOLD
+): Boolean {
+    val cacheOver = maxCacheBytes in 1L until Long.MAX_VALUE &&
+        (cacheBytes.toDouble() / maxCacheBytes.toDouble()) >= threshold
+    val deviceUsed = (deviceTotalBytes - deviceAvailableBytes).coerceAtLeast(0L)
+    val deviceOver = deviceTotalBytes > 0L &&
+        (deviceUsed.toDouble() / deviceTotalBytes.toDouble()) >= threshold
+    return cacheOver || deviceOver
 }
 
 internal fun findExpiredUnpinnedIds(
@@ -196,18 +292,69 @@ internal fun findExpiredUnpinnedIds(
         .toSet()
 }
 
+internal fun evaluateSmartPolicyExpiredIds(
+    cachedTimestamps: Map<String, Long>,
+    pinnedIds: Set<String>,
+    activeJobIds: Set<String>,
+    cacheBytesAfterDupCleanup: Long,
+    maxCacheSizeGb: Int,
+    deviceTotalBytes: Long,
+    deviceAvailableBytes: Long,
+    nowMs: Long = System.currentTimeMillis()
+): Set<String> {
+    val overCapacity = isStorageOverCapacityThreshold(
+        cacheBytes = cacheBytesAfterDupCleanup,
+        maxCacheBytes = maxCacheBytesForGb(maxCacheSizeGb),
+        deviceTotalBytes = deviceTotalBytes,
+        deviceAvailableBytes = deviceAvailableBytes
+    )
+    if (!overCapacity) return emptySet()
+    return findExpiredUnpinnedIds(
+        cachedTimestamps = cachedTimestamps,
+        pinnedIds = pinnedIds + activeJobIds,
+        maxAgeDays = SMART_POLICY_MAX_AGE_DAYS,
+        nowMs = nowMs
+    )
+}
+
 internal fun computeStorageUsageBreakdown(
     offlineVideosBytes: Long,
     offlineAudioBytes: Long,
     cacheBytes: Long,
-    maxCacheSizeGb: Int
-): StorageUsageBreakdown = StorageUsageBreakdown(
-    offlineVideosBytes = offlineVideosBytes.coerceAtLeast(0L),
-    offlineAudioBytes = offlineAudioBytes.coerceAtLeast(0L),
-    cacheBytes = cacheBytes.coerceAtLeast(0L),
-    maxCacheBytes = maxCacheBytesForGb(maxCacheSizeGb),
-    maxCacheSizeGb = maxCacheSizeGb
-)
+    maxCacheSizeGb: Int,
+    offlineVideosCount: Int = 0,
+    offlineAudioCount: Int = 0,
+    cachedClipsCount: Int = 0,
+    pinnedCacheBytes: Long = 0L,
+    pinnedCacheCount: Int = 0,
+    deviceTotalBytes: Long = 0L,
+    deviceAvailableBytes: Long = 0L,
+    topLargestItems: List<StorageHeavyItem> = emptyList()
+): StorageUsageBreakdown {
+    val safeCache = cacheBytes.coerceAtLeast(0L)
+    val safePinned = pinnedCacheBytes.coerceIn(0L, safeCache)
+    return StorageUsageBreakdown(
+        offlineVideosBytes = offlineVideosBytes.coerceAtLeast(0L),
+        offlineAudioBytes = offlineAudioBytes.coerceAtLeast(0L),
+        cacheBytes = safeCache,
+        maxCacheBytes = maxCacheBytesForGb(maxCacheSizeGb),
+        maxCacheSizeGb = maxCacheSizeGb,
+        offlineVideosCount = offlineVideosCount.coerceAtLeast(0),
+        offlineAudioCount = offlineAudioCount.coerceAtLeast(0),
+        cachedClipsCount = cachedClipsCount.coerceAtLeast(0),
+        pinnedCacheBytes = safePinned,
+        pinnedCacheCount = pinnedCacheCount.coerceAtLeast(0),
+        deviceTotalBytes = deviceTotalBytes.coerceAtLeast(0L),
+        deviceAvailableBytes = deviceAvailableBytes.coerceIn(0L, deviceTotalBytes.coerceAtLeast(0L)),
+        topLargestItems = topLargestItems
+    )
+}
+
+internal fun readDeviceStorageStats(context: Context): Pair<Long, Long> = runCatching {
+    val targetDir = context.filesDir?.takeIf { it.exists() } ?: Environment.getDataDirectory()
+    val stat = StatFs(targetDir.absolutePath)
+    stat.totalBytes.coerceAtLeast(0L) to stat.availableBytes.coerceAtLeast(0L)
+}.getOrDefault(0L to 0L)
 
 internal data class CacheSpanRecord(
     val position: Long,
@@ -666,6 +813,41 @@ object AppCache {
         return hasWebProg || hasAnyProg || hasAdaptive || hasPlayerJson
     }
 
+    fun clearClipWebCapture(
+        context: Context,
+        clipId: String,
+        youtubeVideoId: String? = null
+    ) {
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+        val keys = listOfNotNull(
+            clipId,
+            youtubeVideoId?.takeIf { it.isNotBlank() }?.let { "yt_$it" }
+        ).distinct()
+        val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        for (k in keys) {
+            clipUrlMap.remove(k)
+            clipWebProgressiveSet.remove(k)
+            clipPlayerResponseJsonMap.remove(k)
+            clipAdaptiveVideoUrlMap.remove(k)
+            clipAdaptiveAudioUrlMap.remove(k)
+            clipAdaptiveVideoWebmSet.remove(k)
+            clipAdaptiveAudioWebmSet.remove(k)
+            clipAdaptiveCapturedAtMap.remove(k)
+            clipPoTokenMap.remove(k)
+            clipWebCaptureEventsMap.remove(k)
+            editor.remove("$KEY_URL_PREFIX$k")
+            editor.remove("$KEY_WEB_PROG_FLAG_PREFIX$k")
+            editor.remove("$KEY_ADAPTIVE_VID_PREFIX$k")
+            editor.remove("$KEY_ADAPTIVE_AUD_PREFIX$k")
+            editor.remove("$KEY_ADAPTIVE_VWEBM_PREFIX$k")
+            editor.remove("$KEY_ADAPTIVE_AWEBM_PREFIX$k")
+            editor.remove("$KEY_ADAPTIVE_AT_PREFIX$k")
+            editor.remove("$KEY_POT_PREFIX$k")
+        }
+        editor.apply()
+    }
+
     fun recordWebCaptureEvent(
         clipId: String,
         youtubeVideoId: String?,
@@ -1050,6 +1232,121 @@ object AppCache {
             notifyCacheChanged()
         }
         return removed
+    }
+
+    fun enforceSmartStoragePolicy(
+        context: Context,
+        offlineTargets: List<OfflineCacheTarget>,
+        activeJobIds: Set<String>,
+        maxCacheSizeGb: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): SmartStoragePolicyResult {
+        val appContext = context.applicationContext
+        ensureIndexLoaded(appContext)
+
+        // Step 1: Remove cached streams that are already saved offline for offline viewing
+        var offlineDuplicatesRemoved = 0
+        offlineTargets.forEach { target ->
+            if (target.clipId in activeJobIds) return@forEach
+            val status = getClipCacheStatus(
+                context = appContext,
+                clipId = target.clipId,
+                directStreamUrl = target.directStreamUrl,
+                youtubeVideoId = target.youtubeVideoId
+            )
+            if (status.isInCache) {
+                removeClipFromCache(
+                    context = appContext,
+                    clipId = target.clipId,
+                    directStreamUrl = target.directStreamUrl,
+                    youtubeVideoId = target.youtubeVideoId
+                )
+                offlineDuplicatesRemoved++
+            }
+        }
+
+        // Step 2: Check capacity (>= 85% of cache cap or device storage) and remove unpinned cache > 30 days old
+        val cache = runCatching { getInstance(appContext) }.getOrNull()
+        val cacheBytesAfter = getTotalCacheBytes(appContext)
+        val (deviceTotalBytes, deviceAvailableBytes) = readDeviceStorageStats(appContext)
+        val overCapacity = isStorageOverCapacityThreshold(
+            cacheBytes = cacheBytesAfter,
+            maxCacheBytes = maxCacheBytesForGb(maxCacheSizeGb),
+            deviceTotalBytes = deviceTotalBytes,
+            deviceAvailableBytes = deviceAvailableBytes
+        )
+        if (!overCapacity || cache == null) {
+            return SmartStoragePolicyResult(
+                offlineDuplicatesRemoved = offlineDuplicatesRemoved,
+                expiredRemoved = 0,
+                triggeredCapacityCleanup = overCapacity
+            )
+        }
+
+        val effectiveTimestamps = mutableMapOf<String, Long>()
+        clipCachedAtMap.forEach { (id, ts) -> effectiveTimestamps[id] = ts }
+        for (key in cache.keys) {
+            val clipId = if (key.startsWith("clip_")) key.removePrefix("clip_") else key
+            if (clipId !in effectiveTimestamps) {
+                val oldestTouch = cache.getCachedSpans(key)
+                    .minOfOrNull { it.lastTouchTimestamp }
+                    ?.takeIf { it > 0L }
+                if (oldestTouch != null) {
+                    effectiveTimestamps[clipId] = oldestTouch
+                }
+            }
+        }
+
+        val expiredIds = evaluateSmartPolicyExpiredIds(
+            cachedTimestamps = effectiveTimestamps,
+            pinnedIds = clipPinnedSet,
+            activeJobIds = activeJobIds,
+            cacheBytesAfterDupCleanup = cacheBytesAfter,
+            maxCacheSizeGb = maxCacheSizeGb,
+            deviceTotalBytes = deviceTotalBytes,
+            deviceAvailableBytes = deviceAvailableBytes,
+            nowMs = nowMs
+        )
+        if (expiredIds.isEmpty()) {
+            return SmartStoragePolicyResult(
+                offlineDuplicatesRemoved = offlineDuplicatesRemoved,
+                expiredRemoved = 0,
+                triggeredCapacityCleanup = true
+            )
+        }
+
+        var expiredRemoved = 0
+        expiredIds.forEach { id ->
+            val matchedKey = resolveCacheKey(cache, id, clipUrlMap[id], clipYoutubeIdMap[id])
+                ?: if (id in cache.keys) id else null
+            if (matchedKey != null) {
+                runCatching { cache.removeResource(matchedKey) }
+                expiredRemoved++
+            }
+            clipFullyBufferedSet.remove(id)
+            clipUrlMap.remove(id)
+            clipYoutubeIdMap.remove(id)
+            clipUserAgentMap.remove(id)
+            clipCookieMap.remove(id)
+            clipCachedAtMap.remove(id)
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove("$KEY_FULL_PREFIX$id")
+                .remove("$KEY_URL_PREFIX$id")
+                .remove("$KEY_YT_PREFIX$id")
+                .remove("$KEY_UA_PREFIX$id")
+                .remove("$KEY_COOKIE_PREFIX$id")
+                .remove("$KEY_CACHED_AT_PREFIX$id")
+                .apply()
+        }
+        if (expiredRemoved > 0) {
+            notifyCacheChanged()
+        }
+        return SmartStoragePolicyResult(
+            offlineDuplicatesRemoved = offlineDuplicatesRemoved,
+            expiredRemoved = expiredRemoved,
+            triggeredCapacityCleanup = true
+        )
     }
 
     private fun resolveCacheKey(

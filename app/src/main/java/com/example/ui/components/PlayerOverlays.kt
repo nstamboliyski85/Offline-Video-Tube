@@ -866,17 +866,6 @@ fun FullOfflinePlayerScreen(
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
-
-                    IconButton(
-                        onClick = onStop,
-                        modifier = Modifier.testTag("full_player_stop")
-                    ) {
-                        Icon(
-                            Icons.Rounded.Stop,
-                            contentDescription = "Stop playback",
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
                 }
 
                 Spacer(Modifier.height(14.dp))

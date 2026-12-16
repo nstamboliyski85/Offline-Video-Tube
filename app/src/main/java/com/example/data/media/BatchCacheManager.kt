@@ -18,6 +18,7 @@ import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.BackgroundWebCaptureEngine
 import com.example.data.remote.JsCipherEngine
 import com.example.data.remote.UmpDemuxer
 import com.example.data.remote.WebViewStreamExtractor
@@ -389,18 +390,23 @@ class BatchCacheManager(
                 var attemptIndex = 0
                 var succeeded = false
                 var resolvedStream: ResolvedCacheStream? = null
+                var lastAttemptUsedWebCapture = false
 
                 while (attemptIndex < maxAttempts) {
                     val isRetryAttempt = attemptIndex > 0
                     if (isRetryAttempt) {
                         accumulatedTrace += "--- Retrying with fresh fallback resolution (attempt ${attemptIndex + 1}/$maxAttempts, excluding=${failedSources.joinToString(",")}) ---"
                         updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING, progressPercent = 0) }
+                        if (lastAttemptUsedWebCapture && !clip.youtubeVideoId.isNullOrBlank()) {
+                            AppCache.clearClipWebCapture(appContext, clip.id, clip.youtubeVideoId)
+                        }
                         resolvedStream = resolvePlayableStream(
                             appContext = appContext,
                             clip = clip,
                             savedDirectUrl = null,
                             forceFresh = true,
-                            skipRegisteredWebCapture = true,
+                            skipRegisteredWebCapture = lastAttemptUsedWebCapture,
+                            allowBackgroundWebCapture = true,
                             excludeSourceLabels = failedSources
                         )
                     } else {
@@ -410,11 +416,13 @@ class BatchCacheManager(
                             savedDirectUrl = if (forceRedownload) null else existing?.directStreamUrl,
                             forceFresh = forceRedownload,
                             skipRegisteredWebCapture = false,
+                            allowBackgroundWebCapture = true,
                             excludeSourceLabels = emptySet()
                         )
                     }
 
                     val activeStream = resolvedStream
+                    lastAttemptUsedWebCapture = activeStream.fromRegisteredCache
                     resolvedForSummary = activeStream
                     lastSourceLabel = activeStream.sourceLabel
                     if (activeStream.attemptTrace.isNotEmpty()) {
@@ -741,6 +749,7 @@ class BatchCacheManager(
         savedDirectUrl: String?,
         forceFresh: Boolean,
         skipRegisteredWebCapture: Boolean = false,
+        allowBackgroundWebCapture: Boolean = true,
         excludeSourceLabels: Set<String> = emptySet()
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
@@ -764,9 +773,11 @@ class BatchCacheManager(
                 val effectiveClipJs = webCapture.playerJsPath?.also {
                     feedService.setLastDiscoveredPlayerJsPath(it)
                 } ?: cachedGlobalJs
-                val effectiveClipPot = webCapture.poToken?.also {
-                    feedService.setLastCapturedPoToken(it)
-                } ?: cachedGlobalPot
+                val effectiveClipPot = if (webCapture.hasAnyCapture) {
+                    webCapture.poToken?.also { feedService.setLastCapturedPoToken(it) }
+                } else {
+                    cachedGlobalPot
+                }
 
                 if (!skipRegisteredWebCapture && webCapture.hasAnyCapture) {
                     when (val webRes = feedService.resolveFromWebViewCapture(webCapture, preferAudioOnly = false)) {
@@ -819,41 +830,99 @@ class BatchCacheManager(
                 }
                 delay(150L)
                 when (res) {
-                is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
-                    return@withPermit ResolvedCacheStream(
-                        url = res.url,
-                        refererUrl = res.refererUrl,
-                        userAgent = res.userAgent,
-                        cookieHeader = res.cookieHeader,
-                        isAudioOnly = res.isAudioOnly,
-                        sourceLabel = res.sourceLabel,
-                        attemptTrace = preTrace + res.attemptTrace
-                    )
+                    is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
+                        return@withPermit ResolvedCacheStream(
+                            url = res.url,
+                            refererUrl = res.refererUrl,
+                            userAgent = res.userAgent,
+                            cookieHeader = res.cookieHeader,
+                            isAudioOnly = res.isAudioOnly,
+                            sourceLabel = res.sourceLabel,
+                            attemptTrace = preTrace + res.attemptTrace
+                        )
+                    }
+                    is YouTubeFeedService.CacheStreamResolutionResult.AdaptivePair -> {
+                        return@withPermit ResolvedCacheStream(
+                            url = res.videoUrl,
+                            adaptiveVideoUrl = res.videoUrl,
+                            adaptiveAudioUrl = res.audioUrl,
+                            adaptiveVideoIsWebm = res.videoIsWebm,
+                            adaptiveAudioIsWebm = res.audioIsWebm,
+                            refererUrl = res.refererUrl,
+                            userAgent = res.userAgent,
+                            cookieHeader = res.cookieHeader,
+                            isAudioOnly = false,
+                            sourceLabel = res.sourceLabel,
+                            attemptTrace = preTrace + res.attemptTrace
+                        )
+                    }
+                    is YouTubeFeedService.CacheStreamResolutionResult.Unavailable -> {
+                        val combined = (preTrace + res.attemptTrace).toMutableList()
+                        if (allowBackgroundWebCapture) {
+                            combined += "--- Silent Background WebView Capture Fallback ---"
+                            recordDiagnostic(
+                                CacheDownloadDiagnosticEntry(
+                                    clipId = clip.id,
+                                    title = clip.title,
+                                    stage = CacheDownloadStage.IN_PROGRESS,
+                                    statusHeadline = "Capturing via silent Web Player fallback...",
+                                    attemptDetails = combined.joinToString("\n")
+                                )
+                            )
+                            val captureOutcome = BackgroundWebCaptureEngine.captureStreamForVideo(
+                                context = appContext,
+                                clipId = clip.id,
+                                videoId = videoId,
+                                timeoutMs = 18_000L
+                            )
+                            combined.addAll(captureOutcome.traceLines)
+                            val freshCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
+                            if (freshCapture.hasAnyCapture) {
+                                when (val bgRes = feedService.resolveFromWebViewCapture(freshCapture, preferAudioOnly = false)) {
+                                    is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
+                                        return@withPermit ResolvedCacheStream(
+                                            url = bgRes.url,
+                                            refererUrl = freshCapture.refererUrl,
+                                            userAgent = bgRes.userAgent,
+                                            cookieHeader = bgRes.cookieHeader,
+                                            fromRegisteredCache = true,
+                                            isAudioOnly = bgRes.isAudioOnly,
+                                            sourceLabel = "Silent ${bgRes.sourceLabel}",
+                                            attemptTrace = combined + bgRes.attemptTrace
+                                        )
+                                    }
+                                    is YouTubeFeedService.CacheStreamResolutionResult.AdaptivePair -> {
+                                        return@withPermit ResolvedCacheStream(
+                                            url = bgRes.videoUrl,
+                                            adaptiveVideoUrl = bgRes.videoUrl,
+                                            adaptiveAudioUrl = bgRes.audioUrl,
+                                            adaptiveVideoIsWebm = bgRes.videoIsWebm,
+                                            adaptiveAudioIsWebm = bgRes.audioIsWebm,
+                                            refererUrl = bgRes.refererUrl,
+                                            userAgent = bgRes.userAgent,
+                                            cookieHeader = bgRes.cookieHeader,
+                                            fromRegisteredCache = true,
+                                            isAudioOnly = false,
+                                            sourceLabel = "Silent ${bgRes.sourceLabel}",
+                                            attemptTrace = combined + bgRes.attemptTrace
+                                        )
+                                    }
+                                    is YouTubeFeedService.CacheStreamResolutionResult.Unavailable -> {
+                                        combined.addAll(bgRes.attemptTrace)
+                                        combined += "Silent WebView capture resolve unavailable: ${bgRes.reason}"
+                                    }
+                                }
+                            } else {
+                                combined += "Silent WebView capture did not produce stream metadata"
+                            }
+                        }
+                        val details = combined.takeIf { it.isNotEmpty() }?.joinToString("\n")
+                        throw CacheResolutionException(
+                            message = res.reason,
+                            attemptDetails = details
+                        )
+                    }
                 }
-                is YouTubeFeedService.CacheStreamResolutionResult.AdaptivePair -> {
-                    return@withPermit ResolvedCacheStream(
-                        url = res.videoUrl,
-                        adaptiveVideoUrl = res.videoUrl,
-                        adaptiveAudioUrl = res.audioUrl,
-                        adaptiveVideoIsWebm = res.videoIsWebm,
-                        adaptiveAudioIsWebm = res.audioIsWebm,
-                        refererUrl = res.refererUrl,
-                        userAgent = res.userAgent,
-                        cookieHeader = res.cookieHeader,
-                        isAudioOnly = false,
-                        sourceLabel = res.sourceLabel,
-                        attemptTrace = preTrace + res.attemptTrace
-                    )
-                }
-                is YouTubeFeedService.CacheStreamResolutionResult.Unavailable -> {
-                    val combined = preTrace + res.attemptTrace
-                    val details = combined.takeIf { it.isNotEmpty() }?.joinToString("\n")
-                    throw CacheResolutionException(
-                        message = res.reason,
-                        attemptDetails = details
-                    )
-                }
-            }
             }
         }
 

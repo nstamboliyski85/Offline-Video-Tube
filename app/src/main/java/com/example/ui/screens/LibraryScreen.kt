@@ -42,7 +42,6 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -54,7 +53,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -117,8 +115,6 @@ fun LibraryScreen(
     openedFolder: FolderWithContent?,
     openedFolderOrderedItems: List<MediaItemEntity>,
     playlists: List<PlaylistWithItems>,
-    openedPlaylist: PlaylistWithItems?,
-    openedPlaylistOrderedItems: List<MediaItemEntity>,
     filter: LibraryFilter,
     searchQuery: String,
     selectedBatchIds: Set<String>,
@@ -145,15 +141,11 @@ fun LibraryScreen(
     onRemoveFromFolder: (folderId: Long, mediaId: String) -> Unit,
     onMoveFolderTrackOrder: (folderId: Long, mediaId: String, moveUp: Boolean) -> Unit,
     onMoveFolderTrackToPosition: (folderId: Long, mediaId: String, targetPosition: Int) -> Unit = { _, _, _ -> },
-    onOpenPlaylist: (Long?) -> Unit,
+    onOpenPlaylistInTab: (Long) -> Unit,
     onCreatePlaylist: (name: String, description: String, folderId: Long?) -> Unit,
     onRenamePlaylist: (playlistId: Long, name: String, description: String, folderId: Long?) -> Unit,
     onMovePlaylistToFolder: (playlistId: Long, folderId: Long?) -> Unit,
     onDeletePlaylist: (Long) -> Unit,
-    onAssignMediaToPlaylist: (playlistId: Long, mediaIds: List<String>) -> Unit,
-    onRemoveFromPlaylist: (Long, String) -> Unit,
-    onMovePlaylistTrackOrder: (playlistId: Long, mediaId: String, moveUp: Boolean) -> Unit,
-    onMovePlaylistTrackToPosition: (playlistId: Long, mediaId: String, targetPosition: Int) -> Unit = { _, _, _ -> },
     onShowPlaylistPickerForSingle: (String) -> Unit,
     onImportLocalMedia: () -> Unit,
     onOpenInMp3Cutter: (MediaItemEntity) -> Unit = {},
@@ -178,38 +170,10 @@ fun LibraryScreen(
     var editingPlaylist by remember { mutableStateOf<PlaylistWithItems?>(null) }
     var movingPlaylist by remember { mutableStateOf<PlaylistWithItems?>(null) }
     var showAddClipsToFolderId by remember { mutableStateOf<Long?>(null) }
-    var showAddClipsToPlaylistId by remember { mutableStateOf<Long?>(null) }
 
     val folderEntities = remember(folders) { folders.map { it.folder } }
-    val folderNameMap = remember(folders) { folders.associate { it.folder.id to it.folder.name } }
 
-    if (openedPlaylist != null) {
-        val displayTracks = openedPlaylistOrderedItems.ifEmpty { openedPlaylist.items }
-        PlaylistDetailScreen(
-            playlist = openedPlaylist,
-            tracks = displayTracks,
-            parentFolderName = openedPlaylist.playlist.folderId?.let { folderNameMap[it] },
-            hasFolders = folders.isNotEmpty(),
-            onBack = { onOpenPlaylist(null) },
-            onPlayAll = { audioOnly ->
-                onPlayItemsQueue(displayTracks, audioOnly, 0, openedPlaylist.playlist.name)
-            },
-            onPlayTrack = { idx, audioOnly ->
-                onPlayItemsQueue(displayTracks, audioOnly, idx, openedPlaylist.playlist.name)
-            },
-            onMoveTrack = { mediaId, moveUp ->
-                onMovePlaylistTrackOrder(openedPlaylist.playlist.id, mediaId, moveUp)
-            },
-            onMoveTrackToPosition = { mediaId, targetPos ->
-                onMovePlaylistTrackToPosition(openedPlaylist.playlist.id, mediaId, targetPos)
-            },
-            onRemoveTrack = { mediaId -> onRemoveFromPlaylist(openedPlaylist.playlist.id, mediaId) },
-            onAddClips = { showAddClipsToPlaylistId = openedPlaylist.playlist.id },
-            onRename = { editingPlaylist = openedPlaylist },
-            onMoveToFolder = { movingPlaylist = openedPlaylist },
-            modifier = modifier
-        )
-    } else if (openedFolder != null) {
+    if (openedFolder != null) {
         val folderPlaylists = remember(playlists, openedFolder.folder.id) {
             playlists.filter { it.playlist.folderId == openedFolder.folder.id }
         }
@@ -244,7 +208,7 @@ fun LibraryScreen(
                 defaultPlaylistFolderId = openedFolder.folder.id
                 showCreatePlaylistDialog = true
             },
-            onOpenPlaylist = { playlistId -> onOpenPlaylist(playlistId) },
+            onOpenPlaylist = { playlistId -> onOpenPlaylistInTab(playlistId) },
             onPlayPlaylist = { pl, audioOnly, idx ->
                 onPlayItemsQueue(pl.items, audioOnly, idx, pl.playlist.name)
             },
@@ -373,7 +337,7 @@ fun LibraryScreen(
                     leadingIcon = {
                         Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
-                    label = { Text("Folders (${folders.size + playlists.size})") },
+                    label = { Text("Folders (${folders.size})") },
                     modifier = Modifier.testTag("lib_filter_playlists")
                 )
             }
@@ -443,111 +407,60 @@ fun LibraryScreen(
             }
 
             if (filter == LibraryFilter.PLAYLISTS) {
-                val unfiledPlaylists = remember(playlists) {
-                    playlists.filter { it.playlist.folderId == null }
-                }
-                val folderPlaylistsOnly = remember(playlists) {
-                    playlists.filter { it.playlist.folderId != null }
-                }
-
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        Button(
+                            onClick = { showCreateFolderDialog = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("create_folder_button")
                         ) {
-                            Button(
-                                onClick = { showCreateFolderDialog = true },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("create_folder_button")
-                            ) {
-                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("New Folder")
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    defaultPlaylistFolderId = null
-                                    showCreatePlaylistDialog = true
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("create_playlist_button")
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("New Playlist")
-                            }
+                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("New Folder")
                         }
                     }
 
-                    if (folders.isEmpty() && playlists.isEmpty()) {
+                    if (folders.isEmpty()) {
                         item {
                             EmptyLibraryState(
-                                title = "Organize with folders & playlists",
-                                subtitle = "Create custom folders for travel, study, or music and group your saved offline videos and audio tracks."
+                                title = "Organize with custom folders",
+                                subtitle = "Create folders for travel, study, or music and group your saved offline videos, audio tracks, and playlists."
                             )
                         }
                     } else {
-                        if (folders.isNotEmpty()) {
-                            item {
-                                Text(
-                                    text = "Custom Folders (${folders.size})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
-                            }
-                            items(folders, key = { "folder_${it.folder.id}" }) { folderEntry ->
-                                val nested = playlists.filter { it.playlist.folderId == folderEntry.folder.id }
-                                val folderPlayable = remember(folderEntry.items, nested) {
-                                    if (folderEntry.items.isNotEmpty()) folderEntry.items
-                                    else nested.flatMap { it.items }.distinctBy { it.id }
-                                }
-                                FolderCard(
-                                    folder = folderEntry,
-                                    nestedPlaylistCount = nested.size,
-                                    playableItems = folderPlayable,
-                                    onOpen = { onOpenFolder(folderEntry.folder.id) },
-                                    onPlayVideo = {
-                                        onPlayItemsQueue(folderPlayable, false, 0, folderEntry.folder.name)
-                                    },
-                                    onPlayAudio = {
-                                        onPlayItemsQueue(folderPlayable, true, 0, folderEntry.folder.name)
-                                    },
-                                    onRename = { editingFolder = folderEntry },
-                                    onDelete = { onDeleteFolder(folderEntry.folder.id) }
-                                )
-                            }
+                        item {
+                            Text(
+                                text = "Custom Folders (${folders.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
                         }
-
-                        if (playlists.isNotEmpty()) {
-                            item {
-                                Text(
-                                    text = if (folders.isEmpty()) "Playlists (${playlists.size})" else "All Playlists (${playlists.size})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.padding(top = 6.dp)
-                                )
+                        items(folders, key = { "folder_${it.folder.id}" }) { folderEntry ->
+                            val nested = playlists.filter { it.playlist.folderId == folderEntry.folder.id }
+                            val folderPlayable = remember(folderEntry.items, nested) {
+                                if (folderEntry.items.isNotEmpty()) folderEntry.items
+                                else nested.flatMap { it.items }.distinctBy { it.id }
                             }
-                            items(unfiledPlaylists + folderPlaylistsOnly, key = { "pl_${it.playlist.id}" }) { pl ->
-                                PlaylistCard(
-                                    playlist = pl,
-                                    parentFolderName = pl.playlist.folderId?.let { folderNameMap[it] },
-                                    showMoveFolderAction = folders.isNotEmpty(),
-                                    onOpen = { onOpenPlaylist(pl.playlist.id) },
-                                    onPlayVideo = { onPlayItemsQueue(pl.items, false, 0, pl.playlist.name) },
-                                    onPlayAudio = { onPlayItemsQueue(pl.items, true, 0, pl.playlist.name) },
-                                    onMoveToFolder = { movingPlaylist = pl },
-                                    onRename = { editingPlaylist = pl },
-                                    onDelete = { onDeletePlaylist(pl.playlist.id) }
-                                )
-                            }
+                            FolderCard(
+                                folder = folderEntry,
+                                nestedPlaylistCount = nested.size,
+                                playableItems = folderPlayable,
+                                onOpen = { onOpenFolder(folderEntry.folder.id) },
+                                onPlayVideo = {
+                                    onPlayItemsQueue(folderPlayable, false, 0, folderEntry.folder.name)
+                                },
+                                onPlayAudio = {
+                                    onPlayItemsQueue(folderPlayable, true, 0, folderEntry.folder.name)
+                                },
+                                onRename = { editingFolder = folderEntry },
+                                onDelete = { onDeleteFolder(folderEntry.folder.id) }
+                            )
                         }
                     }
                     item { Spacer(Modifier.height(72.dp)) }
@@ -703,24 +616,6 @@ fun LibraryScreen(
             )
         } else {
             showAddClipsToFolderId = null
-        }
-    }
-
-    showAddClipsToPlaylistId?.let { playlistId ->
-        val plEntry = playlists.find { it.playlist.id == playlistId }
-        if (plEntry != null) {
-            AddClipsToContainerSheet(
-                containerTitle = plEntry.playlist.name,
-                allMedia = allMedia,
-                existingMediaIds = plEntry.items.map { it.id }.toSet(),
-                onDismiss = { showAddClipsToPlaylistId = null },
-                onConfirmAdd = { selectedIds ->
-                    onAssignMediaToPlaylist(playlistId, selectedIds)
-                    showAddClipsToPlaylistId = null
-                }
-            )
-        } else {
-            showAddClipsToPlaylistId = null
         }
     }
 
@@ -1581,166 +1476,6 @@ private fun FolderDetailScreen(
 }
 
 @Composable
-private fun PlaylistDetailScreen(
-    playlist: PlaylistWithItems,
-    tracks: List<MediaItemEntity>,
-    parentFolderName: String?,
-    hasFolders: Boolean,
-    onBack: () -> Unit,
-    onPlayAll: (Boolean) -> Unit,
-    onPlayTrack: (Int, Boolean) -> Unit,
-    onMoveTrack: (String, Boolean) -> Unit,
-    onMoveTrackToPosition: (String, Int) -> Unit,
-    onRemoveTrack: (String) -> Unit,
-    onAddClips: () -> Unit,
-    onRename: () -> Unit,
-    onMoveToFolder: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val extendedColors = LocalExtendedColors.current
-    var reorderTarget by remember { mutableStateOf<Pair<MediaItemEntity, Int>?>(null) }
-    BackHandler(onBack = onBack)
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("playlist_detail_screen")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier.testTag("playlist_detail_back")
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = playlist.playlist.name,
-                    style = MaterialTheme.typography.headlineSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (!parentFolderName.isNullOrBlank() || playlist.playlist.description.isNotBlank()) {
-                    Text(
-                        text = listOfNotNull(
-                            parentFolderName?.let { "In $it" },
-                            playlist.playlist.description.takeIf { it.isNotBlank() }
-                        ).joinToString(" • "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extendedColors.mutedText
-                    )
-                }
-            }
-            if (hasFolders) {
-                IconButton(
-                    onClick = onMoveToFolder,
-                    modifier = Modifier.testTag("playlist_detail_move_folder")
-                ) {
-                    Icon(Icons.Rounded.DriveFileMove, contentDescription = "Move playlist to folder")
-                }
-            }
-            IconButton(
-                onClick = onRename,
-                modifier = Modifier.testTag("playlist_detail_edit")
-            ) {
-                Icon(Icons.Rounded.Edit, contentDescription = "Edit playlist")
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilledTonalButton(
-                onClick = onAddClips,
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("playlist_add_clips_btn")
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Add Clips")
-            }
-            val hasOfflineTracks = remember(tracks) {
-                tracks.any { it.isOfflineVideoAvailable || it.isOfflineAudioAvailable }
-            }
-            if (hasOfflineTracks) {
-                Button(
-                    onClick = { onPlayAll(false) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                ) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Video")
-                }
-                FilledTonalButton(
-                    onClick = { onPlayAll(true) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                ) {
-                    Icon(Icons.Rounded.Headphones, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Audio")
-                }
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (tracks.isEmpty()) {
-                item {
-                    EmptyLibraryState(
-                        title = "Playlist is empty",
-                        subtitle = "Tap Add Clips above to add offline videos or audio tracks into this playlist."
-                    )
-                }
-            } else {
-                itemsIndexed(tracks, key = { _, item -> item.id }) { index, item ->
-                    OrderedContainerTrackRow(
-                        index = index,
-                        totalCount = tracks.size,
-                        item = item,
-                        onPlay = { onPlayTrack(index, !item.isOfflineVideoAvailable) },
-                        onMoveUp = { onMoveTrack(item.id, true) },
-                        onMoveDown = { onMoveTrack(item.id, false) },
-                        onMoveToPositionClick = { reorderTarget = item to (index + 1) },
-                        onOrganize = null,
-                        onRemove = { onRemoveTrack(item.id) }
-                    )
-                }
-            }
-            item { Spacer(Modifier.height(72.dp)) }
-        }
-    }
-
-    reorderTarget?.let { (track, currentPos) ->
-        MoveTrackPositionDialog(
-            trackTitle = track.title,
-            currentPositionOneBased = currentPos,
-            totalCount = tracks.size,
-            onDismiss = { reorderTarget = null },
-            onConfirmPosition = { targetPos ->
-                onMoveTrackToPosition(track.id, targetPos)
-                reorderTarget = null
-            }
-        )
-    }
-}
-
-@Composable
 private fun OrderedContainerTrackRow(
     index: Int,
     totalCount: Int,
@@ -1808,22 +1543,8 @@ private fun OrderedContainerTrackRow(
             }
             if (totalCount > 1) {
                 IconButton(
-                    onClick = onMoveToPositionClick,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("container_move_pos_${item.id}")
-                ) {
-                    Icon(
-                        Icons.Rounded.SwapVert,
-                        contentDescription = "Set track position",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(
                     onClick = onMoveUp,
-                    enabled = index > 0,
-                    modifier = Modifier.size(36.dp)
+                    enabled = index > 0
                 ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowUp,
@@ -1833,8 +1554,7 @@ private fun OrderedContainerTrackRow(
                 }
                 IconButton(
                     onClick = onMoveDown,
-                    enabled = index < totalCount - 1,
-                    modifier = Modifier.size(36.dp)
+                    enabled = index < totalCount - 1
                 ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
@@ -1844,10 +1564,7 @@ private fun OrderedContainerTrackRow(
                 }
             }
             if (onOrganize != null) {
-                IconButton(
-                    onClick = onOrganize,
-                    modifier = Modifier.size(36.dp)
-                ) {
+                IconButton(onClick = onOrganize) {
                     Icon(
                         Icons.AutoMirrored.Rounded.PlaylistAdd,
                         contentDescription = "Copy to playlist or folder",
@@ -1855,10 +1572,7 @@ private fun OrderedContainerTrackRow(
                     )
                 }
             }
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier.size(36.dp)
-            ) {
+            IconButton(onClick = onRemove) {
                 Icon(
                     Icons.Rounded.Close,
                     contentDescription = "Remove",

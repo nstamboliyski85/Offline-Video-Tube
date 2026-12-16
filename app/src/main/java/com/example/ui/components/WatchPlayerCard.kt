@@ -1911,8 +1911,10 @@ fun WatchPlayerCard(
                     }
                     val isBatchJobActive = activeCacheJob?.isActive == true
                     val isBatchJobFailed = activeCacheJob?.state == CacheJobState.FAILED
+                    val hasStatusBadge = isDownloaded || isAudioDownloaded || isFullyCached ||
+                        isPartiallyCached || isBatchJobActive || isBatchJobFailed
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isDownloaded || isAudioDownloaded || isFullyCached || isPartiallyCached || isBatchJobActive || isBatchJobFailed) {
+                        if (hasStatusBadge) {
                             Spacer(Modifier.width(8.dp))
                             val badgeColor = when {
                                 isBatchJobFailed -> MaterialTheme.colorScheme.error
@@ -1922,7 +1924,8 @@ fun WatchPlayerCard(
                             Surface(
                                 onClick = onOpenCacheInfo,
                                 shape = RoundedCornerShape(8.dp),
-                                color = badgeColor.copy(alpha = 0.16f)
+                                color = badgeColor.copy(alpha = 0.16f),
+                                modifier = Modifier.testTag("watch_card_cache_info_button")
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1930,7 +1933,7 @@ fun WatchPlayerCard(
                                 ) {
                                     Icon(
                                         Icons.Rounded.CheckCircle,
-                                        contentDescription = "Status",
+                                        contentDescription = "Cache & download status info",
                                         tint = badgeColor,
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -1951,22 +1954,19 @@ fun WatchPlayerCard(
                                     )
                                 }
                             }
-                        }
-                        IconButton(
-                            onClick = onOpenCacheInfo,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("watch_card_cache_info_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Info,
-                                contentDescription = "Cache & download status info",
-                                tint = if (isBatchJobFailed) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                }
-                            )
+                        } else {
+                            IconButton(
+                                onClick = onOpenCacheInfo,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("watch_card_cache_info_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = "Cache & download status info",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }

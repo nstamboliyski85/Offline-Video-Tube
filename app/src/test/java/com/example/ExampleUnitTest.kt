@@ -756,11 +756,6 @@ class ExampleUnitTest {
         }
         val backup = AppSettingsBackup(
             themePreference = "DARK",
-            wifiOnlyDownload = true,
-            chargingOnlyOvernight = true,
-            overnightEnabled = false,
-            overnightHour = 2,
-            overnightMinute = 0,
             audioQualityKbps = 320,
             autoExtractAudioOnDownload = false,
             audioAnimationMode = "ANIMATED",
@@ -865,11 +860,6 @@ class ExampleUnitTest {
         val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         val backup = AppSettingsBackup(
             themePreference = "SYSTEM",
-            wifiOnlyDownload = false,
-            chargingOnlyOvernight = false,
-            overnightEnabled = false,
-            overnightHour = 2,
-            overnightMinute = 0,
             audioQualityKbps = 320,
             autoExtractAudioOnDownload = true,
             audioAnimationMode = "ANIMATED",
@@ -2157,4 +2147,210 @@ class ExampleUnitTest {
             assertEquals(listOf("yt_6iaxDxHUWP8", "yt_yh6lt1QgPQQ"), fakeDao.getPlaylistCrossRefs(p1).map { it.mediaId })
             assertEquals(listOf("yt_6iaxDxHUWP8"), fakeDao.getPlaylistCrossRefs(p2).map { it.mediaId })
         }
+
+    @Test
+    fun backgroundWebCaptureHelpers_detectUsablePlayerResponseFormatsAndTargetUrls() {
+        val sabrOnlyJson = """
+            {
+              "streamingData": {
+                "adaptiveFormats": [
+                  { "itag": 136, "mimeType": "video/mp4", "width": 1280, "height": 720 }
+                ]
+              }
+            }
+        """.trimIndent()
+        val directUrlJson = """
+            {
+              "streamingData": {
+                "formats": [
+                  { "itag": 18, "url": "https://rr3---sn-example.googlevideo.com/videoplayback?itag=18" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val cipherJson = """
+            {
+              "streamingData": {
+                "adaptiveFormats": [
+                  { "itag": 140, "signatureCipher": "s=abc&sp=sig&url=https%3A%2F%2Fexample.com" }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        assertFalse(com.example.data.remote.playerResponseJsonHasDirectOrCipherFormats(null))
+        assertFalse(com.example.data.remote.playerResponseJsonHasDirectOrCipherFormats(sabrOnlyJson))
+        assertTrue(com.example.data.remote.playerResponseJsonHasDirectOrCipherFormats(directUrlJson))
+        assertTrue(com.example.data.remote.playerResponseJsonHasDirectOrCipherFormats(cipherJson))
+
+        assertFalse(com.example.data.remote.isBackgroundWebCaptureUrlTarget("about:blank", "w-hOaSM_RWk"))
+        assertFalse(com.example.data.remote.isBackgroundWebCaptureUrlTarget("https://m.youtube.com/watch?v=OTHER123", "w-hOaSM_RWk"))
+        assertTrue(com.example.data.remote.isBackgroundWebCaptureUrlTarget("https://m.youtube.com/watch?v=w-hOaSM_RWk", "w-hOaSM_RWk"))
+    }
+
+    @Test
+    fun storageUsageBreakdown_computesFractionsDeviceSharesAndClamping() {
+        val heavy = listOf(
+            com.example.data.media.StorageHeavyItem(
+                clipId = "yt_1",
+                title = "Big Concert 4K",
+                channelName = "Live",
+                category = com.example.data.media.StorageItemCategory.VIDEO,
+                bytes = 600L * 1024L * 1024L
+            ),
+            com.example.data.media.StorageHeavyItem(
+                clipId = "yt_2",
+                title = "Cached Mix",
+                channelName = "DJ",
+                category = com.example.data.media.StorageItemCategory.CACHE,
+                bytes = 300L * 1024L * 1024L,
+                isPinned = true
+            )
+        )
+        val gb = 1024L * 1024L * 1024L
+        val breakdown = com.example.data.media.computeStorageUsageBreakdown(
+            offlineVideosBytes = 600L * 1024L * 1024L,
+            offlineAudioBytes = 100L * 1024L * 1024L,
+            cacheBytes = 300L * 1024L * 1024L,
+            maxCacheSizeGb = 2,
+            offlineVideosCount = 3,
+            offlineAudioCount = 5,
+            cachedClipsCount = 2,
+            pinnedCacheBytes = 400L * 1024L * 1024L, // deliberately > cacheBytes to test clamping
+            pinnedCacheCount = 1,
+            deviceTotalBytes = 64L * gb,
+            deviceAvailableBytes = 40L * gb,
+            topLargestItems = heavy
+        )
+
+        assertEquals(1000L * 1024L * 1024L, breakdown.totalUsedBytes)
+        assertEquals(0.60f, breakdown.videosFractionOfApp, 0.001f)
+        assertEquals(0.10f, breakdown.audioFractionOfApp, 0.001f)
+        assertEquals(0.30f, breakdown.cacheFractionOfApp, 0.001f)
+        // Pinned cache clamped to cacheBytes, so unpinned/cleanable is 0
+        assertEquals(300L * 1024L * 1024L, breakdown.pinnedCacheBytes)
+        assertEquals(0L, breakdown.unpinnedCacheBytes)
+        assertEquals(24L * gb, breakdown.deviceUsedBytes)
+        assertEquals(2, breakdown.topLargestItems.size)
+        assertTrue(breakdown.appShareOfDevice > 0f && breakdown.otherAppsShareOfDevice > 0f)
+        assertFalse(breakdown.isCacheLimitReached)
+
+        val empty = com.example.data.media.computeStorageUsageBreakdown(
+            offlineVideosBytes = -10L,
+            offlineAudioBytes = 0L,
+            cacheBytes = 0L,
+            maxCacheSizeGb = 0
+        )
+        assertEquals(0L, empty.totalUsedBytes)
+        assertEquals(0f, empty.videosFractionOfApp, 0.0001f)
+        assertEquals(0f, empty.audioFractionOfApp, 0.0001f)
+        assertEquals(0f, empty.cacheFractionOfApp, 0.0001f)
+        assertTrue(empty.isCacheUnlimited)
+    }
+
+    @Test
+    fun smartStoragePolicy_thresholdAndThirtyDayExpiration_respectsPinsAndActiveJobs() {
+        val gb = 1024L * 1024L * 1024L
+        val dayMs = 24L * 60L * 60L * 1000L
+        val nowMs = 2_000_000_000_000L
+
+        // Bounded cache >= 85% triggers even if device has plenty of free space
+        assertTrue(
+            com.example.data.media.isStorageOverCapacityThreshold(
+                cacheBytes = 850L * 1024L * 1024L,
+                maxCacheBytes = 1000L * 1024L * 1024L,
+                deviceTotalBytes = 100L * gb,
+                deviceAvailableBytes = 80L * gb
+            )
+        )
+
+        // Device >= 85% used triggers even if cache cap is unlimited
+        assertTrue(
+            com.example.data.media.isStorageOverCapacityThreshold(
+                cacheBytes = 10L * 1024L * 1024L,
+                maxCacheBytes = Long.MAX_VALUE,
+                deviceTotalBytes = 100L * gb,
+                deviceAvailableBytes = 14L * gb
+            )
+        )
+
+        // Both below 85% -> false
+        assertFalse(
+            com.example.data.media.isStorageOverCapacityThreshold(
+                cacheBytes = 840L * 1024L * 1024L,
+                maxCacheBytes = 1000L * 1024L * 1024L,
+                deviceTotalBytes = 100L * gb,
+                deviceAvailableBytes = 20L * gb
+            )
+        )
+
+        val timestamps = mapOf(
+            "old_unpinned" to (nowMs - 31L * dayMs),
+            "old_pinned" to (nowMs - 45L * dayMs),
+            "old_active_job" to (nowMs - 60L * dayMs),
+            "exact_30_days" to (nowMs - 30L * dayMs),
+            "recent" to (nowMs - 5L * dayMs)
+        )
+
+        // Under 85% threshold -> nothing expired
+        val underThreshold = com.example.data.media.evaluateSmartPolicyExpiredIds(
+            cachedTimestamps = timestamps,
+            pinnedIds = setOf("old_pinned"),
+            activeJobIds = setOf("old_active_job"),
+            cacheBytesAfterDupCleanup = 500L * 1024L * 1024L,
+            maxCacheSizeGb = 1,
+            deviceTotalBytes = 100L * gb,
+            deviceAvailableBytes = 50L * gb,
+            nowMs = nowMs
+        )
+        assertTrue(underThreshold.isEmpty())
+
+        // At 85% device capacity -> only strictly > 30 days, unpinned, non-active-job entries removed
+        val overThreshold = com.example.data.media.evaluateSmartPolicyExpiredIds(
+            cachedTimestamps = timestamps,
+            pinnedIds = setOf("old_pinned"),
+            activeJobIds = setOf("old_active_job"),
+            cacheBytesAfterDupCleanup = 100L * 1024L * 1024L,
+            maxCacheSizeGb = 0, // unlimited cache cap
+            deviceTotalBytes = 100L * gb,
+            deviceAvailableBytes = 15L * gb, // 85% used
+            nowMs = nowMs
+        )
+        assertEquals(setOf("old_unpinned"), overThreshold)
+
+        val policyResult = com.example.data.media.SmartStoragePolicyResult(
+            offlineDuplicatesRemoved = 2,
+            expiredRemoved = 1,
+            triggeredCapacityCleanup = true
+        )
+        assertEquals(3, policyResult.totalRemoved)
+
+        val overBreakdown = com.example.data.media.computeStorageUsageBreakdown(
+            offlineVideosBytes = 0L,
+            offlineAudioBytes = 0L,
+            cacheBytes = 900L * 1024L * 1024L,
+            maxCacheSizeGb = 1,
+            deviceTotalBytes = 100L * gb,
+            deviceAvailableBytes = 70L * gb
+        )
+        assertTrue(overBreakdown.isOverSmartCapacityThreshold)
+
+        val backup = AppSettingsBackup(
+            themePreference = "SYSTEM",
+            audioQualityKbps = 192,
+            autoExtractAudioOnDownload = false,
+            audioAnimationMode = "WAVEFORM",
+            backgroundPlaybackEnabled = true,
+            audioVisualizerStyle = "BARS",
+            smartStoragePolicyEnabled = false,
+            recentSearches = emptyList(),
+            youtubeCookieHeader = null
+        )
+        val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val decoded = jsonCodec.decodeFromString<AppSettingsBackup>(
+            jsonCodec.encodeToString(AppSettingsBackup.serializer(), backup)
+        )
+        assertFalse(decoded.smartStoragePolicyEnabled)
+    }
 }
+

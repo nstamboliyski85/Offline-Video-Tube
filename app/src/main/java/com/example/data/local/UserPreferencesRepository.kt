@@ -65,11 +65,6 @@ enum class StorageDestination(val id: String, val label: String, val subtitle: S
 
 data class UserSettings(
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
-    val wifiOnlyDownload: Boolean = true,
-    val chargingOnlyOvernight: Boolean = true,
-    val overnightEnabled: Boolean = false,
-    val overnightHour: Int = 2,
-    val overnightMinute: Int = 0,
     val audioQualityKbps: Int = 320,
     val autoExtractAudioOnDownload: Boolean = false,
     val audioAnimationMode: AudioAnimationMode = AudioAnimationMode.ANIMATED,
@@ -90,7 +85,7 @@ data class UserSettings(
     val maxCacheSizeGb: Int = 10,
     val cacheAutoCleanupDays: Int = 0,
     val removeFromCacheAfterDownload: Boolean = true,
-    val customMirrorUrl: String = "",
+    val smartStoragePolicyEnabled: Boolean = true,
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -99,11 +94,6 @@ class UserPreferencesRepository(private val context: Context) {
 
     private object Keys {
         val THEME = stringPreferencesKey("theme_preference")
-        val WIFI_ONLY = booleanPreferencesKey("wifi_only_download")
-        val CHARGING_ONLY = booleanPreferencesKey("charging_only_overnight")
-        val OVERNIGHT_ENABLED = booleanPreferencesKey("overnight_enabled")
-        val OVERNIGHT_HOUR = intPreferencesKey("overnight_hour")
-        val OVERNIGHT_MINUTE = intPreferencesKey("overnight_minute")
         val AUDIO_QUALITY_KBPS = intPreferencesKey("audio_quality_kbps")
         val AUTO_EXTRACT_AUDIO = booleanPreferencesKey("auto_extract_audio")
         val AUDIO_ANIMATION_MODE = stringPreferencesKey("audio_animation_mode")
@@ -124,7 +114,7 @@ class UserPreferencesRepository(private val context: Context) {
         val MAX_CACHE_SIZE_GB = intPreferencesKey("max_cache_size_gb")
         val CACHE_AUTO_CLEANUP_DAYS = intPreferencesKey("cache_auto_cleanup_days")
         val REMOVE_FROM_CACHE_AFTER_DOWNLOAD = booleanPreferencesKey("remove_from_cache_after_download")
-        val CUSTOM_MIRROR_URL = stringPreferencesKey("custom_mirror_url")
+        val SMART_STORAGE_POLICY = booleanPreferencesKey("smart_storage_policy_enabled")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -154,11 +144,6 @@ class UserPreferencesRepository(private val context: Context) {
 
         UserSettings(
             themePreference = theme,
-            wifiOnlyDownload = prefs[Keys.WIFI_ONLY] ?: true,
-            chargingOnlyOvernight = prefs[Keys.CHARGING_ONLY] ?: true,
-            overnightEnabled = prefs[Keys.OVERNIGHT_ENABLED] ?: false,
-            overnightHour = prefs[Keys.OVERNIGHT_HOUR] ?: 2,
-            overnightMinute = prefs[Keys.OVERNIGHT_MINUTE] ?: 0,
             audioQualityKbps = prefs[Keys.AUDIO_QUALITY_KBPS] ?: 320,
             autoExtractAudioOnDownload = prefs[Keys.AUTO_EXTRACT_AUDIO] ?: false,
             audioAnimationMode = audioAnimation,
@@ -179,7 +164,7 @@ class UserPreferencesRepository(private val context: Context) {
             maxCacheSizeGb = (prefs[Keys.MAX_CACHE_SIZE_GB] ?: 10).coerceAtLeast(0),
             cacheAutoCleanupDays = (prefs[Keys.CACHE_AUTO_CLEANUP_DAYS] ?: 0).coerceAtLeast(0),
             removeFromCacheAfterDownload = prefs[Keys.REMOVE_FROM_CACHE_AFTER_DOWNLOAD] ?: true,
-            customMirrorUrl = prefs[Keys.CUSTOM_MIRROR_URL] ?: "",
+            smartStoragePolicyEnabled = prefs[Keys.SMART_STORAGE_POLICY] ?: true,
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -187,22 +172,6 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setThemePreference(theme: ThemePreference) {
         context.dataStore.edit { it[Keys.THEME] = theme.name }
-    }
-
-    suspend fun setWifiOnlyDownload(wifiOnly: Boolean) {
-        context.dataStore.edit { it[Keys.WIFI_ONLY] = wifiOnly }
-    }
-
-    suspend fun setChargingOnlyOvernight(chargingOnly: Boolean) {
-        context.dataStore.edit { it[Keys.CHARGING_ONLY] = chargingOnly }
-    }
-
-    suspend fun setOvernightSchedule(enabled: Boolean, hour: Int, minute: Int) {
-        context.dataStore.edit {
-            it[Keys.OVERNIGHT_ENABLED] = enabled
-            it[Keys.OVERNIGHT_HOUR] = hour
-            it[Keys.OVERNIGHT_MINUTE] = minute
-        }
     }
 
     suspend fun setAudioQualityKbps(kbps: Int) {
@@ -285,15 +254,8 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.REMOVE_FROM_CACHE_AFTER_DOWNLOAD] = remove }
     }
 
-    suspend fun setCustomMirrorUrl(url: String) {
-        val cleaned = url.trim().trimEnd('/')
-        context.dataStore.edit { prefs ->
-            if (cleaned.isBlank()) {
-                prefs.remove(Keys.CUSTOM_MIRROR_URL)
-            } else {
-                prefs[Keys.CUSTOM_MIRROR_URL] = cleaned
-            }
-        }
+    suspend fun setSmartStoragePolicyEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SMART_STORAGE_POLICY] = enabled }
     }
 
     suspend fun addRecentSearch(query: String) {

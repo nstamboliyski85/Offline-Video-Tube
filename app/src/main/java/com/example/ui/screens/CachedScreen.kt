@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -77,13 +76,12 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.YouTubeFeedClip
 import com.example.ui.CachedClipUiItem
 import com.example.ui.theme.LocalExtendedColors
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.Storage
+import com.example.data.media.StorageHeavyItem
 import com.example.data.media.StorageUsageBreakdown
 import com.example.data.media.isValidLocalMediaFile
+import com.example.ui.components.StorageGaugeDashboard
 import com.example.ui.util.formatBytes
 import com.example.ui.util.formatDurationSeconds
 import java.io.File
@@ -111,6 +109,8 @@ fun CachedScreen(
     onCleanOfflineDuplicates: () -> Unit = {},
     onRepeatDownload: (YouTubeFeedClip) -> Unit = {},
     onOpenCacheInfo: (String?) -> Unit = {},
+    onHeavyItemClick: (StorageHeavyItem) -> Unit = {},
+    smartStoragePolicyEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -159,175 +159,32 @@ fun CachedScreen(
             Tab(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
-                text = { Text("Storage & Cleanup") },
+                text = { Text("Storage Dashboard") },
                 modifier = Modifier.testTag("cached_tab_storage")
             )
         }
 
         if (selectedTab == 1) {
-            // Storage & Cleanup Tab Content
+            // Storage Gauge & Breakdown Dashboard Tab Content
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(androidx.compose.foundation.rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp)
             ) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large),
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Storage,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(22.dp),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Storage & Stream Cache",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "${cachedClips.size} items (${pinnedCount} pinned) • ${formatBytes(storageUsageBreakdown.cacheBytes)} / ${storageUsageBreakdown.maxCacheSizeGb} GB cap",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = extendedColors.mutedText
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { onOpenCacheInfo(null) },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("cached_info_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Info,
-                                    contentDescription = "Cache & download diagnostics",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-
-                        val maxCapBytes = storageUsageBreakdown.maxCacheBytes.coerceAtLeast(1L).toFloat()
-                        val cacheFrac = (storageUsageBreakdown.cacheBytes.toFloat() / maxCapBytes).coerceIn(0f, 1f)
-
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            LinearProgressIndicator(
-                                progress = { cacheFrac },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                                color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.scheduledAmber,
-                                trackColor = MaterialTheme.colorScheme.surfaceVariant
-                            )
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Cache usage",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = extendedColors.mutedText
-                                )
-                                Text(
-                                    text = "${(cacheFrac * 100).toInt()}% of ${storageUsageBreakdown.maxCacheSizeGb} GB limit",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (cacheFrac > 0.9f) MaterialTheme.colorScheme.error else extendedColors.offlineReady
-                                )
-                            }
-
-                            Text(
-                                text = "Videos: ${formatBytes(storageUsageBreakdown.offlineVideosBytes)}  •  Audio: ${formatBytes(storageUsageBreakdown.offlineAudioBytes)}  •  Cache: ${formatBytes(storageUsageBreakdown.cacheBytes)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = extendedColors.mutedText
-                            )
-                        }
-
-                        if (activeJobsCount > 0 || cachedClips.isNotEmpty()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (activeJobsCount > 0) {
-                                    OutlinedButton(
-                                        onClick = onCancelAllCacheJobs,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(44.dp)
-                                            .testTag("cancel_active_cache_button")
-                                    ) {
-                                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Stop Active ($activeJobsCount)")
-                                    }
-                                }
-                                if (cachedClips.isNotEmpty()) {
-                                    OutlinedButton(
-                                        onClick = { showClearConfirm = true },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(44.dp)
-                                            .testTag("clear_cache_button")
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.DeleteSweep,
-                                            contentDescription = "Clear cache",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Clear Cache")
-                                    }
-                                }
-                            }
-                        }
-
-                        if (downloadedCount > 0) {
-                            OutlinedButton(
-                                onClick = onCleanOfflineDuplicates,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp)
-                                    .testTag("clean_offline_duplicates_button")
-                            ) {
-                                Icon(
-                                    Icons.Rounded.CleaningServices,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Clean $downloadedCount Saved Clip${if (downloadedCount == 1) "" else "s"} from Cache")
-                            }
-                        }
-                    }
-                }
+                StorageGaugeDashboard(
+                    breakdown = storageUsageBreakdown,
+                    cachedClipsCount = cachedClips.size,
+                    downloadedCount = downloadedCount,
+                    pinnedCount = pinnedCount,
+                    activeJobsCount = activeJobsCount,
+                    onCancelAllCacheJobs = onCancelAllCacheJobs,
+                    onRequestClearCache = { showClearConfirm = true },
+                    onCleanOfflineDuplicates = onCleanOfflineDuplicates,
+                    onOpenCacheInfo = { onOpenCacheInfo(null) },
+                    onHeavyItemClick = onHeavyItemClick,
+                    smartStoragePolicyEnabled = smartStoragePolicyEnabled
+                )
             }
         } else {
             // Clips & Progress Tab Content
@@ -734,20 +591,6 @@ private fun CachedClipCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onShowInfo,
-                        modifier = Modifier.testTag("cached_item_info_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Info,
-                            contentDescription = "Cache & download details",
-                            tint = if (isDownloadedBroken || isJobFailed) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            }
-                        )
-                    }
                     IconButton(
                         onClick = onTogglePin,
                         modifier = Modifier.testTag("cached_pin_${clip.id}")

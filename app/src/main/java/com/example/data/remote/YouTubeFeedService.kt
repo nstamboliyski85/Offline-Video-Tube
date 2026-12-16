@@ -2858,8 +2858,14 @@ class YouTubeFeedService {
             return null
         }
 
+        val isMobileClient = sourceLabel.contains("ANDROID", ignoreCase = true) ||
+            sourceLabel.contains("IOS", ignoreCase = true)
         val effPlayerJsPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath
-        val effPoToken = normalizePoToken(poToken) ?: normalizePoToken(lastCapturedPoToken)
+        val effPoToken = normalizePoToken(poToken) ?: if (!isMobileClient) {
+            normalizePoToken(lastCapturedPoToken)
+        } else {
+            null
+        }
         val preWarmDiag = preWarmAdaptiveSignatures(adaptive, effPlayerJsPath, sourceLabel)
         if (preWarmDiag != null && traceOut != null) {
             val currentBody = preWarmDiag.substringAfter("]: ", preWarmDiag)
@@ -2883,9 +2889,6 @@ class YouTubeFeedService {
         var sampleMissingKeys: String? = null
         var sampleCipherKeys: String? = null
         var sampleDecipherMeta: String? = null
-
-        val isMobileClient = sourceLabel.contains("ANDROID", ignoreCase = true) ||
-            sourceLabel.contains("IOS", ignoreCase = true)
 
         for (i in 0 until adaptive.length()) {
             val fmt = adaptive.optJSONObject(i) ?: continue
@@ -3482,6 +3485,51 @@ class YouTubeFeedService {
                             )
                         }
                         trace += "${client.clientName}: stream rejected ($detail) [${summarizeStreamUrlForLog(res.url)}]"
+                        if (!clientPoToken.isNullOrBlank() && client.youtubeClientId != null) {
+                            val noPotFetch = fetchInnerTubeRawPlayerJson(
+                                videoId = videoId,
+                                client = client,
+                                cookieHeader = cookieHeader,
+                                sapisidAuth = clientSapisidAuth,
+                                watchContext = watchContext,
+                                poToken = null
+                            )
+                            val noPotRes = noPotFetch.json?.let { noPotJson ->
+                                extractPlayableFromPlayerJson(
+                                    json = noPotJson,
+                                    preferAudioOnly = preferAudioOnly,
+                                    allowHls = false,
+                                    userAgent = client.userAgent,
+                                    playerJsPath = watchContext?.playerJsPath,
+                                    cookieHeader = noPotFetch.effectiveCookie,
+                                    poToken = null
+                                )
+                            }
+                            if (noPotRes is PlaybackResolutionResult.Stream && !noPotRes.isHls && !noPotRes.url.contains(".m3u8", true)) {
+                                val (noPotOk, noPotDetail) = Companion.verifyStreamWithDiagnostics(
+                                    client = httpClient,
+                                    streamUrl = noPotRes.url,
+                                    allowHls = false,
+                                    allowUmp = false,
+                                    userAgent = noPotRes.userAgent,
+                                    cookieHeader = noPotRes.cookieHeader,
+                                    refererUrl = clientReferer
+                                )
+                                if (noPotOk) {
+                                    val isAudio = preferAudioOnly || noPotRes.url.contains("mime=audio", ignoreCase = true)
+                                    return@withContext CacheStreamResolutionResult.DirectStream(
+                                        url = noPotRes.url,
+                                        isAudioOnly = isAudio,
+                                        userAgent = noPotRes.userAgent,
+                                        cookieHeader = noPotRes.cookieHeader,
+                                        refererUrl = clientReferer,
+                                        sourceLabel = clientLabel,
+                                        attemptTrace = trace
+                                    )
+                                }
+                                trace += "${client.clientName} (no-pot retry): stream rejected ($noPotDetail)"
+                            }
+                        }
                     } else {
                         trace += "${client.clientName}: skipped HLS progressive stream"
                     }
@@ -3667,7 +3715,7 @@ class YouTubeFeedService {
                     playerJsPath = effectivePlayerJsPath,
                     cookieHeader = fetchRes.effectiveCookie,
                     sourceLabel = adaptiveLabel,
-                    poToken = effectivePoToken,
+                    poToken = clientPoToken,
                     refererUrl = if (client.youtubeClientId != null) "${client.origin}/" else null,
                     traceOut = trace
                 )?.let { pair ->

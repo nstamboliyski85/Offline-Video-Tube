@@ -45,7 +45,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -424,9 +423,7 @@ private fun PlaylistSummaryCard(
                         Box {
                             IconButton(
                                 onClick = { showMenu = true },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("playlist_menu_${playlist.playlist.id}")
+                                modifier = Modifier.testTag("playlist_menu_${playlist.playlist.id}")
                             ) {
                                 Icon(Icons.Rounded.MoreVert, contentDescription = "Playlist actions")
                             }
@@ -911,27 +908,10 @@ private fun PlaylistItemRow(
 
             // Ordering & Removal Controls
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (totalCount > 1) {
-                    IconButton(
-                        onClick = onMoveToPositionClick,
-                        modifier = Modifier
-                            .size(32.dp)
-                            .testTag("move_pos_${track.id}")
-                    ) {
-                        Icon(
-                            Icons.Rounded.SwapVert,
-                            contentDescription = "Set track position",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
                 IconButton(
                     onClick = onMoveUp,
                     enabled = !isFirst,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("move_up_${track.id}")
+                    modifier = Modifier.testTag("move_up_${track.id}")
                 ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowUp,
@@ -942,9 +922,7 @@ private fun PlaylistItemRow(
                 IconButton(
                     onClick = onMoveDown,
                     enabled = !isLast,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("move_down_${track.id}")
+                    modifier = Modifier.testTag("move_down_${track.id}")
                 ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
@@ -954,9 +932,7 @@ private fun PlaylistItemRow(
                 }
                 IconButton(
                     onClick = onRemove,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("remove_track_${track.id}")
+                    modifier = Modifier.testTag("remove_track_${track.id}")
                 ) {
                     Icon(
                         Icons.Rounded.Close,
