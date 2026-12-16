@@ -88,6 +88,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -357,10 +358,11 @@ fun FullOfflinePlayerScreen(
         !liveItem.id.startsWith("local_") && !liveItem.id.startsWith("cut_")
     val hasMp3Audio = liveItem.isOfflineAudioAvailable && localAudioFile != null
     val isConvertingMp3 = liveItem.audioExtractionStatus == ExtractionStatus.EXTRACTING
-    var isDriveMode by remember(liveItem.id) { mutableStateOf(false) }
+    var isDriveMode by rememberSaveable { mutableStateOf(false) }
     var isExpandedVideoFullscreen by remember(liveItem.id) { mutableStateOf(false) }
 
     if (isDriveMode) {
+        BackHandler(enabled = true) { /* Only the X button exits Drive & Workout Mode */ }
         Surface(
             modifier = Modifier
                 .fillMaxSize()
