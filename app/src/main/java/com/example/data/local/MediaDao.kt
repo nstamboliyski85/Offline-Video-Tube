@@ -50,8 +50,15 @@ interface MediaDao {
     @Query("SELECT * FROM media_items WHERE isBookmarkedForDownload = 1 AND downloadStatus != 'COMPLETED'")
     suspend fun getBookmarkedNotCompleted(): List<MediaItemEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertMedia(item: MediaItemEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMediaIfMissingWithRowId(item: MediaItemEntity): Long
+
+    @Transaction
+    suspend fun upsertMedia(item: MediaItemEntity) {
+        if (insertMediaIfMissingWithRowId(item) == -1L) {
+            updateMedia(item)
+        }
+    }
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertMediaIfMissing(item: MediaItemEntity)

@@ -29,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -104,6 +105,7 @@ class BatchCacheManager(
     private val maxConcurrent: Int = 3
 ) {
     private val semaphore = Semaphore(permits = maxConcurrent)
+    private val resolveSemaphore = Semaphore(permits = 1)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeWriters = ConcurrentHashMap<String, CacheWriter>()
     private val activeClips = ConcurrentHashMap<String, YouTubeFeedClip>()
@@ -740,28 +742,33 @@ class BatchCacheManager(
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
-            val jsEngineInitOk = JsCipherEngine.ensureInitialized(appContext)
-            val cachedGlobalJs = AppCache.getLatestPlayerJsPath(appContext)?.also {
-                feedService.setLastDiscoveredPlayerJsPath(it)
-            }
-            val cachedGlobalPot = AppCache.getLatestPoToken(appContext)?.also {
-                feedService.setLastCapturedPoToken(it)
-            }
+            return resolveSemaphore.withPermit {
+                val jsEngineInitOk = JsCipherEngine.ensureInitialized(appContext)
+                val cachedGlobalJs = AppCache.getLatestPlayerJsPath(appContext)?.also {
+                    feedService.setLastDiscoveredPlayerJsPath(it)
+                }
+                val cachedGlobalPot = AppCache.getLatestPoToken(appContext)?.also {
+                    feedService.setLastCapturedPoToken(it)
+                }
 
-            val preTrace = mutableListOf(
-                "Attempt context: mode=${if (skipRegisteredWebCapture) "fresh-retry" else if (forceFresh) "force-fresh" else "primary"}, " +
-                    "jsAvail=$jsEngineInitOk (${JsCipherEngine.getDiagnosticStatus()}), " +
-                    "globalJs=${cachedGlobalJs?.takeLast(32) ?: "none"}, " +
-                    "globalPot=${if (cachedGlobalPot.isNullOrBlank()) "no" else "yes(${cachedGlobalPot.length})"}"
-            )
-            if (!skipRegisteredWebCapture) {
+                val preTrace = mutableListOf(
+                    "Attempt context: mode=${if (skipRegisteredWebCapture) "fresh-retry" else if (forceFresh) "force-fresh" else "primary"}, " +
+                        "jsAvail=$jsEngineInitOk (${JsCipherEngine.getDiagnosticStatus()}), " +
+                        "globalJs=${cachedGlobalJs?.takeLast(32) ?: "none"}, " +
+                        "globalPot=${if (cachedGlobalPot.isNullOrBlank()) "no" else "yes(${cachedGlobalPot.length})"}"
+                )
                 val webCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
-                webCapture.playerJsPath?.let { feedService.setLastDiscoveredPlayerJsPath(it) }
-                webCapture.poToken?.let { feedService.setLastCapturedPoToken(it) }
-                if (webCapture.hasAnyCapture) {
+                val effectiveClipJs = webCapture.playerJsPath?.also {
+                    feedService.setLastDiscoveredPlayerJsPath(it)
+                } ?: cachedGlobalJs
+                val effectiveClipPot = webCapture.poToken?.also {
+                    feedService.setLastCapturedPoToken(it)
+                } ?: cachedGlobalPot
+
+                if (!skipRegisteredWebCapture && webCapture.hasAnyCapture) {
                     when (val webRes = feedService.resolveFromWebViewCapture(webCapture, preferAudioOnly = false)) {
                         is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
-                            return ResolvedCacheStream(
+                            return@withPermit ResolvedCacheStream(
                                 url = webRes.url,
                                 refererUrl = webCapture.refererUrl,
                                 userAgent = webRes.userAgent,
@@ -773,7 +780,7 @@ class BatchCacheManager(
                             )
                         }
                         is YouTubeFeedService.CacheStreamResolutionResult.AdaptivePair -> {
-                            return ResolvedCacheStream(
+                            return@withPermit ResolvedCacheStream(
                                 url = webRes.videoUrl,
                                 adaptiveVideoUrl = webRes.videoUrl,
                                 adaptiveAudioUrl = webRes.audioUrl,
@@ -793,22 +800,24 @@ class BatchCacheManager(
                             preTrace += "WebView capture fallback: ${webRes.reason}"
                         }
                     }
-                } else {
+                } else if (!skipRegisteredWebCapture) {
                     preTrace += "No WebView capture snapshot yet for $videoId (load in Web Player first for best results)"
                 }
-            }
 
-            val res = feedService.resolveProgressiveStreamForCache(
-                videoId = videoId,
-                preferAudioOnly = false,
-                excludeSourceLabels = excludeSourceLabels
-            )
-            feedService.getLastDiscoveredPlayerJsPath()?.let { discoveredPath ->
-                AppCache.registerGlobalPlayerJsPath(appContext, discoveredPath)
-            }
-            when (res) {
+                val res = feedService.resolveProgressiveStreamForCache(
+                    videoId = videoId,
+                    preferAudioOnly = false,
+                    excludeSourceLabels = excludeSourceLabels,
+                    poTokenOverride = effectiveClipPot,
+                    playerJsPathOverride = effectiveClipJs
+                )
+                feedService.getLastDiscoveredPlayerJsPath()?.let { discoveredPath ->
+                    AppCache.registerGlobalPlayerJsPath(appContext, discoveredPath)
+                }
+                delay(150L)
+                when (res) {
                 is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
-                    return ResolvedCacheStream(
+                    return@withPermit ResolvedCacheStream(
                         url = res.url,
                         refererUrl = res.refererUrl,
                         userAgent = res.userAgent,
@@ -819,7 +828,7 @@ class BatchCacheManager(
                     )
                 }
                 is YouTubeFeedService.CacheStreamResolutionResult.AdaptivePair -> {
-                    return ResolvedCacheStream(
+                    return@withPermit ResolvedCacheStream(
                         url = res.videoUrl,
                         adaptiveVideoUrl = res.videoUrl,
                         adaptiveAudioUrl = res.audioUrl,
@@ -841,6 +850,7 @@ class BatchCacheManager(
                         attemptDetails = details
                     )
                 }
+            }
             }
         }
 
@@ -1052,95 +1062,135 @@ class BatchCacheManager(
                 while (true) {
                     callerContext.ensureActive()
                     val endByte = offset + chunkSize - 1L
-                    val rangeReq = reqBuilder.build().newBuilder()
-                        .header("Range", "bytes=$offset-$endByte")
-                        .build()
-
                     var stopLoop = false
-                    dlClient.newCall(rangeReq).execute().use { resp ->
-                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                        if (!resp.isSuccessful) {
-                            if (resp.code == 416 && offset > 0L) {
-                                stopLoop = true
-                                return@use
+                    var chunkCompleted = false
+                    var chunkRetryCount = 0
+                    var lastChunkError: Throwable? = null
+
+                    while (!chunkCompleted && chunkRetryCount < 3) {
+                        callerContext.ensureActive()
+                        if (chunkRetryCount > 0) {
+                            delay(500L * chunkRetryCount)
+                            callerContext.ensureActive()
+                        }
+                        val rangeReq = reqBuilder.build().newBuilder()
+                            .header("Range", "bytes=$offset-$endByte")
+                            .build()
+
+                        var shouldRetryThisChunk = false
+                        var chunkBytesWrittenRaw = 0L
+                        try {
+                            dlClient.newCall(rangeReq).execute().use { resp ->
+                                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                                if (!resp.isSuccessful) {
+                                    if (resp.code == 416 && offset > 0L) {
+                                        stopLoop = true
+                                        chunkCompleted = true
+                                        return@use
+                                    }
+                                    val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
+                                    val errMsg = "HTTP ${resp.code} ${resp.message} (ranged $offset-) for ${summarizeStreamUrlForLog(url)} " +
+                                        "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
+                                        "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
+                                    val transientHttp = resp.code == 429 || resp.code in 500..599 ||
+                                        (resp.code == 403 && chunkRetryCount == 0)
+                                    if (transientHttp && chunkRetryCount < 2) {
+                                        lastChunkError = IllegalStateException(errMsg)
+                                        shouldRetryThisChunk = true
+                                        return@use
+                                    }
+                                    throw IllegalStateException(errMsg)
+                                }
+                                if (contentType.contains("text/html") ||
+                                    contentType.contains("application/xhtml") ||
+                                    contentType.contains("application/json") ||
+                                    contentType.contains("text/plain")
+                                ) {
+                                    val errBody = runCatching { resp.body?.string()?.take(200).orEmpty().trim() }.getOrDefault("")
+                                    throw IllegalStateException(
+                                        "Non-media ranged response Content-Type=$contentType for ${summarizeStreamUrlForLog(url)}" +
+                                            if (errBody.isNotBlank()) " ($errBody)" else ""
+                                    )
+                                }
+
+                                val rangeTotal = parseContentRangeTotalBytes(resp.header("Content-Range"))
+                                if (rangeTotal > 0L) {
+                                    knownTotal = rangeTotal
+                                }
+                                val body = resp.body ?: throw IllegalStateException("Empty ranged body for ${summarizeStreamUrlForLog(url)}.")
+                                if (knownTotal <= 0L && resp.code == 200 && body.contentLength() > 0L) {
+                                    knownTotal = body.contentLength()
+                                }
+
+                                var chunkRawRead = 0L
+                                PushbackInputStream(body.byteStream(), 512).use { pbInput ->
+                                    if (offset == 0L) {
+                                        val probe = ByteArray(512)
+                                        var probeLen = 0
+                                        while (probeLen < 64) {
+                                            val r = pbInput.read(probe, probeLen, probe.size - probeLen)
+                                            if (r < 0) break
+                                            probeLen += r
+                                        }
+                                        val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
+                                        if (prefix.isEmpty()) {
+                                            throw IllegalStateException("Server returned 0 bytes on Range request for ${summarizeStreamUrlForLog(url)}.")
+                                        }
+                                        val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
+                                        if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
+                                            throw IllegalStateException("Stream returned HTML/JSON on Range request (${asciiHead.take(80)})")
+                                        }
+                                        pbInput.unread(prefix, 0, prefix.size)
+                                        useUmpForRange = (contentType.contains("yt-ump", ignoreCase = true) || url.contains("ump=1", ignoreCase = true)) &&
+                                            !UmpDemuxer.looksLikeRawContainer(prefix)
+                                    }
+
+                                    if (useUmpForRange) {
+                                        val demuxed = UmpDemuxer.demuxStream(pbInput, fos) { written ->
+                                            callerContext.ensureActive()
+                                            emitProgress(totalWritten + written, knownTotal)
+                                        }
+                                        chunkRawRead = body.contentLength().coerceAtLeast(demuxed)
+                                        totalWritten += demuxed
+                                    } else {
+                                        val buf = ByteArray(64 * 1024)
+                                        while (true) {
+                                            callerContext.ensureActive()
+                                            val read = pbInput.read(buf)
+                                            if (read < 0) break
+                                            if (read == 0) continue
+                                            fos.write(buf, 0, read)
+                                            chunkRawRead += read
+                                            chunkBytesWrittenRaw += read
+                                            totalWritten += read
+                                            emitProgress(totalWritten, knownTotal)
+                                        }
+                                    }
+                                }
+
+                                offset += chunkRawRead
+                                if (resp.code == 200 || chunkRawRead <= 0L || (knownTotal > 0L && offset >= knownTotal)) {
+                                    stopLoop = true
+                                }
+                                chunkCompleted = true
                             }
-                            val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
-                            throw IllegalStateException(
-                                "HTTP ${resp.code} ${resp.message} (ranged $offset-) for ${summarizeStreamUrlForLog(url)} " +
-                                    "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
-                                    "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
-                            )
-                        }
-                        if (contentType.contains("text/html") ||
-                            contentType.contains("application/xhtml") ||
-                            contentType.contains("application/json") ||
-                            contentType.contains("text/plain")
-                        ) {
-                            val errBody = runCatching { resp.body?.string()?.take(200).orEmpty().trim() }.getOrDefault("")
-                            throw IllegalStateException(
-                                "Non-media ranged response Content-Type=$contentType for ${summarizeStreamUrlForLog(url)}" +
-                                    if (errBody.isNotBlank()) " ($errBody)" else ""
-                            )
-                        }
-
-                        val rangeTotal = parseContentRangeTotalBytes(resp.header("Content-Range"))
-                        if (rangeTotal > 0L) {
-                            knownTotal = rangeTotal
-                        }
-                        val body = resp.body ?: throw IllegalStateException("Empty ranged body for ${summarizeStreamUrlForLog(url)}.")
-                        if (knownTotal <= 0L && resp.code == 200 && body.contentLength() > 0L) {
-                            knownTotal = body.contentLength()
-                        }
-
-                        var chunkRawRead = 0L
-                        PushbackInputStream(body.byteStream(), 512).use { pbInput ->
-                            if (offset == 0L) {
-                                val probe = ByteArray(512)
-                                var probeLen = 0
-                                while (probeLen < 64) {
-                                    val r = pbInput.read(probe, probeLen, probe.size - probeLen)
-                                    if (r < 0) break
-                                    probeLen += r
-                                }
-                                val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
-                                if (prefix.isEmpty()) {
-                                    throw IllegalStateException("Server returned 0 bytes on Range request for ${summarizeStreamUrlForLog(url)}.")
-                                }
-                                val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
-                                if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
-                                    throw IllegalStateException("Stream returned HTML/JSON on Range request (${asciiHead.take(80)})")
-                                }
-                                pbInput.unread(prefix, 0, prefix.size)
-                                useUmpForRange = (contentType.contains("yt-ump", ignoreCase = true) || url.contains("ump=1", ignoreCase = true)) &&
-                                    !UmpDemuxer.looksLikeRawContainer(prefix)
+                        } catch (ioe: java.io.IOException) {
+                            if (useUmpForRange && chunkBytesWrittenRaw == 0L && totalWritten > 0L) {
+                                throw ioe
                             }
-
-                            if (useUmpForRange) {
-                                val demuxed = UmpDemuxer.demuxStream(pbInput, fos) { written ->
-                                    callerContext.ensureActive()
-                                    emitProgress(totalWritten + written, knownTotal)
-                                }
-                                chunkRawRead = body.contentLength().coerceAtLeast(demuxed)
-                                totalWritten += demuxed
-                            } else {
-                                val buf = ByteArray(64 * 1024)
-                                while (true) {
-                                    callerContext.ensureActive()
-                                    val read = pbInput.read(buf)
-                                    if (read < 0) break
-                                    if (read == 0) continue
-                                    fos.write(buf, 0, read)
-                                    chunkRawRead += read
-                                    totalWritten += read
-                                    emitProgress(totalWritten, knownTotal)
-                                }
+                            if (chunkBytesWrittenRaw > 0L) {
+                                offset += chunkBytesWrittenRaw
                             }
+                            lastChunkError = ioe
+                            shouldRetryThisChunk = !useUmpForRange && chunkRetryCount < 2
+                            if (!shouldRetryThisChunk) throw ioe
                         }
-
-                        offset += chunkRawRead
-                        if (resp.code == 200 || chunkRawRead <= 0L || (knownTotal > 0L && offset >= knownTotal)) {
-                            stopLoop = true
+                        if (shouldRetryThisChunk) {
+                            chunkRetryCount++
                         }
+                    }
+                    if (!chunkCompleted) {
+                        throw (lastChunkError ?: IllegalStateException("Ranged download failed at offset $offset"))
                     }
                     if (stopLoop) break
                 }

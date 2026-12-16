@@ -24,6 +24,7 @@ import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLDecoder
+import java.net.URLEncoder
 import com.example.data.media.AppCache
 
 private val PROGRESSIVE_ITAGS = setOf("18", "22", "37", "59", "78")
@@ -253,19 +254,29 @@ private fun stripVolatilePlaybackParams(url: String): String? {
     }
 }
 
+internal fun normalizePoToken(rawToken: String?): String? {
+    val trimmed = rawToken?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val decoded = if (trimmed.contains('%')) {
+        runCatching { URLDecoder.decode(trimmed, "UTF-8") }.getOrDefault(trimmed).trim()
+    } else {
+        trimmed
+    }
+    return decoded.takeIf { it.isNotBlank() }
+}
+
 internal fun extractPoTokenFromUrl(rawUrl: String): String? {
     val (_, pairs) = splitRawQueryPairs(rawUrl.trim()) ?: return null
-    return pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }
-        ?.second
-        ?.takeIf { it.isNotBlank() }
+    val raw = pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }?.second
+    return normalizePoToken(raw)
 }
 
 internal fun appendPoTokenIfMissing(url: String, poToken: String?): String {
-    if (poToken.isNullOrBlank()) return url
+    val cleanPot = normalizePoToken(poToken) ?: return url
     if (!url.contains("googlevideo.com", ignoreCase = true)) return url
     if (url.contains("&pot=", ignoreCase = true) || url.contains("?pot=", ignoreCase = true)) return url
     val sep = if (url.contains('?')) '&' else '?'
-    return "$url${sep}pot=$poToken"
+    val encoded = runCatching { URLEncoder.encode(cleanPot, "UTF-8") }.getOrDefault(cleanPot)
+    return "$url${sep}pot=$encoded"
 }
 
 internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCandidate? {
@@ -292,7 +303,9 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
             ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
             ?.lowercase()
             .orEmpty()
-        val poToken = pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }?.second?.takeIf { it.isNotBlank() }
+        val poToken = normalizePoToken(
+            pairs.firstOrNull { it.first.equals("pot", ignoreCase = true) }?.second
+        )
 
         val cleanUrl = if (lower.contains("googlevideo.com")) {
             stripVolatilePlaybackParams(trimmed) ?: return null

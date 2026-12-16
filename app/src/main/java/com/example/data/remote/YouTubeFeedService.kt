@@ -99,7 +99,7 @@ class YouTubeFeedService {
     fun getLastDiscoveredPlayerJsPath(): String? = lastDiscoveredPlayerJsPath
 
     fun setLastCapturedPoToken(token: String?) {
-        val clean = token?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val clean = normalizePoToken(token) ?: return
         lastCapturedPoToken = clean
     }
 
@@ -2859,7 +2859,7 @@ class YouTubeFeedService {
         }
 
         val effPlayerJsPath = normalizePlayerJsPath(playerJsPath) ?: lastDiscoveredPlayerJsPath
-        val effPoToken = poToken?.takeIf { it.isNotBlank() } ?: lastCapturedPoToken
+        val effPoToken = normalizePoToken(poToken) ?: normalizePoToken(lastCapturedPoToken)
         val preWarmDiag = preWarmAdaptiveSignatures(adaptive, effPlayerJsPath, sourceLabel)
         if (preWarmDiag != null && traceOut != null) {
             val currentBody = preWarmDiag.substringAfter("]: ", preWarmDiag)
@@ -3077,13 +3077,37 @@ class YouTubeFeedService {
         return null
     }
 
-    private fun fetchInnerTubeRawPlayerJson(
+    private fun parseInnerTubeHttpError(code: Int, rawBody: String?): String {
+        val body = rawBody?.trim().orEmpty()
+        if (body.isNotBlank()) {
+            val parsed = runCatching {
+                val err = JSONObject(body).optJSONObject("error")
+                val status = err?.optString("status").orEmpty().trim()
+                val msg = err?.optString("message").orEmpty().trim()
+                buildString {
+                    if (status.isNotBlank()) append(status)
+                    if (msg.isNotBlank()) {
+                        if (isNotEmpty()) append(": ")
+                        append(msg.take(90))
+                    }
+                }.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (!parsed.isNullOrBlank()) {
+                return "HTTP $code ($parsed)"
+            }
+        }
+        return "HTTP $code"
+    }
+
+    private fun executeInnerTubePlayerPost(
         videoId: String,
         client: InnerTubeClientConfig,
         cookieHeader: String?,
         sapisidAuth: String?,
-        watchContext: WatchPageContext?,
-        poToken: String? = null
+        visitorData: String?,
+        sts: Int?,
+        apiKey: String?,
+        poToken: String?
     ): RawPlayerJsonFetchResult {
         return runCatching {
             val isWebOrTvClient = client.youtubeClientId != null
@@ -3093,7 +3117,7 @@ class YouTubeFeedService {
                 put("hl", "en")
                 put("gl", "US")
                 if (isWebOrTvClient) {
-                    watchContext?.visitorData?.let { put("visitorData", it) }
+                    visitorData?.takeIf { it.isNotBlank() }?.let { put("visitorData", it) }
                 }
                 client.androidSdkVersion?.let { put("androidSdkVersion", it) }
                 client.deviceMake?.let { put("deviceMake", it) }
@@ -3109,7 +3133,7 @@ class YouTubeFeedService {
                     })
                 }
             }
-            val effPot = poToken?.takeIf { it.isNotBlank() }
+            val effPot = normalizePoToken(poToken)
             val payload = JSONObject().apply {
                 put("videoId", videoId)
                 put("context", contextObj)
@@ -3123,26 +3147,24 @@ class YouTubeFeedService {
                         }
                     )
                 }
-                if (isWebOrTvClient) {
-                    watchContext?.sts?.let { sts ->
-                        put(
-                            "playbackContext",
-                            JSONObject().apply {
-                                put(
-                                    "contentPlaybackContext",
-                                    JSONObject().apply {
-                                        put("signatureTimestamp", sts)
-                                    }
-                                )
-                            }
-                        )
-                    }
+                if (isWebOrTvClient && sts != null) {
+                    put(
+                        "playbackContext",
+                        JSONObject().apply {
+                            put(
+                                "contentPlaybackContext",
+                                JSONObject().apply {
+                                    put("signatureTimestamp", sts)
+                                }
+                            )
+                        }
+                    )
                 }
             }.toString()
 
-            val apiKey = watchContext?.apiKey?.takeIf { it.isNotBlank() }
-            val apiUrl = if (isWebOrTvClient && apiKey != null) {
-                "${client.origin}/youtubei/v1/player?key=$apiKey&prettyPrint=false"
+            val cleanApiKey = apiKey?.takeIf { it.isNotBlank() }
+            val apiUrl = if (isWebOrTvClient && cleanApiKey != null) {
+                "${client.origin}/youtubei/v1/player?key=$cleanApiKey&prettyPrint=false"
             } else {
                 "${client.origin}/youtubei/v1/player?prettyPrint=false"
             }
@@ -3158,7 +3180,7 @@ class YouTubeFeedService {
                 requestBuilder.header("X-Youtube-Client-Version", client.clientVersion)
             }
             if (isWebOrTvClient) {
-                watchContext?.visitorData?.let {
+                visitorData?.takeIf { it.isNotBlank() }?.let {
                     requestBuilder.header("X-Goog-Visitor-Id", it)
                 }
             }
@@ -3178,9 +3200,16 @@ class YouTubeFeedService {
 
             httpClient.newCall(requestBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful) {
-                    return@use RawPlayerJsonFetchResult(errorDetail = "HTTP ${response.code}")
+                    val errBody = runCatching { response.body?.string() }.getOrNull()
+                    return@use RawPlayerJsonFetchResult(
+                        effectiveCookie = effectiveCookie,
+                        errorDetail = parseInnerTubeHttpError(response.code, errBody)
+                    )
                 }
-                val body = response.body?.string() ?: return@use RawPlayerJsonFetchResult(errorDetail = "empty body")
+                val body = response.body?.string() ?: return@use RawPlayerJsonFetchResult(
+                    effectiveCookie = effectiveCookie,
+                    errorDetail = "empty body"
+                )
                 RawPlayerJsonFetchResult(json = JSONObject(body), effectiveCookie = effectiveCookie)
             }
         }.getOrElse { err ->
@@ -3188,10 +3217,63 @@ class YouTubeFeedService {
         }
     }
 
+    private fun fetchInnerTubeRawPlayerJson(
+        videoId: String,
+        client: InnerTubeClientConfig,
+        cookieHeader: String?,
+        sapisidAuth: String?,
+        watchContext: WatchPageContext?,
+        poToken: String? = null
+    ): RawPlayerJsonFetchResult {
+        val isWebOrTvClient = client.youtubeClientId != null
+        val cleanPot = normalizePoToken(poToken)
+        var res = executeInnerTubePlayerPost(
+            videoId = videoId,
+            client = client,
+            cookieHeader = cookieHeader,
+            sapisidAuth = sapisidAuth,
+            visitorData = watchContext?.visitorData,
+            sts = watchContext?.sts,
+            apiKey = watchContext?.apiKey,
+            poToken = cleanPot
+        )
+        if (res.json == null && isWebOrTvClient && res.errorDetail?.startsWith("HTTP 400") == true) {
+            if (cleanPot != null) {
+                res = executeInnerTubePlayerPost(
+                    videoId = videoId,
+                    client = client,
+                    cookieHeader = cookieHeader,
+                    sapisidAuth = sapisidAuth,
+                    visitorData = watchContext?.visitorData,
+                    sts = watchContext?.sts,
+                    apiKey = watchContext?.apiKey,
+                    poToken = null
+                )
+            }
+            if (res.json == null && res.errorDetail?.startsWith("HTTP 400") == true &&
+                (watchContext?.sts != null || !watchContext?.visitorData.isNullOrBlank() || !watchContext?.apiKey.isNullOrBlank())
+            ) {
+                res = executeInnerTubePlayerPost(
+                    videoId = videoId,
+                    client = client,
+                    cookieHeader = cookieHeader,
+                    sapisidAuth = sapisidAuth,
+                    visitorData = null,
+                    sts = null,
+                    apiKey = null,
+                    poToken = null
+                )
+            }
+        }
+        return res
+    }
+
     suspend fun resolveProgressiveStreamForCache(
         videoId: String,
         preferAudioOnly: Boolean = false,
-        excludeSourceLabels: Set<String> = emptySet()
+        excludeSourceLabels: Set<String> = emptySet(),
+        poTokenOverride: String? = null,
+        playerJsPathOverride: String? = null
     ): CacheStreamResolutionResult = withContext(Dispatchers.IO) {
         val cookieHeader = getYouTubeCookieHeader()
         val hasSapisidAuth = cookieHeader?.let { buildSapisidAuthHeader(it) } != null
@@ -3240,24 +3322,46 @@ class YouTubeFeedService {
         }
         trace += "Public mirrors: no progressive stream on initial check"
 
+        val cachedPlayerJsons = HashMap<String, RawPlayerJsonFetchResult>()
+
         // 2. Fast native progressive InnerTube clients (ANDROID_VR, ANDROID, ANDROID_MUSIC, ANDROID_TESTSUITE, etc.)
         for (client in fastClients) {
             val clientLabel = "InnerTube (${client.clientName})"
+            val adaptiveLabel = "InnerTube Adaptive (${client.clientName})"
+            if (isSourceExcluded(clientLabel) && isSourceExcluded(adaptiveLabel)) {
+                trace += "$clientLabel: skipped (excluded from retry)"
+                continue
+            }
+            val fetchRes = fetchInnerTubeRawPlayerJson(
+                videoId = videoId,
+                client = client,
+                cookieHeader = null,
+                sapisidAuth = null,
+                watchContext = null,
+                poToken = null
+            )
+            cachedPlayerJsons[client.clientName] = fetchRes
             if (isSourceExcluded(clientLabel)) {
                 trace += "$clientLabel: skipped (excluded from retry)"
                 continue
             }
-            when (
-                val res = fetchInnerTubeStream(
-                    videoId = videoId,
-                    client = client,
+            val json = fetchRes.json
+            val res = if (json == null) {
+                PlaybackResolutionResult.Blocked(
+                    reason = "YouTube returned ${fetchRes.errorDetail ?: "error"}",
+                    requiresSignIn = false
+                )
+            } else {
+                extractPlayableFromPlayerJson(
+                    json = json,
                     preferAudioOnly = preferAudioOnly,
                     allowHls = false,
-                    cookieHeader = null,
-                    sapisidAuth = null,
-                    watchContext = null
+                    userAgent = client.userAgent,
+                    playerJsPath = null,
+                    cookieHeader = null
                 )
-            ) {
+            }
+            when (res) {
                 is PlaybackResolutionResult.Stream -> {
                     if (!res.isHls && !res.url.contains(".m3u8", ignoreCase = true)) {
                         val (ok, detail) = Companion.verifyStreamWithDiagnostics(
@@ -3293,10 +3397,11 @@ class YouTubeFeedService {
 
         // 2. Watch page HTML + Web/Embedded InnerTube clients with signature deciphering (progressive only)
         val rawWatchContext = fetchWatchPageContext(videoId, cookieHeader)
-        val effectivePlayerJsPath = rawWatchContext?.playerJsPath
+        val effectivePlayerJsPath = normalizePlayerJsPath(playerJsPathOverride)
+            ?: rawWatchContext?.playerJsPath
             ?: lastDiscoveredPlayerJsPath
             ?: discoverPlayerJsPathFallback(videoId, cookieHeader)
-        val effectivePoToken = lastCapturedPoToken
+        val effectivePoToken = normalizePoToken(poTokenOverride) ?: normalizePoToken(lastCapturedPoToken)
         trace += "Watch context: html=${rawWatchContext != null}, resp=${rawWatchContext?.playerResponse != null}, " +
             "sts=${rawWatchContext?.sts ?: -1}, visitor=${!rawWatchContext?.visitorData.isNullOrBlank()}, " +
             "apiKey=${!rawWatchContext?.apiKey.isNullOrBlank()}, " +
@@ -3308,7 +3413,8 @@ class YouTubeFeedService {
 
         for (client in otherClients) {
             val clientLabel = "InnerTube (${client.clientName})"
-            if (isSourceExcluded(clientLabel)) {
+            val adaptiveLabel = "InnerTube Adaptive (${client.clientName})"
+            if (isSourceExcluded(clientLabel) && isSourceExcluded(adaptiveLabel)) {
                 trace += "$clientLabel: skipped (excluded from retry)"
                 continue
             }
@@ -3319,20 +3425,39 @@ class YouTubeFeedService {
             }
             val clientPoToken = if (client.youtubeClientId != null) effectivePoToken else null
             val clientReferer = if (client.youtubeClientId != null) "${client.origin}/" else null
+            val fetchRes = cachedPlayerJsons[client.clientName] ?: fetchInnerTubeRawPlayerJson(
+                videoId = videoId,
+                client = client,
+                cookieHeader = cookieHeader,
+                sapisidAuth = clientSapisidAuth,
+                watchContext = watchContext,
+                poToken = clientPoToken
+            ).also { cachedPlayerJsons[client.clientName] = it }
+
+            if (isSourceExcluded(clientLabel)) {
+                trace += "$clientLabel: skipped (excluded from retry)"
+                continue
+            }
             val progDiag = StringBuilder()
-            when (
-                val res = fetchInnerTubeStream(
-                    videoId = videoId,
-                    client = client,
+            val json = fetchRes.json
+            val res = if (json == null) {
+                PlaybackResolutionResult.Blocked(
+                    reason = "YouTube returned ${fetchRes.errorDetail ?: "error"}",
+                    requiresSignIn = false
+                )
+            } else {
+                extractPlayableFromPlayerJson(
+                    json = json,
                     preferAudioOnly = preferAudioOnly,
                     allowHls = false,
-                    cookieHeader = cookieHeader,
-                    sapisidAuth = clientSapisidAuth,
-                    watchContext = watchContext,
+                    userAgent = client.userAgent,
+                    playerJsPath = watchContext?.playerJsPath,
+                    cookieHeader = fetchRes.effectiveCookie,
                     poToken = clientPoToken,
                     diagOut = progDiag
                 )
-            ) {
+            }
+            when (res) {
                 is PlaybackResolutionResult.Stream -> {
                     if (!res.isHls && !res.url.contains(".m3u8", ignoreCase = true)) {
                         val (ok, detail) = Companion.verifyStreamWithDiagnostics(
@@ -3523,7 +3648,7 @@ class YouTubeFeedService {
                     null
                 }
                 val clientPoToken = if (client.youtubeClientId != null) effectivePoToken else null
-                val fetchRes = fetchInnerTubeRawPlayerJson(
+                val fetchRes = cachedPlayerJsons[client.clientName] ?: fetchInnerTubeRawPlayerJson(
                     videoId = videoId,
                     client = client,
                     cookieHeader = cookieHeader,
@@ -3684,124 +3809,29 @@ class YouTubeFeedService {
         poToken: String? = null,
         diagOut: StringBuilder? = null
     ): PlaybackResolutionResult {
-        return runCatching {
-            val isWebOrTvClient = client.youtubeClientId != null
-            val clientObj = JSONObject().apply {
-                put("clientName", client.clientName)
-                put("clientVersion", client.clientVersion)
-                put("hl", "en")
-                put("gl", "US")
-                if (isWebOrTvClient) {
-                    watchContext?.visitorData?.let { put("visitorData", it) }
-                }
-                client.androidSdkVersion?.let { put("androidSdkVersion", it) }
-                client.deviceMake?.let { put("deviceMake", it) }
-                client.deviceModel?.let { put("deviceModel", it) }
-                client.osName?.let { put("osName", it) }
-                client.osVersion?.let { put("osVersion", it) }
-            }
-            val contextObj = JSONObject().apply {
-                put("client", clientObj)
-                if (client.embedUrl != null) {
-                    put("thirdParty", JSONObject().apply {
-                        put("embedUrl", client.embedUrl)
-                    })
-                }
-            }
-            val effPot = poToken?.takeIf { it.isNotBlank() }
-            val payload = JSONObject().apply {
-                put("videoId", videoId)
-                put("context", contextObj)
-                put("contentCheckOk", true)
-                put("racyCheckOk", true)
-                if (isWebOrTvClient && effPot != null) {
-                    put(
-                        "serviceIntegrityDimensions",
-                        JSONObject().apply {
-                            put("poToken", effPot)
-                        }
-                    )
-                }
-                if (isWebOrTvClient) {
-                    watchContext?.sts?.let { sts ->
-                        put(
-                            "playbackContext",
-                            JSONObject().apply {
-                                put(
-                                    "contentPlaybackContext",
-                                    JSONObject().apply {
-                                        put("signatureTimestamp", sts)
-                                    }
-                                )
-                            }
-                        )
-                    }
-                }
-            }.toString()
-
-            val apiKey = watchContext?.apiKey?.takeIf { it.isNotBlank() }
-            val apiUrl = if (isWebOrTvClient && apiKey != null) {
-                "${client.origin}/youtubei/v1/player?key=$apiKey&prettyPrint=false"
-            } else {
-                "${client.origin}/youtubei/v1/player?prettyPrint=false"
-            }
-
-            val requestBuilder = Request.Builder()
-                .url(apiUrl)
-                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .header("User-Agent", client.userAgent)
-                .header("Accept-Language", "en-US,en;q=0.9")
-
-            client.youtubeClientId?.let {
-                requestBuilder.header("X-Youtube-Client-Name", it)
-                requestBuilder.header("X-Youtube-Client-Version", client.clientVersion)
-            }
-            if (isWebOrTvClient) {
-                watchContext?.visitorData?.let {
-                    requestBuilder.header("X-Goog-Visitor-Id", it)
-                }
-            }
-
-            val effectiveCookie = if (client.sendAuth && !cookieHeader.isNullOrBlank()) cookieHeader else null
-            if (effectiveCookie != null) {
-                requestBuilder.header("Cookie", effectiveCookie)
-                requestBuilder.header("Origin", client.origin)
-                requestBuilder.header("X-Origin", client.origin)
-                requestBuilder.header("Referer", "${client.origin}/")
-                requestBuilder.header("X-Goog-AuthUser", "0")
-                requestBuilder.header("X-Youtube-Bootstrap-Logged-In", "true")
-                if (!sapisidAuth.isNullOrBlank()) {
-                    requestBuilder.header("Authorization", sapisidAuth)
-                }
-            }
-
-            httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@use PlaybackResolutionResult.Blocked(
-                        reason = "YouTube returned HTTP ${response.code}",
-                        requiresSignIn = false
-                    )
-                }
-                val body = response.body?.string()
-                    ?: return@use PlaybackResolutionResult.Blocked("Empty response from YouTube", false)
-                val json = JSONObject(body)
-                extractPlayableFromPlayerJson(
-                    json = json,
-                    preferAudioOnly = preferAudioOnly,
-                    allowHls = allowHls,
-                    userAgent = client.userAgent,
-                    playerJsPath = watchContext?.playerJsPath,
-                    cookieHeader = effectiveCookie,
-                    poToken = if (isWebOrTvClient) poToken else null,
-                    diagOut = diagOut
-                )
-            }
-        }.getOrElse { err ->
-            PlaybackResolutionResult.Blocked(
-                reason = err.localizedMessage ?: "Network error resolving stream",
-                requiresSignIn = false
-            )
-        }
+        val isWebOrTvClient = client.youtubeClientId != null
+        val fetchRes = fetchInnerTubeRawPlayerJson(
+            videoId = videoId,
+            client = client,
+            cookieHeader = cookieHeader,
+            sapisidAuth = sapisidAuth,
+            watchContext = watchContext,
+            poToken = if (isWebOrTvClient) poToken else null
+        )
+        val json = fetchRes.json ?: return PlaybackResolutionResult.Blocked(
+            reason = "YouTube returned ${fetchRes.errorDetail ?: "error"}",
+            requiresSignIn = false
+        )
+        return extractPlayableFromPlayerJson(
+            json = json,
+            preferAudioOnly = preferAudioOnly,
+            allowHls = allowHls,
+            userAgent = client.userAgent,
+            playerJsPath = watchContext?.playerJsPath,
+            cookieHeader = fetchRes.effectiveCookie,
+            poToken = if (isWebOrTvClient) poToken else null,
+            diagOut = diagOut
+        )
     }
 
     private fun extractPlayableFromPlayerJson(
@@ -4969,9 +4999,15 @@ class YouTubeFeedService {
                     val tailProbe = (clen - 1024L).coerceAtLeast(2_200_000L)
                     if (tailProbe !in candidates) candidates += tailProbe
                 }
+                if (clen > 10_601_024L) {
+                    candidates += 10_600_000L
+                } else if (clen > 4_600_000L) {
+                    val tailProbe = (clen - 1024L).coerceAtLeast(4_500_000L)
+                    if (tailProbe !in candidates) candidates += tailProbe
+                }
                 return candidates
             }
-            return listOf(2_200_000L, 4_500_000L)
+            return listOf(2_200_000L, 4_500_000L, 10_600_000L)
         }
 
         suspend fun probeHealthyMirrorEmbedUrls(

@@ -415,13 +415,14 @@ class MediaRepository(
                     dao.insertMediaIfMissing(clip)
                     clipsRestored++
                 } else {
-                    // Update metadata if restored backup has valid local/direct paths or titles
+                    val resolvedVideoPath = clip.localVideoPath?.takeIf { File(it).exists() } ?: existing.localVideoPath
+                    val resolvedAudioPath = clip.localAudioPath?.takeIf { File(it).exists() } ?: existing.localAudioPath
                     val merged = existing.copy(
                         title = clip.title.ifBlank { existing.title },
                         channelName = clip.channelName.ifBlank { existing.channelName },
-                        localVideoPath = clip.localVideoPath?.takeIf { File(it).exists() } ?: existing.localVideoPath,
-                        localAudioPath = clip.localAudioPath?.takeIf { File(it).exists() } ?: existing.localAudioPath,
-                        downloadStatus = if (clip.localVideoPath != null || clip.localAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
+                        localVideoPath = resolvedVideoPath,
+                        localAudioPath = resolvedAudioPath,
+                        downloadStatus = if (resolvedVideoPath != null || resolvedAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
                         savedLocationLabel = clip.savedLocationLabel?.takeIf { it.isNotBlank() } ?: existing.savedLocationLabel
                     )
                     dao.upsertMedia(merged)

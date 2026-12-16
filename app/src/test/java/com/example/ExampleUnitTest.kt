@@ -38,6 +38,7 @@ import com.example.data.remote.classifyCapturedStreamCandidate
 import com.example.data.remote.extractPoTokenFromUrl
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
 import com.example.data.remote.isStreamUrlUnexpired
+import com.example.data.remote.normalizePoToken
 import com.example.data.remote.sanitizeCapturedStreamUrl
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.clampCutRangeMs
@@ -1711,14 +1712,18 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun selectDeepProbeOffsets_covers2MbAnd4MbWithoutExceedingClen() {
+    fun selectDeepProbeOffsets_covers2Mb4MbAnd10MbWithoutExceedingClen() {
         assertEquals(
-            listOf(2_200_000L, 4_500_000L),
+            listOf(2_200_000L, 4_500_000L, 10_600_000L),
             YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136")
         )
         assertEquals(
-            listOf(2_200_000L, 4_500_000L),
+            listOf(2_200_000L, 4_500_000L, 10_600_000L),
             YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=12000000")
+        )
+        assertEquals(
+            listOf(2_200_000L, 4_500_000L, 8_000_000L - 1024L),
+            YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=8000000")
         )
         assertEquals(
             listOf(2_200_000L, 3_500_000L - 1024L),
@@ -1728,5 +1733,177 @@ class ExampleUnitTest {
             emptyList<Long>(),
             YouTubeFeedService.selectDeepProbeOffsets("https://rr4---sn.googlevideo.com/videoplayback?itag=136&clen=32000")
         )
+    }
+
+    @Test
+    fun normalizePoToken_decodesPercentEncodedTokensAndPreservesRoundTrip() {
+        val rawDecoded = "MnQ1a+abc/xyz=="
+        val urlWithEncodedPot = "https://rr1---sn.googlevideo.com/videoplayback?itag=136&pot=MnQ1a%2Babc%2Fxyz%3D%3D"
+        assertEquals(rawDecoded, extractPoTokenFromUrl(urlWithEncodedPot))
+        assertEquals(rawDecoded, normalizePoToken("MnQ1a%2Babc%2Fxyz%3D%3D"))
+
+        val appended = appendPoTokenIfMissing(
+            "https://rr1---sn.googlevideo.com/videoplayback?itag=136",
+            "MnQ1a%2Babc%2Fxyz%3D%3D"
+        )
+        assertTrue(appended.contains("pot=MnQ1a%2Babc%2Fxyz%3D%3D"))
+        assertEquals(rawDecoded, extractPoTokenFromUrl(appended))
+    }
+
+    @Test
+    fun mediaDaoUpsert_preservesPlaylistAndFolderCrossRefsAcrossDownloadLifecycle() = kotlinx.coroutines.test.runTest {
+        // Simulate MediaDao with SQLite ON DELETE CASCADE semantics on delete/replace
+        val mediaRows = linkedMapOf<String, com.example.data.model.MediaItemEntity>()
+        val playlists = mutableListOf<com.example.data.model.PlaylistEntity>()
+        val folders = mutableListOf<com.example.data.model.FolderEntity>()
+        val playlistRefs = mutableListOf<com.example.data.model.PlaylistMediaCrossRef>()
+        val folderRefs = mutableListOf<com.example.data.model.FolderMediaCrossRef>()
+        var nextId = 1L
+
+        val fakeDao = object : com.example.data.local.MediaDao {
+            override fun observeAllMedia() = kotlinx.coroutines.flow.flowOf(mediaRows.values.toList())
+            override fun observeWatchedClips() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            override fun observeOfflineVideos() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            override fun observeOfflineAudio() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            override fun observeQueueAndBookmarks() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            override suspend fun getMediaById(id: String) = mediaRows[id]
+            override suspend fun getMediaByIds(ids: List<String>) = ids.mapNotNull { mediaRows[it] }
+            override suspend fun getAllMediaSnapshot() = mediaRows.values.toList()
+            override suspend fun getPendingDownloadItems() = emptyList<com.example.data.model.MediaItemEntity>()
+            override suspend fun getBookmarkedNotCompleted() = emptyList<com.example.data.model.MediaItemEntity>()
+            override suspend fun insertMediaIfMissingWithRowId(item: com.example.data.model.MediaItemEntity): Long {
+                return if (mediaRows.containsKey(item.id)) -1L else {
+                    mediaRows[item.id] = item
+                    1L
+                }
+            }
+            override suspend fun insertMediaIfMissing(item: com.example.data.model.MediaItemEntity) {
+                mediaRows.putIfAbsent(item.id, item)
+            }
+            override suspend fun updateMedia(item: com.example.data.model.MediaItemEntity) {
+                if (mediaRows.containsKey(item.id)) {
+                    mediaRows[item.id] = item
+                }
+            }
+            override suspend fun markWatched(id: String, watchedAt: Long) {
+                mediaRows[id]?.let { mediaRows[id] = it.copy(watchedAt = watchedAt) }
+            }
+            override suspend fun updatePlaybackPosition(id: String, positionMs: Long) {}
+            override suspend fun setBookmarked(id: String, bookmarked: Boolean) {}
+            override suspend fun updateDirectStreamUrl(id: String, streamUrl: String) {}
+            override suspend fun updateDownloadQueueState(
+                id: String,
+                status: com.example.data.model.DownloadStatus,
+                downloadType: com.example.data.model.DownloadMediaType,
+                scheduledTimeMillis: Long?,
+                errorMessage: String?
+            ) {}
+            override suspend fun updateDownloadProgress(
+                id: String,
+                status: com.example.data.model.DownloadStatus,
+                progress: Int,
+                downloadedBytes: Long,
+                totalBytes: Long,
+                localVideoPath: String?,
+                localAudioPath: String?,
+                errorMessage: String?
+            ) {
+                mediaRows[id]?.let {
+                    mediaRows[id] = it.copy(
+                        downloadStatus = status,
+                        downloadProgress = progress,
+                        downloadedBytes = downloadedBytes,
+                        totalBytes = totalBytes,
+                        localVideoPath = localVideoPath,
+                        localAudioPath = localAudioPath,
+                        errorMessage = errorMessage
+                    )
+                }
+            }
+            override suspend fun updateAudioExtraction(
+                id: String,
+                status: com.example.data.model.ExtractionStatus,
+                progress: Int,
+                localAudioPath: String?,
+                bitrateKbps: Int,
+                errorMessage: String?
+            ) {}
+            override suspend fun updateSavedLocationLabel(id: String, locationLabel: String?) {}
+            override suspend fun updateTitleAndArtist(id: String, title: String, artist: String) {}
+            override suspend fun deleteMediaById(id: String) {
+                mediaRows.remove(id)
+                playlistRefs.removeAll { it.mediaId == id }
+                folderRefs.removeAll { it.mediaId == id }
+            }
+            override fun observeFoldersWithContent() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.FolderWithContent>())
+            override suspend fun getAllFoldersSnapshot() = folders.toList()
+            override suspend fun insertFolder(folder: com.example.data.model.FolderEntity): Long {
+                val id = nextId++
+                folders += folder.copy(id = id)
+                return id
+            }
+            override suspend fun updateFolder(folderId: Long, name: String, description: String, iconKey: String) {}
+            override suspend fun deleteFolder(folderId: Long) {}
+            override suspend fun addMediaToFolder(crossRef: com.example.data.model.FolderMediaCrossRef) {
+                if (folderRefs.none { it.folderId == crossRef.folderId && it.mediaId == crossRef.mediaId }) {
+                    folderRefs += crossRef
+                }
+            }
+            override suspend fun removeMediaFromFolder(folderId: Long, mediaId: String) {}
+            override suspend fun getMaxFolderSortOrder(folderId: Long) = folderRefs.filter { it.folderId == folderId }.maxOfOrNull { it.sortOrder } ?: -1
+            override suspend fun getFolderCrossRefs(folderId: Long) = folderRefs.filter { it.folderId == folderId }
+            override suspend fun updateFolderItemSortOrder(folderId: Long, mediaId: String, sortOrder: Int) {}
+            override fun observeFolderItemsOrdered(folderId: Long) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+            override fun observePlaylistsWithItems() = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.PlaylistWithItems>())
+            override suspend fun getAllPlaylistsSnapshot() = playlists.toList()
+            override suspend fun insertPlaylist(playlist: com.example.data.model.PlaylistEntity): Long {
+                val id = nextId++
+                playlists += playlist.copy(id = id)
+                return id
+            }
+            override suspend fun updatePlaylist(playlistId: Long, name: String, description: String, folderId: Long?) {}
+            override suspend fun movePlaylistToFolder(playlistId: Long, folderId: Long?) {}
+            override suspend fun deletePlaylist(playlistId: Long) {}
+            override suspend fun addMediaToPlaylist(crossRef: com.example.data.model.PlaylistMediaCrossRef) {
+                if (playlistRefs.none { it.playlistId == crossRef.playlistId && it.mediaId == crossRef.mediaId }) {
+                    playlistRefs += crossRef
+                }
+            }
+            override suspend fun removeMediaFromPlaylist(playlistId: Long, mediaId: String) {}
+            override suspend fun getMaxPlaylistSortOrder(playlistId: Long) = playlistRefs.filter { it.playlistId == playlistId }.maxOfOrNull { it.sortOrder } ?: -1
+            override suspend fun getPlaylistCrossRefs(playlistId: Long) = playlistRefs.filter { it.playlistId == playlistId }
+            override suspend fun updatePlaylistItemSortOrder(playlistId: Long, mediaId: String, sortOrder: Int) {}
+            override fun observePlaylistItemsOrdered(playlistId: Long) = kotlinx.coroutines.flow.flowOf(emptyList<com.example.data.model.MediaItemEntity>())
+        }
+
+        val clipA = com.example.data.model.MediaItemEntity(
+            id = "yt_Rr8ljRgcJNM",
+            title = "Rammstein - Amerika",
+            channelName = "Rammstein Official",
+            sourceUrl = "https://www.youtube.com/watch?v=Rr8ljRgcJNM",
+            youtubeVideoId = "Rr8ljRgcJNM"
+        )
+        val clipB = com.example.data.model.MediaItemEntity(
+            id = "yt_6iaxDxHUWP8",
+            title = "Rammstein - Mein Land",
+            channelName = "Rammstein Official",
+            sourceUrl = "https://www.youtube.com/watch?v=6iaxDxHUWP8",
+            youtubeVideoId = "6iaxDxHUWP8"
+        )
+
+        fakeDao.insertMediaIfMissing(clipA)
+        fakeDao.insertMediaIfMissing(clipB)
+        val p1 = fakeDao.insertPlaylist(com.example.data.model.PlaylistEntity(name = "P1"))
+        val p2 = fakeDao.insertPlaylist(com.example.data.model.PlaylistEntity(name = "P2"))
+        fakeDao.addMediaToPlaylist(com.example.data.model.PlaylistMediaCrossRef(p1, clipA.id, 0))
+        fakeDao.addMediaToPlaylist(com.example.data.model.PlaylistMediaCrossRef(p1, clipB.id, 1))
+        fakeDao.addMediaToPlaylist(com.example.data.model.PlaylistMediaCrossRef(p2, clipB.id, 0))
+
+        // Run default Room @Transaction upsertMedia logic (insertIgnore -> -1 -> updateMedia)
+        fakeDao.upsertMedia(clipA.copy(watchedAt = 100L))
+        fakeDao.upsertMedia(clipB.copy(downloadStatus = com.example.data.model.DownloadStatus.COMPLETED, localVideoPath = "/tmp/b.mp4"))
+
+        assertEquals(setOf(clipA.id, clipB.id), fakeDao.getPlaylistCrossRefs(p1).map { it.mediaId }.toSet())
+        assertEquals(setOf(clipB.id), fakeDao.getPlaylistCrossRefs(p2).map { it.mediaId }.toSet())
     }
 }
