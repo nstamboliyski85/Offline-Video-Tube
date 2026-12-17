@@ -2352,5 +2352,71 @@ class ExampleUnitTest {
         )
         assertFalse(decoded.smartStoragePolicyEnabled)
     }
+
+    @Test
+    fun streamTransferRecovery_resumesUnexpectedEndOfStreamAndShortReadsViaRange() {
+        // ProtocolException("unexpected end of stream") & EOF/timeouts are retryable
+        assertTrue(
+            com.example.data.media.isRetryableStreamTransferException(
+                java.net.ProtocolException("unexpected end of stream")
+            )
+        )
+        assertTrue(
+            com.example.data.media.isRetryableStreamTransferException(
+                java.io.EOFException("Premature EOF")
+            )
+        )
+        assertTrue(
+            com.example.data.media.isRetryableStreamTransferException(
+                java.net.SocketTimeoutException("Read timed out")
+            )
+        )
+        assertFalse(
+            com.example.data.media.isRetryableStreamTransferException(
+                IllegalArgumentException("Malformed URL")
+            )
+        )
+
+        // Raw stream cut off mid-transfer after 8.5 MB resumes from exact byte offset
+        val midDropPlan = com.example.data.media.computeRangeResumeState(
+            writtenBytes = 8_500_000L,
+            knownTotalBytes = 22_000_000L,
+            hadTransferError = true,
+            usedUmp = false
+        )
+        assertTrue(midDropPlan.shouldResumeWithRange)
+        assertEquals(8_500_000L, midDropPlan.resumeOffset)
+
+        // Silent premature EOF (no exception, but fewer bytes than Content-Length) resumes via Range
+        val shortReadPlan = com.example.data.media.computeRangeResumeState(
+            writtenBytes = 10_000_000L,
+            knownTotalBytes = 22_000_000L,
+            hadTransferError = false,
+            usedUmp = false
+        )
+        assertTrue(shortReadPlan.shouldResumeWithRange)
+        assertEquals(10_000_000L, shortReadPlan.resumeOffset)
+
+        // Complete raw download -> no Range resume needed
+        val completePlan = com.example.data.media.computeRangeResumeState(
+            writtenBytes = 22_000_000L,
+            knownTotalBytes = 22_000_000L,
+            hadTransferError = false,
+            usedUmp = false
+        )
+        assertFalse(completePlan.shouldResumeWithRange)
+        assertEquals(0L, completePlan.resumeOffset)
+
+        // UMP stream error restarts cleanly from offset 0
+        val umpPlan = com.example.data.media.computeRangeResumeState(
+            writtenBytes = 4_000_000L,
+            knownTotalBytes = 22_000_000L,
+            hadTransferError = true,
+            usedUmp = true
+        )
+        assertTrue(umpPlan.shouldResumeWithRange)
+        assertEquals(0L, umpPlan.resumeOffset)
+    }
 }
+
 

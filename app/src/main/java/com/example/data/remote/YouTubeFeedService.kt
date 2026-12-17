@@ -2576,8 +2576,17 @@ class YouTubeFeedService {
 
     fun resolveFromWebViewCapture(
         capture: WebCaptureSnapshot,
-        preferAudioOnly: Boolean = false
+        preferAudioOnly: Boolean = false,
+        excludeSourceLabels: Set<String> = emptySet()
     ): CacheStreamResolutionResult {
+        fun isSourceExcluded(label: String): Boolean {
+            if (excludeSourceLabels.isEmpty()) return false
+            val base = label.removePrefix("Silent ")
+            return excludeSourceLabels.any { ex ->
+                ex == label || ex == base || ex.removePrefix("Silent ") == base
+            }
+        }
+
         val trace = mutableListOf<String>()
         val effUa = capture.userAgent?.takeIf { it.isNotBlank() } ?: MOBILE_USER_AGENT
         val effCookie = capture.cookieHeader?.takeIf { it.isNotBlank() } ?: getYouTubeCookieHeader()
@@ -2594,7 +2603,7 @@ class YouTubeFeedService {
 
         // 1. Live WebView progressive URL (captured directly from <video> or non-adaptive /videoplayback)
         val rawProg = capture.progressiveUrl?.takeIf { capture.progressiveFromWebPlayer && it.isNotBlank() }
-        if (rawProg != null) {
+        if (rawProg != null && !isSourceExcluded("Web Player Progressive")) {
             val progUrl = appendPoTokenIfMissing(rawProg, effPot)
             if (isStreamUrlUnexpired(progUrl)) {
                 val (ok, detail) = Companion.verifyStreamWithDiagnostics(
@@ -2637,7 +2646,7 @@ class YouTubeFeedService {
                     trace += diag
                 }
 
-                if (fmtCount > 0) {
+                if (fmtCount > 0 && !isSourceExcluded("Web Player JSON Progressive")) {
                     when (
                         val progRes = extractPlayableFromPlayerJson(
                             json = jsonObj,
@@ -2679,7 +2688,7 @@ class YouTubeFeedService {
                     }
                 }
 
-                if (!preferAudioOnly && adaptiveCount > 0) {
+                if (!preferAudioOnly && adaptiveCount > 0 && !isSourceExcluded("Web Player JSON Adaptive")) {
                     extractAdaptivePairFromPlayerJson(
                         json = jsonObj,
                         userAgent = effUa,
@@ -2700,7 +2709,10 @@ class YouTubeFeedService {
 
         // 3. Live WebView network-intercepted adaptive pair (H.264/WebM + M4A/WebM)
         val pair = capture.adaptivePair
-        if (pair != null && !preferAudioOnly) {
+        val networkAdaptiveLabel = pair?.let {
+            "Web Player Adaptive (${if (it.videoIsWebm) "WebM" else "MP4"})"
+        }
+        if (pair != null && !preferAudioOnly && networkAdaptiveLabel != null && !isSourceExcluded(networkAdaptiveLabel)) {
             val vUrl = appendPoTokenIfMissing(pair.videoUrl, pair.poToken ?: effPot)
             val aUrl = appendPoTokenIfMissing(pair.audioUrl, pair.poToken ?: effPot)
             if (isStreamUrlUnexpired(vUrl) && isStreamUrlUnexpired(aUrl)) {

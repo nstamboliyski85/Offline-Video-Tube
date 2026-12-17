@@ -386,7 +386,7 @@ class BatchCacheManager(
                 )
 
                 val failedSources = linkedSetOf<String>()
-                val maxAttempts = if (clip.youtubeVideoId != null) 3 else 2
+                val maxAttempts = if (clip.youtubeVideoId != null) 4 else 2
                 var attemptIndex = 0
                 var succeeded = false
                 var resolvedStream: ResolvedCacheStream? = null
@@ -397,15 +397,20 @@ class BatchCacheManager(
                     if (isRetryAttempt) {
                         accumulatedTrace += "--- Retrying with fresh fallback resolution (attempt ${attemptIndex + 1}/$maxAttempts, excluding=${failedSources.joinToString(",")}) ---"
                         updateJob(clip.id) { it.copy(state = CacheJobState.RESOLVING, progressPercent = 0) }
-                        if (lastAttemptUsedWebCapture && !clip.youtubeVideoId.isNullOrBlank()) {
+                        val canTryCapturedAdaptiveFallback = lastAttemptUsedWebCapture &&
+                            !clip.youtubeVideoId.isNullOrBlank() &&
+                            lastSourceLabel?.contains("Progressive", ignoreCase = true) == true &&
+                            !failedSources.any { it.contains("Adaptive", ignoreCase = true) }
+                        val skipWebCaptureThisAttempt = lastAttemptUsedWebCapture && !canTryCapturedAdaptiveFallback
+                        if (skipWebCaptureThisAttempt && !clip.youtubeVideoId.isNullOrBlank()) {
                             AppCache.clearClipWebCapture(appContext, clip.id, clip.youtubeVideoId)
                         }
                         resolvedStream = resolvePlayableStream(
                             appContext = appContext,
                             clip = clip,
                             savedDirectUrl = null,
-                            forceFresh = true,
-                            skipRegisteredWebCapture = lastAttemptUsedWebCapture,
+                            forceFresh = !canTryCapturedAdaptiveFallback,
+                            skipRegisteredWebCapture = skipWebCaptureThisAttempt,
                             allowBackgroundWebCapture = true,
                             excludeSourceLabels = failedSources
                         )
@@ -513,9 +518,7 @@ class BatchCacheManager(
                         directStreamUrl = activeStream.url,
                         youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
                     )
-                    if (!activeStream.fromRegisteredCache) {
-                        failedSources += activeStream.sourceLabel
-                    }
+                    failedSources += activeStream.sourceLabel
 
                     val hasNextAttempt = attemptIndex + 1 < maxAttempts &&
                         (activeStream.fromRegisteredCache || clip.youtubeVideoId != null)
@@ -780,7 +783,13 @@ class BatchCacheManager(
                 }
 
                 if (!skipRegisteredWebCapture && webCapture.hasAnyCapture) {
-                    when (val webRes = feedService.resolveFromWebViewCapture(webCapture, preferAudioOnly = false)) {
+                    when (
+                        val webRes = feedService.resolveFromWebViewCapture(
+                            capture = webCapture,
+                            preferAudioOnly = false,
+                            excludeSourceLabels = excludeSourceLabels
+                        )
+                    ) {
                         is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
                             return@withPermit ResolvedCacheStream(
                                 url = webRes.url,
@@ -878,7 +887,13 @@ class BatchCacheManager(
                             combined.addAll(captureOutcome.traceLines)
                             val freshCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
                             if (freshCapture.hasAnyCapture) {
-                                when (val bgRes = feedService.resolveFromWebViewCapture(freshCapture, preferAudioOnly = false)) {
+                                when (
+                                    val bgRes = feedService.resolveFromWebViewCapture(
+                                        capture = freshCapture,
+                                        preferAudioOnly = false,
+                                        excludeSourceLabels = excludeSourceLabels
+                                    )
+                                ) {
                                     is YouTubeFeedService.CacheStreamResolutionResult.DirectStream -> {
                                         return@withPermit ResolvedCacheStream(
                                             url = bgRes.url,
@@ -1046,103 +1061,149 @@ class BatchCacheManager(
         }
 
         var shouldRetryChunkedRange = false
-        dlClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            if (!resp.isSuccessful) {
-                if (isYouTubeRelated && (resp.code == 403 || resp.code == 416)) {
-                    shouldRetryChunkedRange = true
-                    return@use
+        var resumeFromOffset = 0L
+        var resumeKnownTotal = -1L
+        var initialUsedUmp = false
+        try {
+            dlClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if (!resp.isSuccessful) {
+                    if (isYouTubeRelated && (resp.code == 403 || resp.code == 416)) {
+                        shouldRetryChunkedRange = true
+                        return@use
+                    }
+                    val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
+                    throw IllegalStateException(
+                        "HTTP ${resp.code} ${resp.message} for ${summarizeStreamUrlForLog(url)} " +
+                            "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
+                            "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
+                    )
                 }
-                val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
-                throw IllegalStateException(
-                    "HTTP ${resp.code} ${resp.message} for ${summarizeStreamUrlForLog(url)} " +
-                        "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
-                        "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
-                )
-            }
-            if (contentType.contains("text/html") ||
-                contentType.contains("application/xhtml") ||
-                contentType.contains("application/json") ||
-                contentType.contains("text/plain")
-            ) {
-                val errBody = runCatching { resp.body?.string()?.take(200).orEmpty().trim() }.getOrDefault("")
-                throw IllegalStateException(
-                    "Non-media response Content-Type=$contentType for ${summarizeStreamUrlForLog(url)}" +
-                        if (errBody.isNotBlank()) " ($errBody)" else ""
-                )
-            }
-            val body = resp.body ?: throw IllegalStateException("Empty HTTP response body for ${summarizeStreamUrlForLog(url)}.")
-            val totalLen = body.contentLength()
+                if (contentType.contains("text/html") ||
+                    contentType.contains("application/xhtml") ||
+                    contentType.contains("application/json") ||
+                    contentType.contains("text/plain")
+                ) {
+                    val errBody = runCatching { resp.body?.string()?.take(200).orEmpty().trim() }.getOrDefault("")
+                    throw IllegalStateException(
+                        "Non-media response Content-Type=$contentType for ${summarizeStreamUrlForLog(url)}" +
+                            if (errBody.isNotBlank()) " ($errBody)" else ""
+                    )
+                }
+                val body = resp.body ?: throw IllegalStateException("Empty HTTP response body for ${summarizeStreamUrlForLog(url)}.")
+                val headerTotal = parseContentRangeTotalBytes(resp.header("Content-Range"))
+                val totalLen = when {
+                    headerTotal > 0L -> headerTotal
+                    resp.code == 200 && body.contentLength() > 0L -> body.contentLength()
+                    else -> body.contentLength()
+                }
+                if (totalLen > 0L) {
+                    resumeKnownTotal = totalLen
+                }
 
-            PushbackInputStream(body.byteStream(), 512).use { pbInput ->
-                val probe = ByteArray(512)
-                var probeLen = 0
-                while (probeLen < 64) {
-                    val r = pbInput.read(probe, probeLen, probe.size - probeLen)
-                    if (r < 0) break
-                    probeLen += r
-                }
-                val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
-                if (prefix.isEmpty()) {
-                    throw IllegalStateException("Server returned 0 bytes for ${summarizeStreamUrlForLog(url)}.")
-                }
-                val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
-                if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
-                    throw IllegalStateException("Stream returned HTML/JSON instead of media (${asciiHead.take(80)}) for ${summarizeStreamUrlForLog(url)}")
-                }
-                pbInput.unread(prefix, 0, prefix.size)
+                PushbackInputStream(body.byteStream(), 512).use { pbInput ->
+                    val probe = ByteArray(512)
+                    var probeLen = 0
+                    while (probeLen < 64) {
+                        val r = pbInput.read(probe, probeLen, probe.size - probeLen)
+                        if (r < 0) break
+                        probeLen += r
+                    }
+                    val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
+                    if (prefix.isEmpty()) {
+                        throw IllegalStateException("Server returned 0 bytes for ${summarizeStreamUrlForLog(url)}.")
+                    }
+                    val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
+                    if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
+                        throw IllegalStateException("Stream returned HTML/JSON instead of media (${asciiHead.take(80)}) for ${summarizeStreamUrlForLog(url)}")
+                    }
+                    pbInput.unread(prefix, 0, prefix.size)
 
-                val useUmpDemux = (contentType.contains("yt-ump", ignoreCase = true) || url.contains("ump=1", ignoreCase = true)) &&
-                    !UmpDemuxer.looksLikeRawContainer(prefix)
+                    val useUmpDemux = (contentType.contains("yt-ump", ignoreCase = true) || url.contains("ump=1", ignoreCase = true)) &&
+                        !UmpDemuxer.looksLikeRawContainer(prefix)
+                    initialUsedUmp = useUmpDemux
 
-                val callerContext = kotlin.coroutines.coroutineContext
-                FileOutputStream(outFile).use { fos ->
-                    if (useUmpDemux) {
-                        val demuxedBytes = UmpDemuxer.demuxStream(pbInput, fos) { written ->
-                            callerContext.ensureActive()
-                            emitProgress(written, totalLen)
-                        }
-                        if (demuxedBytes <= 0L) {
-                            throw IllegalStateException("UMP stream contained 0 media payload bytes for ${summarizeStreamUrlForLog(url)}")
-                        }
-                    } else {
-                        var downloaded = 0L
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = pbInput.read(buf)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            fos.write(buf, 0, read)
-                            downloaded += read
-                            emitProgress(downloaded, totalLen)
+                    val callerContext = kotlin.coroutines.coroutineContext
+                    FileOutputStream(outFile).use { fos ->
+                        if (useUmpDemux) {
+                            val demuxedBytes = UmpDemuxer.demuxStream(pbInput, fos) { written ->
+                                callerContext.ensureActive()
+                                emitProgress(written, totalLen)
+                            }
+                            if (demuxedBytes <= 0L) {
+                                throw IllegalStateException("UMP stream contained 0 media payload bytes for ${summarizeStreamUrlForLog(url)}")
+                            }
+                        } else {
+                            var downloaded = 0L
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = pbInput.read(buf)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                fos.write(buf, 0, read)
+                                downloaded += read
+                                resumeFromOffset = downloaded
+                                emitProgress(downloaded, totalLen)
+                            }
                         }
                     }
                 }
             }
+            if (!initialUsedUmp) {
+                val writtenOnDisk = outFile.length()
+                val plan = computeRangeResumeState(
+                    writtenBytes = writtenOnDisk,
+                    knownTotalBytes = resumeKnownTotal,
+                    hadTransferError = false,
+                    usedUmp = false
+                )
+                if (plan.shouldResumeWithRange) {
+                    shouldRetryChunkedRange = true
+                    resumeFromOffset = plan.resumeOffset
+                }
+            }
+        } catch (ioe: java.io.IOException) {
+            if (!isYouTubeRelated && !isRetryableStreamTransferException(ioe)) {
+                throw ioe
+            }
+            val writtenOnDisk = if (initialUsedUmp) 0L else outFile.length()
+            val plan = computeRangeResumeState(
+                writtenBytes = writtenOnDisk,
+                knownTotalBytes = resumeKnownTotal,
+                hadTransferError = true,
+                usedUmp = initialUsedUmp
+            )
+            shouldRetryChunkedRange = plan.shouldResumeWithRange
+            resumeFromOffset = plan.resumeOffset
+            if (!shouldRetryChunkedRange) throw ioe
         }
 
         if (shouldRetryChunkedRange) {
             val chunkSize = 2L * 1024L * 1024L
-            var offset = 0L
-            var knownTotal = -1L
-            var totalWritten = 0L
+            var offset = resumeFromOffset.coerceAtLeast(0L)
+            var knownTotal = resumeKnownTotal
+            var totalWritten = offset
             var useUmpForRange = false
+            val appendToExisting = offset > 0L
             val callerContext = kotlin.coroutines.coroutineContext
 
-            FileOutputStream(outFile).use { fos ->
+            FileOutputStream(outFile, appendToExisting).use { fos ->
                 while (true) {
                     callerContext.ensureActive()
                     val endByte = offset + chunkSize - 1L
                     var stopLoop = false
                     var chunkCompleted = false
                     var chunkRetryCount = 0
+                    var progressHops = 0
                     var lastChunkError: Throwable? = null
+                    val maxChunkRetries = 5
+                    val maxProgressHops = 48
 
-                    while (!chunkCompleted && chunkRetryCount < 3) {
+                    while (!chunkCompleted && chunkRetryCount < maxChunkRetries) {
                         callerContext.ensureActive()
                         if (chunkRetryCount > 0) {
-                            delay(500L * chunkRetryCount)
+                            delay(350L * chunkRetryCount)
                             callerContext.ensureActive()
                         }
                         val rangeReq = reqBuilder.build().newBuilder()
@@ -1150,6 +1211,7 @@ class BatchCacheManager(
                             .build()
 
                         var shouldRetryThisChunk = false
+                        var hadForwardProgress = false
                         var chunkBytesWrittenRaw = 0L
                         try {
                             dlClient.newCall(rangeReq).execute().use { resp ->
@@ -1166,7 +1228,7 @@ class BatchCacheManager(
                                         "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
                                     val transientHttp = resp.code == 429 || resp.code in 500..599 ||
                                         (resp.code == 403 && chunkRetryCount == 0)
-                                    if (transientHttp && chunkRetryCount < 2) {
+                                    if (transientHttp && chunkRetryCount + 1 < maxChunkRetries) {
                                         lastChunkError = IllegalStateException(errMsg)
                                         shouldRetryThisChunk = true
                                         return@use
@@ -1195,6 +1257,7 @@ class BatchCacheManager(
                                 }
 
                                 var chunkRawRead = 0L
+                                var skipRemaining = if (resp.code == 200 && offset > 0L) offset else 0L
                                 PushbackInputStream(body.byteStream(), 512).use { pbInput ->
                                     if (offset == 0L) {
                                         val probe = ByteArray(512)
@@ -1231,17 +1294,31 @@ class BatchCacheManager(
                                             val read = pbInput.read(buf)
                                             if (read < 0) break
                                             if (read == 0) continue
-                                            fos.write(buf, 0, read)
-                                            chunkRawRead += read
-                                            chunkBytesWrittenRaw += read
-                                            totalWritten += read
-                                            emitProgress(totalWritten, knownTotal)
+                                            if (skipRemaining > 0L) {
+                                                val toSkip = minOf(skipRemaining, read.toLong()).toInt()
+                                                skipRemaining -= toSkip
+                                                val left = read - toSkip
+                                                if (left > 0) {
+                                                    fos.write(buf, toSkip, left)
+                                                    chunkRawRead += left
+                                                    chunkBytesWrittenRaw += left
+                                                    totalWritten += left
+                                                    emitProgress(totalWritten, knownTotal)
+                                                }
+                                            } else {
+                                                fos.write(buf, 0, read)
+                                                chunkRawRead += read
+                                                chunkBytesWrittenRaw += read
+                                                totalWritten += read
+                                                emitProgress(totalWritten, knownTotal)
+                                            }
                                         }
                                     }
                                 }
 
                                 offset += chunkRawRead
-                                if (resp.code == 200 || chunkRawRead <= 0L || (knownTotal > 0L && offset >= knownTotal)) {
+                                val finishedFull200 = resp.code == 200 && (knownTotal <= 0L || offset >= knownTotal)
+                                if (finishedFull200 || (chunkRawRead <= 0L && resp.code != 200) || (knownTotal > 0L && offset >= knownTotal)) {
                                     stopLoop = true
                                 }
                                 chunkCompleted = true
@@ -1254,11 +1331,21 @@ class BatchCacheManager(
                                 offset += chunkBytesWrittenRaw
                             }
                             lastChunkError = ioe
-                            shouldRetryThisChunk = !useUmpForRange && chunkRetryCount < 2
+                            if (!useUmpForRange && chunkBytesWrittenRaw >= 32L * 1024L && progressHops < maxProgressHops) {
+                                hadForwardProgress = true
+                                progressHops++
+                                shouldRetryThisChunk = true
+                            } else {
+                                shouldRetryThisChunk = !useUmpForRange && chunkRetryCount + 1 < maxChunkRetries
+                            }
                             if (!shouldRetryThisChunk) throw ioe
                         }
                         if (shouldRetryThisChunk) {
-                            chunkRetryCount++
+                            if (hadForwardProgress) {
+                                chunkRetryCount = 0
+                            } else {
+                                chunkRetryCount++
+                            }
                         }
                     }
                     if (!chunkCompleted) {
@@ -1690,6 +1777,54 @@ class BatchCacheManager(
     }
 }
 
+internal data class RangeResumePlan(
+    val shouldResumeWithRange: Boolean,
+    val resumeOffset: Long
+)
+
+internal fun isRetryableStreamTransferException(error: Throwable): Boolean {
+    if (error is java.net.ProtocolException ||
+        error is java.io.EOFException ||
+        error is java.net.SocketTimeoutException ||
+        error is java.net.SocketException ||
+        error is java.io.InterruptedIOException
+    ) {
+        return true
+    }
+    val msg = error.message.orEmpty().lowercase()
+    return msg.contains("unexpected end of stream") ||
+        msg.contains("connection reset") ||
+        msg.contains("broken pipe") ||
+        msg.contains("stream was reset") ||
+        msg.contains("timeout")
+}
+
+internal fun computeRangeResumeState(
+    writtenBytes: Long,
+    knownTotalBytes: Long,
+    hadTransferError: Boolean,
+    usedUmp: Boolean
+): RangeResumePlan {
+    if (usedUmp) {
+        return RangeResumePlan(
+            shouldResumeWithRange = hadTransferError,
+            resumeOffset = 0L
+        )
+    }
+    val safeWritten = writtenBytes.coerceAtLeast(0L)
+    if (hadTransferError) {
+        return RangeResumePlan(
+            shouldResumeWithRange = true,
+            resumeOffset = safeWritten
+        )
+    }
+    val isShortRead = knownTotalBytes > 0L && safeWritten in 1L until knownTotalBytes
+    return RangeResumePlan(
+        shouldResumeWithRange = isShortRead,
+        resumeOffset = if (isShortRead) safeWritten else 0L
+    )
+}
+
 internal fun parseContentRangeTotalBytes(header: String?): Long {
     if (header.isNullOrBlank()) return -1L
     val slashIdx = header.lastIndexOf('/')
@@ -1698,4 +1833,5 @@ internal fun parseContentRangeTotalBytes(header: String?): Long {
     if (totalPart == "*") return -1L
     return totalPart.toLongOrNull()?.takeIf { it > 0L } ?: -1L
 }
+
 
