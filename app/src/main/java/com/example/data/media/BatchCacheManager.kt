@@ -882,7 +882,7 @@ class BatchCacheManager(
                                 context = appContext,
                                 clipId = clip.id,
                                 videoId = videoId,
-                                timeoutMs = 18_000L
+                                timeoutMs = 24_000L
                             )
                             combined.addAll(captureOutcome.traceLines)
                             val freshCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)

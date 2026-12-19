@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -69,6 +70,45 @@ internal fun isBackgroundWebCaptureUrlTarget(url: String?, targetVideoId: String
     return url.contains(targetVideoId, ignoreCase = false)
 }
 
+internal fun shouldBlockBackgroundWebNavigation(url: String?): Boolean {
+    val clean = url?.trim()?.lowercase() ?: return false
+    if (clean.isBlank()) return false
+    if (clean.startsWith("http://") || clean.startsWith("https://") ||
+        clean.startsWith("about:") || clean.startsWith("data:") || clean.startsWith("blob:")
+    ) {
+        return false
+    }
+    return true
+}
+
+internal fun shouldInjectConsentScript(url: String?): Boolean {
+    val clean = url?.trim()?.lowercase() ?: return false
+    if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
+    return clean.contains("youtube.com") || clean.contains("consent.google.com") ||
+        clean.contains("accounts.google.com")
+}
+
+internal fun summarizeCaptureUrlForTrace(url: String?): String {
+    val clean = url?.trim()?.takeIf { it.isNotBlank() } ?: return "none"
+    val schemeEnd = clean.indexOf("://")
+    val afterScheme = if (schemeEnd >= 0) clean.substring(schemeEnd + 3) else clean
+    val queryIdx = afterScheme.indexOf('?')
+    val hashIdx = afterScheme.indexOf('#')
+    val endIdx = listOf(queryIdx, hashIdx).filter { it >= 0 }.minOrNull() ?: afterScheme.length
+    val hostPath = afterScheme.substring(0, endIdx).take(72)
+    return if (queryIdx >= 0 && afterScheme.contains("v=")) {
+        val vMatch = Regex("[?&]v=([^&#]+)").find(afterScheme)?.groupValues?.getOrNull(1)
+        if (!vMatch.isNullOrBlank()) "$hostPath?v=$vMatch" else hostPath
+    } else {
+        hostPath
+    }
+}
+
+internal fun buildBackgroundWebCaptureTargetUrls(videoId: String): List<Pair<String, String>> = listOf(
+    "https://m.youtube.com/watch?v=$videoId" to YouTubeFeedService.MOBILE_USER_AGENT,
+    "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1" to YouTubeFeedService.DESKTOP_USER_AGENT
+)
+
 /**
  * Hidden, strictly muted Chromium WebView attached in MainActivity so batch caching
  * gets the exact same BotGuard PO token, cookie session, and live stream interception
@@ -102,6 +142,11 @@ object BackgroundWebCaptureEngine {
         val earlyFinishScheduled = AtomicBoolean(false)
         val jsonOnlyFinishScheduled = AtomicBoolean(false)
         val pendingFinishRunnable = AtomicReference<Runnable?>(null)
+        val lastNavTrace = AtomicReference<String?>(null)
+        val consoleErrorCount = AtomicInteger(0)
+        val diagLineCount = AtomicInteger(0)
+        val seenDiagKeys: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        @Volatile var activePhaseUrl: String = targetUrl
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -165,6 +210,17 @@ object BackgroundWebCaptureEngine {
                 webChromeClient = object : WebChromeClient() {
                     override fun getDefaultVideoPoster(): Bitmap {
                         return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                    }
+
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        val session = activeSession ?: return super.onConsoleMessage(consoleMessage)
+                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                            val msg = consoleMessage.message()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            if (msg.isNotBlank() && session.consoleErrorCount.incrementAndGet() <= 3) {
+                                session.trace += "BgWebView JS error: ${msg.take(120)}"
+                            }
+                        }
+                        return super.onConsoleMessage(consoleMessage)
                     }
                 }
 
@@ -249,19 +305,53 @@ object BackgroundWebCaptureEngine {
                                 maybeScheduleEarlyFinish(session)
                             }
                         }
+
+                        @JavascriptInterface
+                        fun onDiagnostics(msg: String?) {
+                            val session = activeSession ?: return
+                            val clean = msg?.replace(Regex("\\s+"), " ")?.trim()?.take(180) ?: return
+                            if (clean.isBlank()) return
+                            if (session.seenDiagKeys.add(clean) && session.diagLineCount.incrementAndGet() <= 6) {
+                                session.trace += "BgWebView diag: $clean"
+                            }
+                        }
                     },
                     "AndroidPlaybackBridge"
                 )
 
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val url = request?.url?.toString()
+                        val session = activeSession
+                        if (shouldBlockBackgroundWebNavigation(url)) {
+                            if (session != null) {
+                                val scheme = url?.substringBefore(':').orEmpty().take(16)
+                                if (session.seenDiagKeys.add("blocked:$scheme")) {
+                                    session.trace += "BgWebView: blocked external redirect ($scheme://)"
+                                }
+                            }
+                            return true
+                        }
+                        return false
+                    }
+
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
                         val session = activeSession ?: return
                         if (!url.isNullOrBlank() && !url.startsWith("about:") && !url.startsWith("data:")) {
                             session.capturedReferer.set(url)
+                            val summary = summarizeCaptureUrlForTrace(url)
+                            if (session.lastNavTrace.getAndSet("start:$summary") != "start:$summary") {
+                                session.trace += "BgWebView: page start ($summary)"
+                            }
                         }
                         if (isBackgroundWebCaptureUrlTarget(url, session.videoId)) {
                             view?.evaluateJavascript(buildCaptureAndMuteJs(session.videoId), null)
+                        } else if (shouldInjectConsentScript(url)) {
+                            view?.evaluateJavascript(AUTO_CONSENT_AND_PLAY_JS, null)
                         }
                     }
 
@@ -281,9 +371,15 @@ object BackgroundWebCaptureEngine {
                         val session = activeSession ?: return
                         if (!url.isNullOrBlank() && !url.startsWith("about:") && !url.startsWith("data:")) {
                             session.capturedReferer.set(url)
+                            val summary = summarizeCaptureUrlForTrace(url)
+                            if (session.seenDiagKeys.add("fin:$summary")) {
+                                session.trace += "BgWebView: page finished ($summary)"
+                            }
                         }
                         if (isBackgroundWebCaptureUrlTarget(url, session.videoId)) {
                             view?.evaluateJavascript(buildCaptureAndMuteJs(session.videoId), null)
+                            view?.evaluateJavascript(AUTO_CONSENT_AND_PLAY_JS, null)
+                        } else if (shouldInjectConsentScript(url)) {
                             view?.evaluateJavascript(AUTO_CONSENT_AND_PLAY_JS, null)
                         }
                     }
@@ -391,7 +487,7 @@ object BackgroundWebCaptureEngine {
         context: Context,
         clipId: String,
         videoId: String,
-        timeoutMs: Long = 18_000L
+        timeoutMs: Long = 24_000L
     ): CaptureOutcome = captureMutex.withLock {
         val appCtx = context.applicationContext
         appContextRef.set(appCtx)
@@ -407,38 +503,101 @@ object BackgroundWebCaptureEngine {
             traceLines = listOf("BgWebView: WebView instance unavailable")
         )
 
-        val targetUrl = "https://m.youtube.com/watch?v=$videoId"
+        val targets = buildBackgroundWebCaptureTargetUrls(videoId)
+        val firstTarget = targets.first()
         val session = CaptureSession(
             id = sessionSeq.incrementAndGet(),
             clipId = clipId,
             videoId = videoId,
-            targetUrl = targetUrl
+            targetUrl = firstTarget.first
         )
-        session.trace += "BgWebView: loading $targetUrl silently (muted)"
         activeSession = session
 
-        try {
-            mainHandler.post {
-                if (activeSession?.id != session.id) return@post
-                runCatching {
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cm.setAcceptThirdPartyCookies(webView, true)
-                    ensureYouTubeConsentCookies(cm)
-                    cm.flush()
-                }
-                webView.onResume()
-                webView.loadUrl(targetUrl)
-            }
-
-            val completedInTime = withTimeoutOrNull(timeoutMs) {
-                session.completion.await()
-            } ?: false
-
-            val hasResult = session.hasProgressive.get() ||
+        fun hasCapturedUsableResult(): Boolean =
+            session.hasProgressive.get() ||
                 (session.hasAdaptiveVideo.get() && session.hasAdaptiveAudio.get()) ||
                 session.hasUsablePlayerJson.get()
 
+        suspend fun runTimeoutProbe(phaseTag: String) {
+            val probeDone = CompletableDeferred<String>()
+            mainHandler.post {
+                val active = activeSession?.id == session.id
+                if (!active) {
+                    probeDone.complete("")
+                    return@post
+                }
+                runCatching {
+                    webView.evaluateJavascript(DIAGNOSTIC_PROBE_JS) { raw ->
+                        val cleaned = raw?.trim()?.trim('"')
+                            ?.replace("\\\"", "\"")
+                            ?.replace("\\\\", "\\")
+                            .orEmpty()
+                            .take(220)
+                        probeDone.complete(cleaned)
+                    }
+                }.onFailure {
+                    probeDone.complete("probe-err:${it::class.java.simpleName}")
+                }
+            }
+            val summary = withTimeoutOrNull(1200L) { probeDone.await() }.orEmpty()
+            if (summary.isNotBlank() && summary != "null") {
+                session.trace += "BgWebView probe[$phaseTag]: $summary"
+            }
+        }
+
+        try {
+            var completedInTime = false
+            val perHostBudgets = if (targets.size > 1) {
+                val firstBudget = (timeoutMs / 2L).coerceAtLeast(8_000L).coerceAtMost(timeoutMs)
+                val restBudget = (timeoutMs - firstBudget).coerceAtLeast(6_000L)
+                listOf(firstBudget, restBudget)
+            } else {
+                listOf(timeoutMs)
+            }
+
+            for ((idx, target) in targets.withIndex()) {
+                val (url, ua) = target
+                val hostLabel = if (url.contains("m.youtube.com", true)) "mobile" else "desktop"
+                val budgetMs = perHostBudgets.getOrElse(idx) { 8_000L }
+                session.activePhaseUrl = url
+                session.capturedRequestUa.set(ua)
+                session.trace += if (idx == 0) {
+                    "BgWebView: loading $url silently (muted)"
+                } else {
+                    "BgWebView: switching fallback host to $url ($hostLabel UA)"
+                }
+
+                mainHandler.post {
+                    if (activeSession?.id != session.id) return@post
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(webView, true)
+                        ensureYouTubeConsentCookies(cm)
+                        cm.flush()
+                    }
+                    runCatching { webView.settings.userAgentString = ua }
+                    runCatching { webView.stopLoading() }
+                    runCatching { webView.resumeTimers() }
+                    runCatching { webView.onResume() }
+                    webView.loadUrl(url)
+                }
+
+                completedInTime = withTimeoutOrNull(budgetMs) {
+                    session.completion.await()
+                } ?: false
+
+                if (completedInTime || hasCapturedUsableResult()) {
+                    break
+                }
+                runTimeoutProbe(hostLabel)
+                // Re-check in case the probe triggered or a late callback landed while probing
+                if (hasCapturedUsableResult()) {
+                    break
+                }
+            }
+
+            val hasResult = hasCapturedUsableResult()
             session.trace += if (hasResult) {
                 "BgWebView: capture finished (early=$completedInTime, prog=${session.hasProgressive.get()}, " +
                     "adaptV=${session.hasAdaptiveVideo.get()}, adaptA=${session.hasAdaptiveAudio.get()}, " +
@@ -462,6 +621,7 @@ object BackgroundWebCaptureEngine {
                 mainHandler.post {
                     runCatching {
                         webView.stopLoading()
+                        webView.settings.userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
                         webView.loadUrl("about:blank")
                     }
                     unloadLatch.countDown()
@@ -482,8 +642,13 @@ object BackgroundWebCaptureEngine {
             "https://consent.google.com",
             "https://www.youtube-nocookie.com"
         ).forEach { domain ->
-            cookieManager.setCookie(domain, "CONSENT=YES+cb.20210328-17-p0.en+FX+999; path=/")
-            cookieManager.setCookie(domain, "SOCS=CAI; path=/")
+            val existing = cookieManager.getCookie(domain).orEmpty()
+            if (!existing.contains("CONSENT=", ignoreCase = true)) {
+                cookieManager.setCookie(domain, "CONSENT=YES+cb.20210328-17-p0.en+FX+999; path=/")
+            }
+            if (!existing.contains("SOCS=", ignoreCase = true)) {
+                cookieManager.setCookie(domain, "SOCS=CAI; path=/")
+            }
         }
     }
 
@@ -805,23 +970,87 @@ object BackgroundWebCaptureEngine {
               }
               function emitPlayerResponse(pr) {
                 try {
-                  if (!pr || !pr.streamingData) return;
+                  if (!pr) return;
                   var vd = pr.videoDetails || {};
                   if (expectedVideoId && vd.videoId && vd.videoId !== expectedVideoId) return;
                   if (pr.serviceIntegrityDimensions && pr.serviceIntegrityDimensions.poToken) {
                     reportPoToken(String(pr.serviceIntegrityDimensions.poToken));
                   }
+                  var ps = pr.playabilityStatus || {};
+                  var psStatus = ps.status || '';
+                  var psReason = (ps.reason || '').toString().slice(0, 80);
+                  if (!pr.streamingData) {
+                    if (psStatus || psReason) {
+                      AndroidPlaybackBridge.onDiagnostics('pr-no-sd status=' + psStatus + (psReason ? ' reason=' + psReason : ''));
+                    }
+                    return;
+                  }
                   scanStreamingData(pr.streamingData);
                   var sd = pr.streamingData;
                   var fmtLen = (sd.formats && sd.formats.length) ? sd.formats.length : 0;
                   var adLen = (sd.adaptiveFormats && sd.adaptiveFormats.length) ? sd.adaptiveFormats.length : 0;
-                  if (fmtLen === 0 && adLen === 0) return;
+                  if (fmtLen === 0 && adLen === 0) {
+                    AndroidPlaybackBridge.onDiagnostics('pr-empty status=' + psStatus + (psReason ? ' reason=' + psReason : ''));
+                    return;
+                  }
                   var pjs = getPlayerJsUrl();
                   var sigKey = (vd.videoId || '') + '_' + fmtLen + '_' + adLen + '_' + pjs;
                   if (sigKey === lastPrSignature) return;
                   lastPrSignature = sigKey;
                   var payload = JSON.stringify({ videoDetails: vd, streamingData: sd });
                   AndroidPlaybackBridge.onPlayerResponseJson(payload, pjs);
+                } catch (e) {}
+              }
+              function scanInlineScriptsForPlayerResponse() {
+                try {
+                  if (window.__offlineBgScriptScannedFor === expectedVideoId) return;
+                  var scripts = document.getElementsByTagName('script');
+                  var markers = ['ytInitialPlayerResponse = {', 'var ytInitialPlayerResponse={', 'var ytInitialPlayerResponse = {'];
+                  for (var i = 0; i < scripts.length; i++) {
+                    var txt = scripts[i].textContent || '';
+                    if (!txt || txt.indexOf('ytInitialPlayerResponse') === -1) continue;
+                    var start = -1;
+                    for (var m = 0; m < markers.length; m++) {
+                      var idx = txt.indexOf(markers[m]);
+                      if (idx !== -1) {
+                        start = txt.indexOf('{', idx);
+                        break;
+                      }
+                    }
+                    if (start === -1) {
+                      var reIdx = txt.indexOf('ytInitialPlayerResponse');
+                      var eqIdx = txt.indexOf('=', reIdx);
+                      if (eqIdx !== -1 && eqIdx - reIdx < 40) {
+                        var brace = txt.indexOf('{', eqIdx);
+                        if (brace !== -1 && brace - eqIdx < 16) start = brace;
+                      }
+                    }
+                    if (start === -1) continue;
+                    var depth = 0, inStr = false, esc = false, end = -1;
+                    for (var k = start; k < txt.length && k - start < 600000; k++) {
+                      var ch = txt.charCodeAt(k);
+                      if (inStr) {
+                        if (esc) esc = false;
+                        else if (ch === 92) esc = true;
+                        else if (ch === 34) inStr = false;
+                      } else {
+                        if (ch === 34) inStr = true;
+                        else if (ch === 123) depth++;
+                        else if (ch === 125) {
+                          depth--;
+                          if (depth === 0) { end = k + 1; break; }
+                        }
+                      }
+                    }
+                    if (end > start) {
+                      var parsed = JSON.parse(txt.slice(start, end));
+                      if (parsed) {
+                        window.__offlineBgScriptScannedFor = expectedVideoId;
+                        emitPlayerResponse(parsed);
+                        return;
+                      }
+                    }
+                  }
                 } catch (e) {}
               }
               function scanStreamingData(sd) {
@@ -885,8 +1114,10 @@ object BackgroundWebCaptureEngine {
                       }
                     }
                   }
-                  if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.streamingData) {
+                  if (window.ytInitialPlayerResponse) {
                     emitPlayerResponse(window.ytInitialPlayerResponse);
+                  } else {
+                    scanInlineScriptsForPlayerResponse();
                   }
                   if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args && window.ytplayer.config.args.raw_player_response) {
                     emitPlayerResponse(window.ytplayer.config.args.raw_player_response);
@@ -894,7 +1125,7 @@ object BackgroundWebCaptureEngine {
                   var mp = document.getElementById('movie_player');
                   if (mp && typeof mp.getPlayerResponse === 'function') {
                     var pr = mp.getPlayerResponse();
-                    if (pr && pr.streamingData) emitPlayerResponse(pr);
+                    if (pr) emitPlayerResponse(pr);
                   }
                   if (!isAdShowing()) {
                     var v = document.querySelector('video');
@@ -1019,13 +1250,43 @@ object BackgroundWebCaptureEngine {
         """.trimIndent()
     }
 
+    private const val DIAGNOSTIC_PROBE_JS = """
+        (function() {
+          try {
+            var pr = window.ytInitialPlayerResponse || null;
+            var mp = document.getElementById('movie_player');
+            if (!pr && mp && typeof mp.getPlayerResponse === 'function') pr = mp.getPlayerResponse();
+            var sd = pr && pr.streamingData;
+            var ps = pr && pr.playabilityStatus;
+            var v = document.querySelector('video');
+            var scripts = document.getElementsByTagName('script').length;
+            return 'url=' + (location.hostname + location.pathname) +
+              ', title=' + (document.title || '').slice(0, 32) +
+              ', hasPr=' + !!pr +
+              ', ps=' + (ps && ps.status || 'none') +
+              ', fmt=' + (sd && sd.formats ? sd.formats.length : 0) +
+              ', adapt=' + (sd && sd.adaptiveFormats ? sd.adaptiveFormats.length : 0) +
+              ', vReady=' + (v ? v.readyState : -1) +
+              ', vErr=' + (v && v.error ? v.error.code : 0) +
+              ', scripts=' + scripts;
+          } catch (e) {
+            return 'probe-err=' + (e && e.message || e);
+          }
+        })();
+    """
+
     private const val AUTO_CONSENT_AND_PLAY_JS = """
         (function() {
           try {
             var btns = document.querySelectorAll('button, input[type="submit"], a[role="button"]');
             for (var i = 0; i < btns.length; i++) {
               var txt = (btns[i].innerText || btns[i].value || btns[i].getAttribute('aria-label') || '').toLowerCase().trim();
-              if (txt === 'accept all' || txt === 'i agree' || txt === 'reject all' || txt.indexOf('accept all') !== -1 || txt.indexOf('i agree') !== -1) {
+              if (
+                txt === 'accept all' || txt === 'i agree' || txt === 'reject all' ||
+                txt.indexOf('accept all') !== -1 || txt.indexOf('i agree') !== -1 ||
+                txt.indexOf('i understand and wish to proceed') !== -1 ||
+                txt === 'stay on web' || txt === 'continue to youtube' || txt === 'confirm'
+              ) {
                 btns[i].click();
                 break;
               }

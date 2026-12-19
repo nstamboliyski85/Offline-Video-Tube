@@ -2417,6 +2417,48 @@ class ExampleUnitTest {
         assertTrue(umpPlan.shouldResumeWithRange)
         assertEquals(0L, umpPlan.resumeOffset)
     }
+
+    @Test
+    fun streamRecoveryAndBackgroundWebCaptureHelpers_workAsExpected() {
+        val withPot = "https://rr2---sn-ux.googlevideo.com/videoplayback?itag=18&pot=abc123&mime=video%2Fmp4#frag"
+        assertEquals(
+            "https://rr2---sn-ux.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4#frag",
+            com.example.data.remote.YouTubeFeedService.stripUrlQueryParam(withPot, "pot")
+        )
+        val onlyPot = "https://rr2---sn-ux.googlevideo.com/videoplayback?pot=abc123"
+        assertEquals(
+            "https://rr2---sn-ux.googlevideo.com/videoplayback",
+            com.example.data.remote.YouTubeFeedService.stripUrlQueryParam(onlyPot, "pot")
+        )
+        val noPot = "https://rr2---sn-ux.googlevideo.com/videoplayback?itag=18"
+        assertEquals(
+            noPot,
+            com.example.data.remote.YouTubeFeedService.stripUrlQueryParam(noPot, "pot")
+        )
+
+        assertTrue(com.example.data.remote.shouldBlockBackgroundWebNavigation("intent://m.youtube.com/watch?v=cNQclF9oHbw#Intent;end"))
+        assertTrue(com.example.data.remote.shouldBlockBackgroundWebNavigation("vnd.youtube:cNQclF9oHbw"))
+        assertFalse(com.example.data.remote.shouldBlockBackgroundWebNavigation("https://m.youtube.com/watch?v=cNQclF9oHbw"))
+        assertFalse(com.example.data.remote.shouldBlockBackgroundWebNavigation("about:blank"))
+
+        assertTrue(com.example.data.remote.shouldInjectConsentScript("https://consent.youtube.com/m?continue=https://m.youtube.com"))
+        assertTrue(com.example.data.remote.shouldInjectConsentScript("https://consent.google.com/ml"))
+        assertTrue(com.example.data.remote.shouldInjectConsentScript("https://accounts.google.com/ServiceLogin"))
+        assertFalse(com.example.data.remote.shouldInjectConsentScript("https://example.org/test"))
+
+        assertEquals(
+            "m.youtube.com/watch?v=cNQclF9oHbw",
+            com.example.data.remote.summarizeCaptureUrlForTrace("https://m.youtube.com/watch?v=cNQclF9oHbw&bpctr=9999999999")
+        )
+        assertEquals(
+            "consent.youtube.com/m",
+            com.example.data.remote.summarizeCaptureUrlForTrace("https://consent.youtube.com/m?continue=abc")
+        )
+
+        val targets = com.example.data.remote.buildBackgroundWebCaptureTargetUrls("cNQclF9oHbw")
+        assertEquals(2, targets.size)
+        assertTrue(targets[0].first.startsWith("https://m.youtube.com/watch?v=cNQclF9oHbw"))
+        assertTrue(targets[1].first.startsWith("https://www.youtube.com/watch?v=cNQclF9oHbw"))
+        assertTrue(targets[1].second.contains("Windows NT"))
+    }
 }
-
-
