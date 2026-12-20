@@ -1338,11 +1338,19 @@ object JsCipherEngine {
                 return false
             }
 
-            val statusRes = evalJsWithStatus(
+            var statusRes = evalJsWithStatus(
                 lockedWv,
                 """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, sigFail: window.__ytSigFail || null, nFail: window.__ytNFail || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
-                timeoutMs = 3000L
+                timeoutMs = 8000L
             )
+            if (statusRes.status == EvalStatus.TIMEOUT) {
+                runCatching { Thread.sleep(180L) }
+                statusRes = evalJsWithStatus(
+                    lockedWv,
+                    """JSON.stringify({sig: typeof window.__ytSigFn === 'function', n: typeof window.__ytNFn === 'function', sigUsed: window.__ytSigExprUsed || null, nUsed: window.__ytNExprUsed || null, sigFail: window.__ytSigFail || null, nFail: window.__ytNFail || null, err: window.__ytLoadError || null, expErr: window.__ytExportErr || null})""",
+                    timeoutMs = 8000L
+                )
+            }
             if (statusRes.status != EvalStatus.OK || statusRes.value.isNullOrBlank()) {
                 loadedPlayerJsPath = null
                 hasSigFn = false

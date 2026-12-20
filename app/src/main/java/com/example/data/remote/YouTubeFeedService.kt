@@ -2616,7 +2616,8 @@ class YouTubeFeedService {
         }
 
         // 1. Live WebView progressive URL (captured directly from <video> or non-adaptive /videoplayback)
-        val rawProg = capture.progressiveUrl?.takeIf { capture.progressiveFromWebPlayer && it.isNotBlank() }
+        val rawProg = capture.progressiveUrl
+            ?.takeIf { capture.progressiveFromWebPlayer && it.isNotBlank() && !isNonMediaUiAssetUrl(it) }
         if (rawProg != null && !isSourceExcluded("Web Player Progressive")) {
             val progUrl = appendPoTokenIfMissing(rawProg, effPot)
             if (isStreamUrlUnexpired(progUrl)) {

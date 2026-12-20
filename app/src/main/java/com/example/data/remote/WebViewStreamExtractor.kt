@@ -279,6 +279,41 @@ internal fun appendPoTokenIfMissing(url: String, poToken: String?): String {
     return "$url${sep}pot=$encoded"
 }
 
+internal fun isNonMediaUiAssetUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return true
+    val lower = trimmed.lowercase()
+    val cleanNoQuery = lower.substringBefore('?').substringBefore('#')
+    // YouTube static UI sound effects (e.g. voice search /s/search/audio/failure.mp3) and static assets
+    if (cleanNoQuery.contains("/s/search/audio/") ||
+        cleanNoQuery.contains("/search/audio/") ||
+        cleanNoQuery.endsWith("/failure.mp3") ||
+        cleanNoQuery.endsWith("/success.mp3") ||
+        cleanNoQuery.endsWith("/no_input.mp3") ||
+        cleanNoQuery.contains("/s/player/") ||
+        cleanNoQuery.contains("/s/desktop/") ||
+        cleanNoQuery.contains("/s/mobile/") ||
+        cleanNoQuery.contains("/youtubei/") ||
+        cleanNoQuery.contains("/pagead/") ||
+        cleanNoQuery.contains("/ptracking") ||
+        cleanNoQuery.contains("/log_event")
+    ) {
+        return true
+    }
+    val host = runCatching { java.net.URI(trimmed).host.orEmpty().lowercase() }.getOrDefault("")
+    val isYouTubeStaticHost = host == "youtube.com" || host.endsWith(".youtube.com") ||
+        host == "gstatic.com" || host.endsWith(".gstatic.com") ||
+        host == "ytimg.com" || host.endsWith(".ytimg.com") ||
+        host == "doubleclick.net" || host.endsWith(".doubleclick.net") ||
+        host == "googlesyndication.com" || host.endsWith(".googlesyndication.com")
+    val path = runCatching { java.net.URI(trimmed).rawPath.orEmpty().lowercase() }.getOrDefault(cleanNoQuery)
+    // Never treat YouTube's own /s/ static files or plain audio assets on youtube.com as video streams
+    if (isYouTubeStaticHost && (path.startsWith("/s/") || path.endsWith(".mp3") || path.endsWith(".wav") || path.endsWith(".ogg"))) {
+        return true
+    }
+    return false
+}
+
 internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCandidate? {
     val trimmed = rawUrl.trim()
     if (trimmed.isBlank()) return null
@@ -290,7 +325,8 @@ internal fun classifyCapturedStreamCandidate(rawUrl: String): CapturedPlaybackCa
         lower.contains("hls_playlist") ||
         lower.contains("source=yt_otf") ||
         lower.contains("otf=1") ||
-        lower.contains("sabr=1")
+        lower.contains("sabr=1") ||
+        isNonMediaUiAssetUrl(trimmed)
     ) {
         return null
     }
@@ -478,7 +514,8 @@ internal fun sanitizeCapturedStreamUrl(rawUrl: String): String? {
     if (lower.startsWith("blob:") ||
         lower.startsWith("data:") ||
         lower.contains(".m3u8") ||
-        lower.contains("hls_playlist")
+        lower.contains("hls_playlist") ||
+        isNonMediaUiAssetUrl(trimmed)
     ) {
         return null
     }

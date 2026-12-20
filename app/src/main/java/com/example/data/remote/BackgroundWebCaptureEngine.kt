@@ -690,13 +690,14 @@ object BackgroundWebCaptureEngine {
             session.hasUsablePlayerJson.get() &&
             session.jsonOnlyFinishScheduled.compareAndSet(false, true)
         ) {
+            val delayMs = if (session.capturedPoToken.get().isNullOrBlank()) 5000L else 1800L
             val r = Runnable {
                 if (activeSession?.id == session.id) {
                     session.completion.complete(true)
                 }
             }
             session.pendingFinishRunnable.set(r)
-            mainHandler.postDelayed(r, 1800L)
+            mainHandler.postDelayed(r, delayMs)
         }
     }
 

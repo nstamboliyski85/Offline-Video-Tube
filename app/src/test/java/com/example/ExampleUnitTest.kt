@@ -2626,4 +2626,55 @@ class ExampleUnitTest {
         assertTrue(combined.contains("OfflineVideoTube Cache & Download Diagnostics"))
         assertTrue(combined.contains("Crashes: 1"))
     }
+
+    @Test
+    fun isNonMediaUiAssetUrl_rejectsYouTubeStaticAssetsAndAllowsRealStreams() {
+        assertTrue(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://www.youtube.com/s/search/audio/failure.mp3"
+            )
+        )
+        assertTrue(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://m.youtube.com/s/search/audio/success.mp3?v=2"
+            )
+        )
+        assertTrue(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://www.youtube.com/s/player/abc123/base.js"
+            )
+        )
+        assertTrue(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://www.youtube.com/audio/sfx.mp3"
+            )
+        )
+        assertTrue(
+            com.example.data.remote.sanitizeCapturedStreamUrl(
+                "https://www.youtube.com/s/search/audio/failure.mp3"
+            ) == null
+        )
+        assertTrue(
+            com.example.data.remote.classifyCapturedStreamCandidate(
+                "https://www.youtube.com/s/search/audio/failure.mp3"
+            ) == null
+        )
+
+        // Real streams must remain allowed
+        assertFalse(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://rr1---sn-uxaxiv0nxx5q-nv4l.googlevideo.com/videoplayback?itag=18&mime=video/mp4"
+            )
+        )
+        assertFalse(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://cdn.example.com/media/track.mp3"
+            )
+        )
+        assertFalse(
+            com.example.data.remote.isNonMediaUiAssetUrl(
+                "https://inv.example.org/latest_version?id=3Y4MWULrLto&itag=18&local=true"
+            )
+        )
+    }
 }
