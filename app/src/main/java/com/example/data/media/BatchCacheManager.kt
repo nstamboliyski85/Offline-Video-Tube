@@ -1214,45 +1214,84 @@ class BatchCacheManager(
             var knownTotal = resumeKnownTotal
             var totalWritten = offset
             var useUmpForRange = false
-            var preferQueryRange = isGoogleVideo
             var queryRangeDisabled = !isGoogleVideo
             val appendToExisting = offset > 0L
             val callerContext = kotlin.coroutines.coroutineContext
             var progressHops = 0
             val maxProgressHops = 256
-            val maxChunkRetries = 8
+            val candidateUrls = if (isGoogleVideo) {
+                listOf(url) + buildAlternateGoogleVideoUrls(url, maxAlternates = 5)
+            } else {
+                listOf(url)
+            }
+            var activeUrlIndex = 0
+            val triedHostLabels = LinkedHashSet<String>()
+            val baseHostLabel = streamHost.substringBefore('.').ifBlank { streamHost }
+            triedHostLabels.add(baseHostLabel)
+            val maxPrimaryStalledRetries = 4
+            val maxAltHostStalledRetries = 2
+            val maxTotalStalledRetries = 12
+            var totalStalledRetries = 0
+            var chunkCompletedAll = false
+            var lastOverallError: Throwable? = null
 
             FileOutputStream(outFile, appendToExisting).use { fos ->
                 while (true) {
                     callerContext.ensureActive()
                     var stopLoop = false
                     var chunkCompleted = false
-                    var chunkRetryCount = 0
+                    var stalledRetriesOnHost = 0
                     var lastChunkError: Throwable? = null
 
-                    while (!chunkCompleted && chunkRetryCount < maxChunkRetries) {
+                    while (!chunkCompleted && totalStalledRetries < maxTotalStalledRetries) {
                         callerContext.ensureActive()
-                        if (chunkRetryCount > 0) {
-                            delay(250L * chunkRetryCount.coerceAtMost(4))
+                        if (stalledRetriesOnHost > 0 || totalStalledRetries > 0) {
+                            val backoffMs = 200L * stalledRetriesOnHost.coerceIn(1, 4)
+                            delay(backoffMs)
                             callerContext.ensureActive()
                         }
+                        val activeUrl = candidateUrls[activeUrlIndex]
+                        val activeHost = runCatching { java.net.URI(activeUrl).host.orEmpty() }.getOrDefault(streamHost)
+                        val activeHostShort = activeHost.substringBefore('.').ifBlank { activeHost }
+                        triedHostLabels.add(activeHostShort)
+
                         val endByte = if (knownTotal > 0L) {
                             (offset + activeChunkSize - 1L).coerceAtMost(knownTotal - 1L)
                         } else {
                             offset + activeChunkSize - 1L
                         }
                         val requestedChunkLen = (endByte - offset + 1L).coerceAtLeast(1L)
-                        val useQueryRangeThisTry = !useUmpForRange && !queryRangeDisabled &&
-                            (preferQueryRange || chunkRetryCount % 2 == 1)
-                        val rangeMode = if (useQueryRangeThisTry) "query-range" else "header-range"
+                        val isAlternateHost = activeUrlIndex > 0
+                        val useQueryRangeThisTry = shouldUseQueryRangeForAttempt(
+                            isGoogleVideo = isGoogleVideo,
+                            queryRangeDisabled = queryRangeDisabled,
+                            usedUmpForRange = useUmpForRange,
+                            attemptIndex = stalledRetriesOnHost
+                        )
+                        // Alternate between fresh close socket (attempts 0..1) and pooled HTTP/2 / keep-alive (attempts 2..3)
+                        val useCloseSocket = stalledRetriesOnHost < 2
+                        val sendNoCache = stalledRetriesOnHost >= 3 || (isAlternateHost && stalledRetriesOnHost >= 1)
+                        val rangeMode = buildString {
+                            append(if (useQueryRangeThisTry) "query-range" else "header-range")
+                            append(if (useCloseSocket) ",close" else ",keepalive")
+                            if (sendNoCache) append(",nocache")
+                        }
                         val requestUrl = if (useQueryRangeThisTry) {
-                            buildGoogleVideoRangeUrl(url, offset, endByte)
+                            buildGoogleVideoRangeUrl(activeUrl, offset, endByte)
                         } else {
-                            url
+                            activeUrl
                         }
                         val rangeReqBuilder = reqBuilder.build().newBuilder()
                             .url(requestUrl)
-                            .header("Connection", "close")
+                        if (useCloseSocket) {
+                            rangeReqBuilder.header("Connection", "close")
+                        } else {
+                            rangeReqBuilder.removeHeader("Connection")
+                        }
+                        if (sendNoCache) {
+                            rangeReqBuilder.header("Cache-Control", "no-cache")
+                            rangeReqBuilder.header("Pragma", "no-cache")
+                        }
                         if (useQueryRangeThisTry) {
                             rangeReqBuilder.removeHeader("Range")
                         } else {
@@ -1261,11 +1300,17 @@ class BatchCacheManager(
                         val rangeReq = rangeReqBuilder.build()
 
                         var shouldRetryThisChunk = false
+                        var switchToNextHost = false
                         var hadForwardProgress = false
                         var chunkBytesWrittenRaw = 0L
+                        var skippedBytesCount = 0L
+                        var respMeta = "no-resp"
                         try {
                             dlClient.newCall(rangeReq).execute().use { resp ->
                                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                                val respCl = resp.header("Content-Length") ?: "-1"
+                                val respCr = resp.header("Content-Range") ?: "none"
+                                respMeta = "http=${resp.code},proto=${resp.protocol},cl=$respCl,cr=$respCr,host=$activeHostShort"
                                 if (!resp.isSuccessful) {
                                     if (resp.code == 416 && offset > 0L) {
                                         stopLoop = true
@@ -1273,20 +1318,35 @@ class BatchCacheManager(
                                         return@use
                                     }
                                     if (useQueryRangeThisTry && (resp.code == 400 || resp.code == 403 || resp.code == 404)) {
+                                        if (isAlternateHost) {
+                                            switchToNextHost = true
+                                            shouldRetryThisChunk = true
+                                            return@use
+                                        }
                                         queryRangeDisabled = true
-                                        preferQueryRange = false
-                                        lastChunkError = IllegalStateException("Query-range HTTP ${resp.code}, falling back to header-range")
+                                        lastChunkError = IllegalStateException("Query-range HTTP ${resp.code}, falling back to header-range ($respMeta)")
+                                        shouldRetryThisChunk = true
+                                        return@use
+                                    }
+                                    if (isAlternateHost && (resp.code == 400 || resp.code == 403 || resp.code == 404 || resp.code == 410)) {
+                                        switchToNextHost = true
                                         shouldRetryThisChunk = true
                                         return@use
                                     }
                                     val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
-                                    val errMsg = "HTTP ${resp.code} ${resp.message} ($rangeMode $offset-$endByte/$knownTotal) for ${summarizeStreamUrlForLog(url)} " +
-                                        "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
+                                    val errMsg = "HTTP ${resp.code} ${resp.message} ($rangeMode $offset-$endByte/$knownTotal, $respMeta) for ${summarizeStreamUrlForLog(activeUrl)} " +
+                                        "(ct=${contentType.ifBlank { "none" }}, pot=${if (activeUrl.contains("pot=", true)) "yes" else "no"}, " +
                                         "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
                                     val transientHttp = resp.code == 429 || resp.code in 500..599 ||
-                                        (resp.code == 403 && chunkRetryCount == 0)
-                                    if (transientHttp && chunkRetryCount + 1 < maxChunkRetries) {
+                                        (resp.code == 403 && stalledRetriesOnHost == 0)
+                                    if (transientHttp && totalStalledRetries + 1 < maxTotalStalledRetries) {
                                         lastChunkError = IllegalStateException(errMsg)
+                                        shouldRetryThisChunk = true
+                                        return@use
+                                    }
+                                    if (activeUrlIndex + 1 < candidateUrls.size) {
+                                        lastChunkError = IllegalStateException(errMsg)
+                                        switchToNextHost = true
                                         shouldRetryThisChunk = true
                                         return@use
                                     }
@@ -1297,9 +1357,14 @@ class BatchCacheManager(
                                     contentType.contains("application/json") ||
                                     contentType.contains("text/plain")
                                 ) {
+                                    if (isAlternateHost) {
+                                        switchToNextHost = true
+                                        shouldRetryThisChunk = true
+                                        return@use
+                                    }
                                     val errBody = runCatching { resp.body?.string()?.take(200).orEmpty().trim() }.getOrDefault("")
                                     throw IllegalStateException(
-                                        "Non-media ranged response Content-Type=$contentType for ${summarizeStreamUrlForLog(url)}" +
+                                        "Non-media ranged response Content-Type=$contentType ($respMeta) for ${summarizeStreamUrlForLog(activeUrl)}" +
                                             if (errBody.isNotBlank()) " ($errBody)" else ""
                                     )
                                 }
@@ -1308,7 +1373,7 @@ class BatchCacheManager(
                                 if (rangeTotal > 0L) {
                                     knownTotal = rangeTotal
                                 }
-                                val body = resp.body ?: throw IllegalStateException("Empty ranged body for ${summarizeStreamUrlForLog(url)}.")
+                                val body = resp.body ?: throw IllegalStateException("Empty ranged body ($respMeta) for ${summarizeStreamUrlForLog(activeUrl)}.")
                                 if (knownTotal <= 0L && resp.code == 200 && !useQueryRangeThisTry && body.contentLength() > 0L) {
                                     knownTotal = body.contentLength()
                                 }
@@ -1326,14 +1391,14 @@ class BatchCacheManager(
                                         }
                                         val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
                                         if (prefix.isEmpty()) {
-                                            throw java.io.EOFException("Server returned 0 bytes on $rangeMode request for ${summarizeStreamUrlForLog(url)}.")
+                                            throw java.io.EOFException("Server returned 0 bytes on $rangeMode request ($respMeta) for ${summarizeStreamUrlForLog(activeUrl)}.")
                                         }
                                         val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
                                         if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
                                             throw IllegalStateException("Stream returned HTML/JSON on Range request (${asciiHead.take(80)})")
                                         }
                                         pbInput.unread(prefix, 0, prefix.size)
-                                        useUmpForRange = (contentType.contains("yt-ump", ignoreCase = true) || url.contains("ump=1", ignoreCase = true)) &&
+                                        useUmpForRange = (contentType.contains("yt-ump", ignoreCase = true) || activeUrl.contains("ump=1", ignoreCase = true)) &&
                                             !UmpDemuxer.looksLikeRawContainer(prefix)
                                     }
 
@@ -1354,6 +1419,7 @@ class BatchCacheManager(
                                             if (skipRemaining > 0L) {
                                                 val toSkip = minOf(skipRemaining, read.toLong()).toInt()
                                                 skipRemaining -= toSkip
+                                                skippedBytesCount += toSkip
                                                 val left = read - toSkip
                                                 if (left > 0) {
                                                     fos.write(buf, toSkip, left)
@@ -1376,6 +1442,10 @@ class BatchCacheManager(
                                 offset += chunkRawRead
                                 val finishedFull200 = resp.code == 200 && !useQueryRangeThisTry && (knownTotal <= 0L || offset >= knownTotal)
                                 val queryRangeReachedEof = useQueryRangeThisTry && chunkRawRead < requestedChunkLen && knownTotal <= 0L
+                                if (chunkRawRead <= 0L && offset > 0L && (knownTotal <= 0L || offset < knownTotal)) {
+                                    // Server returned 200/206 with 0 usable bytes before EOF -> treat as stalled chunk and retry/failover
+                                    throw java.io.EOFException("Zero usable bytes returned ($respMeta, skipped=${skippedBytesCount}B)")
+                                }
                                 if (finishedFull200 || queryRangeReachedEof || (chunkRawRead <= 0L && (resp.code != 200 || useQueryRangeThisTry)) || (knownTotal > 0L && offset >= knownTotal)) {
                                     stopLoop = true
                                 }
@@ -1388,17 +1458,16 @@ class BatchCacheManager(
                             if (chunkBytesWrittenRaw > 0L) {
                                 offset += chunkBytesWrittenRaw
                             }
-                            if (isGoogleVideo && !queryRangeDisabled) {
-                                preferQueryRange = !useQueryRangeThisTry
-                            }
                             val detailedErr = java.io.IOException(
                                 "${ioe.message ?: ioe::class.java.simpleName} " +
                                     "(offset=$offset/${if (knownTotal > 0L) knownTotal else "?"}, " +
-                                    "chunk=${activeChunkSize / 1024}KB, lastRead=${chunkBytesWrittenRaw}B, " +
-                                    "retries=${chunkRetryCount + 1}/$maxChunkRetries, hops=$progressHops/$maxProgressHops, mode=$rangeMode)",
+                                    "chunk=${activeChunkSize / 1024}KB, lastRead=${chunkBytesWrittenRaw}B, skipped=${skippedBytesCount}B, " +
+                                    "retries=${totalStalledRetries + 1}/$maxTotalStalledRetries, hops=$progressHops/$maxProgressHops, " +
+                                    "mode=$rangeMode, $respMeta, hosts=${triedHostLabels.joinToString(",")})",
                                 ioe
                             )
                             lastChunkError = detailedErr
+                            lastOverallError = detailedErr
                             if (!useUmpForRange && chunkBytesWrittenRaw >= 4L * 1024L && progressHops < maxProgressHops) {
                                 hadForwardProgress = true
                                 progressHops++
@@ -1408,23 +1477,37 @@ class BatchCacheManager(
                                 shouldRetryThisChunk = true
                             } else {
                                 activeChunkSize = computeNextChunkSize(activeChunkSize, shrink = true)
-                                shouldRetryThisChunk = !useUmpForRange && chunkRetryCount + 1 < maxChunkRetries
+                                val hostLimit = if (isAlternateHost) maxAltHostStalledRetries else maxPrimaryStalledRetries
+                                if (stalledRetriesOnHost + 1 >= hostLimit && activeUrlIndex + 1 < candidateUrls.size) {
+                                    switchToNextHost = true
+                                }
+                                shouldRetryThisChunk = !useUmpForRange && totalStalledRetries + 1 < maxTotalStalledRetries
                             }
                             if (!shouldRetryThisChunk) throw detailedErr
                         }
                         if (shouldRetryThisChunk) {
                             if (hadForwardProgress) {
-                                chunkRetryCount = 0
+                                stalledRetriesOnHost = 0
+                                totalStalledRetries = 0
+                            } else if (switchToNextHost && activeUrlIndex + 1 < candidateUrls.size) {
+                                activeUrlIndex++
+                                stalledRetriesOnHost = 0
+                                totalStalledRetries++
                             } else {
-                                chunkRetryCount++
+                                stalledRetriesOnHost++
+                                totalStalledRetries++
                             }
                         }
                     }
                     if (!chunkCompleted) {
-                        throw (lastChunkError ?: IllegalStateException("Ranged download failed at offset $offset/$knownTotal"))
+                        throw (lastChunkError ?: lastOverallError ?: IllegalStateException("Ranged download failed at offset $offset/$knownTotal (hosts=${triedHostLabels.joinToString(",")})"))
                     }
+                    chunkCompletedAll = stopLoop
                     if (stopLoop) break
                 }
+            }
+            if (!chunkCompletedAll && knownTotal > 0L && offset < knownTotal) {
+                throw (lastOverallError ?: IllegalStateException("Incomplete ranged download ($offset/$knownTotal)"))
             }
         }
 
@@ -1926,13 +2009,83 @@ internal fun buildGoogleVideoRangeUrl(url: String, startOffset: Long, endByte: L
 }
 
 internal fun computeNextChunkSize(currentChunkSize: Long, shrink: Boolean): Long {
-    if (!shrink) return currentChunkSize.coerceIn(128L * 1024L, 2L * 1024L * 1024L)
+    if (!shrink) return currentChunkSize.coerceIn(64L * 1024L, 2L * 1024L * 1024L)
     return when {
         currentChunkSize > 1024L * 1024L -> 1024L * 1024L
         currentChunkSize > 512L * 1024L -> 512L * 1024L
         currentChunkSize > 256L * 1024L -> 256L * 1024L
-        else -> 128L * 1024L
+        currentChunkSize > 128L * 1024L -> 128L * 1024L
+        else -> 64L * 1024L
     }
+}
+
+internal fun shouldUseQueryRangeForAttempt(
+    isGoogleVideo: Boolean,
+    queryRangeDisabled: Boolean,
+    usedUmpForRange: Boolean,
+    attemptIndex: Int
+): Boolean {
+    if (!isGoogleVideo || queryRangeDisabled || usedUmpForRange) return false
+    return attemptIndex % 2 == 0
+}
+
+internal fun rewriteUrlHost(url: String, newHost: String): String? {
+    val cleanHost = newHost.trim().lowercase()
+    if (cleanHost.isBlank() || cleanHost.contains('/') || cleanHost.contains(' ') || cleanHost.contains('@')) {
+        return null
+    }
+    return runCatching {
+        val uri = java.net.URI(url)
+        val scheme = uri.scheme?.takeIf { it.equals("https", true) || it.equals("http", true) } ?: return null
+        val authority = uri.rawAuthority ?: return null
+        val portSuffix = if (uri.port > 0) ":${uri.port}" else ""
+        val schemePrefix = "$scheme://"
+        if (!url.startsWith(schemePrefix, ignoreCase = true)) return null
+        val afterScheme = url.substring(schemePrefix.length)
+        val rest = afterScheme.substring(authority.length)
+        "$schemePrefix$cleanHost$portSuffix$rest"
+    }.getOrNull()
+}
+
+internal fun buildAlternateGoogleVideoUrls(url: String, maxAlternates: Int = 5): List<String> {
+    if (maxAlternates <= 0) return emptyList()
+    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return emptyList()
+    val currentHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return emptyList()
+    val isGv = currentHost == "googlevideo.com" || currentHost.endsWith(".googlevideo.com")
+    if (!isGv) return emptyList()
+
+    val candidateHosts = LinkedHashSet<String>()
+    // 1. Prefer explicit fallback_host query parameter if it stays on googlevideo.com
+    val fallbackMatch = Regex("""(?:^|&)fallback_host=([^&#]+)""").find(uri.rawQuery.orEmpty())
+    if (fallbackMatch != null) {
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(fallbackMatch.groupValues[1], "UTF-8")
+        }.getOrDefault(fallbackMatch.groupValues[1]).trim().lowercase()
+        val isAllowedFallback = decoded == "googlevideo.com" || decoded.endsWith(".googlevideo.com")
+        if (isAllowedFallback && decoded != currentHost) {
+            candidateHosts.add(decoded)
+        }
+    }
+
+    // 2. Sibling rr1..rr5 / r1..r5 hosts within the same ISP cache cluster
+    val siblingMatch = Regex("""^(rr?)(\d+)(---sn-[a-z0-9-]+\.googlevideo\.com)$""").matchEntire(currentHost)
+    if (siblingMatch != null) {
+        val prefix = siblingMatch.groupValues[1]
+        val currentIdx = siblingMatch.groupValues[2]
+        val suffix = siblingMatch.groupValues[3]
+        for (idx in 1..5) {
+            val idxStr = idx.toString()
+            if (idxStr != currentIdx) {
+                candidateHosts.add("$prefix$idxStr$suffix")
+            }
+        }
+    }
+
+    return candidateHosts
+        .mapNotNull { host -> rewriteUrlHost(url, host) }
+        .filterNot { it == url }
+        .distinct()
+        .take(maxAlternates)
 }
 
 internal fun selectPreferredFailureMessage(

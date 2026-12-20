@@ -2484,12 +2484,39 @@ class ExampleUnitTest {
         val halfMb = 512L * 1024L
         val quarterMb = 256L * 1024L
         val eighthMb = 128L * 1024L
+        val sixteenthMb = 64L * 1024L
         assertEquals(oneMb, com.example.data.media.computeNextChunkSize(twoMb, shrink = true))
         assertEquals(halfMb, com.example.data.media.computeNextChunkSize(oneMb, shrink = true))
         assertEquals(quarterMb, com.example.data.media.computeNextChunkSize(halfMb, shrink = true))
         assertEquals(eighthMb, com.example.data.media.computeNextChunkSize(quarterMb, shrink = true))
-        assertEquals(eighthMb, com.example.data.media.computeNextChunkSize(eighthMb, shrink = true))
+        assertEquals(sixteenthMb, com.example.data.media.computeNextChunkSize(eighthMb, shrink = true))
+        assertEquals(sixteenthMb, com.example.data.media.computeNextChunkSize(sixteenthMb, shrink = true))
         assertEquals(twoMb, com.example.data.media.computeNextChunkSize(twoMb, shrink = false))
+
+        // Strict query-range vs header-range alternation
+        assertTrue(com.example.data.media.shouldUseQueryRangeForAttempt(true, false, false, 0))
+        assertFalse(com.example.data.media.shouldUseQueryRangeForAttempt(true, false, false, 1))
+        assertTrue(com.example.data.media.shouldUseQueryRangeForAttempt(true, false, false, 2))
+        assertFalse(com.example.data.media.shouldUseQueryRangeForAttempt(true, false, false, 3))
+        assertFalse(com.example.data.media.shouldUseQueryRangeForAttempt(true, true, false, 0))
+        assertFalse(com.example.data.media.shouldUseQueryRangeForAttempt(false, false, false, 0))
+        assertFalse(com.example.data.media.shouldUseQueryRangeForAttempt(true, false, true, 0))
+
+        // Alternate googlevideo CDN host generation (fallback_host first + sibling rr1..rr5)
+        val gvUrl = "https://rr4---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/videoplayback?itag=18&fallback_host=rr9---sn-uxaxiv0nxx5q-nv4z.googlevideo.com&clen=9858844"
+        val alts = com.example.data.media.buildAlternateGoogleVideoUrls(gvUrl, maxAlternates = 5)
+        assertEquals(5, alts.size)
+        assertTrue(alts[0].startsWith("https://rr9---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/videoplayback?"))
+        assertTrue(alts.any { it.startsWith("https://rr1---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/") })
+        assertTrue(alts.any { it.startsWith("https://rr2---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/") })
+        assertTrue(alts.none { it.startsWith("https://rr4---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/") })
+
+        // Reject unsafe non-googlevideo fallback_host
+        val evilUrl = "https://rr4---sn-uxaxiv0nxx5q-nv4z.googlevideo.com/videoplayback?fallback_host=evil.example.com"
+        val evilAlts = com.example.data.media.buildAlternateGoogleVideoUrls(evilUrl, maxAlternates = 5)
+        assertTrue(evilAlts.isNotEmpty())
+        assertTrue(evilAlts.none { java.net.URI(it).host.equals("evil.example.com", true) })
+        assertTrue(evilAlts.all { java.net.URI(it).host.endsWith(".googlevideo.com", true) })
     }
 
     @Test
