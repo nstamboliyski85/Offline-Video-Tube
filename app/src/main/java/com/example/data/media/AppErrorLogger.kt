@@ -207,11 +207,17 @@ object AppErrorLogger {
                 if (!isHandlingCrash) {
                     isHandlingCrash = true
                     runCatching {
+                        val tid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                            thread.threadId()
+                        } else {
+                            @Suppress("DEPRECATION")
+                            thread.id
+                        }
                         recordError(
                             category = AppErrorCategory.CRASH,
                             title = "Uncaught crash on ${thread.name}",
                             error = throwable,
-                            contextDetails = "Thread: ${thread.name} (id=${thread.id})",
+                            contextDetails = "Thread: ${thread.name} (id=$tid)",
                             sync = true
                         )
                     }

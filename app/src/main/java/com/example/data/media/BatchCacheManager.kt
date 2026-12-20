@@ -1065,6 +1065,11 @@ class BatchCacheManager(
             .followRedirects(true)
             .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
             .build()
+        val altHostClient = feedService.httpClient.newBuilder()
+            .followRedirects(true)
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
 
         var lastPct = -1
         var lastEmit = 0L
@@ -1234,6 +1239,7 @@ class BatchCacheManager(
             var totalStalledRetries = 0
             var chunkCompletedAll = false
             var lastOverallError: Throwable? = null
+            var primaryHostError: Throwable? = null
 
             FileOutputStream(outFile, appendToExisting).use { fos ->
                 while (true) {
@@ -1306,7 +1312,8 @@ class BatchCacheManager(
                         var skippedBytesCount = 0L
                         var respMeta = "no-resp"
                         try {
-                            dlClient.newCall(rangeReq).execute().use { resp ->
+                            val activeClient = if (isAlternateHost) altHostClient else dlClient
+                            activeClient.newCall(rangeReq).execute().use { resp ->
                                 val contentType = resp.header("Content-Type").orEmpty().lowercase()
                                 val respCl = resp.header("Content-Length") ?: "-1"
                                 val respCr = resp.header("Content-Range") ?: "none"
@@ -1468,6 +1475,12 @@ class BatchCacheManager(
                             )
                             lastChunkError = detailedErr
                             lastOverallError = detailedErr
+                            if (!isAlternateHost) {
+                                primaryHostError = detailedErr
+                            }
+                            val isConnectFailure = ioe is java.net.SocketTimeoutException ||
+                                ioe is java.net.ConnectException ||
+                                ioe is java.net.UnknownHostException
                             if (!useUmpForRange && chunkBytesWrittenRaw >= 4L * 1024L && progressHops < maxProgressHops) {
                                 hadForwardProgress = true
                                 progressHops++
@@ -1478,12 +1491,14 @@ class BatchCacheManager(
                             } else {
                                 activeChunkSize = computeNextChunkSize(activeChunkSize, shrink = true)
                                 val hostLimit = if (isAlternateHost) maxAltHostStalledRetries else maxPrimaryStalledRetries
-                                if (stalledRetriesOnHost + 1 >= hostLimit && activeUrlIndex + 1 < candidateUrls.size) {
+                                if ((isAlternateHost && isConnectFailure || stalledRetriesOnHost + 1 >= hostLimit) &&
+                                    activeUrlIndex + 1 < candidateUrls.size
+                                ) {
                                     switchToNextHost = true
                                 }
                                 shouldRetryThisChunk = !useUmpForRange && totalStalledRetries + 1 < maxTotalStalledRetries
                             }
-                            if (!shouldRetryThisChunk) throw detailedErr
+                            if (!shouldRetryThisChunk) throw (primaryHostError ?: detailedErr)
                         }
                         if (shouldRetryThisChunk) {
                             if (hadForwardProgress) {
@@ -1500,7 +1515,7 @@ class BatchCacheManager(
                         }
                     }
                     if (!chunkCompleted) {
-                        throw (lastChunkError ?: lastOverallError ?: IllegalStateException("Ranged download failed at offset $offset/$knownTotal (hosts=${triedHostLabels.joinToString(",")})"))
+                        throw (primaryHostError ?: lastChunkError ?: lastOverallError ?: IllegalStateException("Ranged download failed at offset $offset/$knownTotal (hosts=${triedHostLabels.joinToString(",")})"))
                     }
                     chunkCompletedAll = stopLoop
                     if (stopLoop) break

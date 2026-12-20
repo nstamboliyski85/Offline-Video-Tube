@@ -2904,6 +2904,8 @@ class YouTubeFeedService {
 
         val mp4Videos = mutableListOf<Pair<Int, String>>()
         val webmVideos = mutableListOf<Pair<Int, String>>()
+        val deferredMobileMp4Videos = mutableListOf<Pair<Int, String>>()
+        val deferredMobileWebmVideos = mutableListOf<Pair<Int, String>>()
         val mp4Audios = mutableListOf<Pair<Int, String>>()
         val webmAudios = mutableListOf<Pair<Int, String>>()
         var noUrlOrCipher = 0
@@ -2956,10 +2958,7 @@ class YouTubeFeedService {
             ) continue
 
             val hasPot = !url.contains(".m3u8", ignoreCase = true) && !extractPoTokenFromUrl(url).isNullOrBlank()
-            if (shouldExcludeMobileAdaptiveVideoWithoutPot(sourceLabel, mime, hasPot)) {
-                // Unauthenticated ANDROID/IOS video tracks fail with HTTP 403 at/beyond 2,097,152 bytes
-                continue
-            }
+            val isDeferredMobileVideo = shouldExcludeMobileAdaptiveVideoWithoutPot(sourceLabel, mime, hasPot)
 
             when {
                 mime.startsWith("video/mp4") -> {
@@ -2973,12 +2972,22 @@ class YouTubeFeedService {
                         else -> 1000
                     }
                     val codecBonus = if (isAvc) 10_000 else if (mime.contains("av01")) 0 else 4_000
-                    mp4Videos += (codecBonus + baseScore) to url
+                    val entry = (codecBonus + baseScore) to url
+                    if (isDeferredMobileVideo) {
+                        deferredMobileMp4Videos += entry
+                    } else {
+                        mp4Videos += entry
+                    }
                 }
                 mime.startsWith("video/webm") -> {
                     val height = fmt.optInt("height", 0)
                     val baseScore = if (height in 360..720) 5000 + height else height
-                    webmVideos += baseScore to url
+                    val entry = baseScore to url
+                    if (isDeferredMobileVideo) {
+                        deferredMobileWebmVideos += entry
+                    } else {
+                        webmVideos += entry
+                    }
                 }
                 mime.startsWith("audio/mp4") -> {
                     val bitrate = fmt.optInt("bitrate", 0)
@@ -3011,17 +3020,23 @@ class YouTubeFeedService {
                 append("webmV=${webmVideos.size}, webmA=${webmAudios.size}, unresolvedCipher=${breakdown.totalFailed}")
                 if (failSummary != null) append(" ($failSummary)")
                 if (nSummary != null) append(", $nSummary")
-                if (isMobileClient && effPoToken.isNullOrBlank()) append(" (video tracks excluded without PO token)")
+                if (deferredMobileMp4Videos.isNotEmpty() || deferredMobileWebmVideos.isNotEmpty()) {
+                    append(" (deferredMobile mp4V=${deferredMobileMp4Videos.size}, webmV=${deferredMobileWebmVideos.size} pending deep probe)")
+                }
             }
         )
 
+        val effectiveMp4Candidates = mp4Videos.sortedByDescending { it.first }.take(3) +
+            deferredMobileMp4Videos.sortedByDescending { it.first }.take(2)
+        val effectiveWebmCandidates = webmVideos.sortedByDescending { it.first }.take(2) +
+            deferredMobileWebmVideos.sortedByDescending { it.first }.take(2)
+
         // First try matching MP4 H.264/MP4 + M4A pair
-        val topMp4V = mp4Videos.sortedByDescending { it.first }.take(3)
         val topMp4A = mp4Audios.sortedByDescending { it.first }.take(2)
-        if (topMp4V.isNotEmpty() && topMp4A.isEmpty()) {
-            traceOut?.add("$sourceLabel: skipped ${mp4Videos.size} mp4V (0 mp4A available)")
+        if (effectiveMp4Candidates.isNotEmpty() && topMp4A.isEmpty()) {
+            traceOut?.add("$sourceLabel: skipped ${effectiveMp4Candidates.size} mp4V (0 mp4A available)")
         } else {
-            for ((_, vUrl) in topMp4V) {
+            for ((_, vUrl) in effectiveMp4Candidates) {
                 val (vOk, vDetail) = Companion.verifyStreamWithDiagnostics(
                     client = httpClient,
                     streamUrl = vUrl,
@@ -3061,12 +3076,11 @@ class YouTubeFeedService {
         }
 
         // Next try matching WebM + WebM Opus/Vorbis pair
-        val topWebmV = webmVideos.sortedByDescending { it.first }.take(2)
         val topWebmA = webmAudios.sortedByDescending { it.first }.take(2)
-        if (topWebmV.isNotEmpty() && topWebmA.isEmpty()) {
-            traceOut?.add("$sourceLabel: skipped ${webmVideos.size} webmV (0 webmA available)")
+        if (effectiveWebmCandidates.isNotEmpty() && topWebmA.isEmpty()) {
+            traceOut?.add("$sourceLabel: skipped ${effectiveWebmCandidates.size} webmV (0 webmA available)")
         } else {
-            for ((_, vUrl) in topWebmV) {
+            for ((_, vUrl) in effectiveWebmCandidates) {
                 val (vOk, vDetail) = Companion.verifyStreamWithDiagnostics(
                     client = httpClient,
                     streamUrl = vUrl,
@@ -5133,6 +5147,7 @@ class YouTubeFeedService {
                                     .url(streamUrl)
                                     .header("User-Agent", effectiveUa)
                                     .header("Accept", "*/*")
+                                    .header("Accept-Encoding", "identity")
                                     .header("Range", "bytes=$offset-${offset + 1023L}")
                                 if (isYouTubeRelated && isBrowserUa) {
                                     deepReqBuilder.header("Origin", origin)
@@ -5142,21 +5157,35 @@ class YouTubeFeedService {
                                     deepReqBuilder.header("Cookie", cookieHeader)
                                 }
                                 var stopProbingOffsets = false
-                                val deepBlockedCode = runCatching {
+                                var deepFailReason: String? = null
+                                val deepResult = runCatching {
                                     client.newCall(deepReqBuilder.build()).execute().use { deepResp ->
-                                        if (deepResp.code == 416) {
-                                            stopProbingOffsets = true
-                                            null
-                                        } else if (deepResp.code == 403 || deepResp.code == 401) {
-                                            deepResp.code
-                                        } else {
-                                            null
+                                        when {
+                                            deepResp.code == 416 -> {
+                                                stopProbingOffsets = true
+                                                null
+                                            }
+                                            deepResp.code == 403 || deepResp.code == 401 -> {
+                                                "HTTP ${deepResp.code}"
+                                            }
+                                            deepResp.code == 206 || deepResp.isSuccessful -> {
+                                                val sample = deepResp.body?.byteStream()?.use { ins ->
+                                                    val buf = ByteArray(1024)
+                                                    val n = ins.read(buf)
+                                                    n
+                                                } ?: 0
+                                                if (sample <= 0) "empty 0B read" else null
+                                            }
+                                            else -> null
                                         }
                                     }
-                                }.getOrNull()
-                                if (deepBlockedCode != null) {
+                                }
+                                deepFailReason = deepResult.getOrNull() ?: deepResult.exceptionOrNull()?.let { err ->
+                                    "${err::class.java.simpleName}: ${err.message?.take(80) ?: "read failed"}"
+                                }
+                                if (deepFailReason != null) {
                                     val mbLabel = String.format(java.util.Locale.US, "%.1fMB", offset / 1_000_000.0)
-                                    return@use false to "HTTP $deepBlockedCode at $mbLabel offset (range-capped stream)"
+                                    return@use false to "$deepFailReason at $mbLabel offset (range-capped or truncated stream)"
                                 }
                                 if (stopProbingOffsets) break
                             }
