@@ -1095,7 +1095,7 @@ fun WatchPlayerCard(
                                         builtInZoomControls = true
                                         displayZoomControls = false
                                         setSupportMultipleWindows(false)
-                                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     }
                                     isFocusable = true
                                     isFocusableInTouchMode = true

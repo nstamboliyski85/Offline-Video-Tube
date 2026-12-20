@@ -122,6 +122,22 @@ class BatchCacheManager(
             val withoutSameClip = current.filterNot { it.clipId == entry.clipId }
             (listOf(entry) + withoutSameClip).take(40)
         }
+        if (entry.stage == CacheDownloadStage.FAILED) {
+            val contextBlock = buildString {
+                appendLine("Clip ID: ${entry.clipId}")
+                if (!entry.sourceLabel.isNullOrBlank()) appendLine("Source: ${entry.sourceLabel}")
+                if (!entry.streamDebugSummary.isNullOrBlank()) appendLine(entry.streamDebugSummary.trim())
+                if (!entry.attemptDetails.isNullOrBlank()) appendLine(entry.attemptDetails.trim())
+            }.trim().takeIf { it.isNotEmpty() }
+            AppErrorLogger.recordMessage(
+                category = AppErrorCategory.DOWNLOAD,
+                title = entry.title,
+                message = entry.errorMessage?.takeIf { it.isNotBlank() } ?: entry.statusHeadline,
+                stackTrace = entry.stackTrace.orEmpty(),
+                contextDetails = contextBlock,
+                dedupeKey = "download_${entry.clipId}"
+            )
+        }
     }
 
     fun clearDiagnostics() {
@@ -213,6 +229,8 @@ class BatchCacheManager(
         var lastSourceLabel: String? = null
         val accumulatedTrace = mutableListOf<String>()
         var lastStackTrace: String? = null
+        var lastDownloadErrorMsg: String? = null
+        var lastDownloadSourceLabel: String? = null
         var resolvedForSummary: ResolvedCacheStream? = null
 
         fun buildCurrentDebugSummary(): String {
@@ -249,22 +267,13 @@ class BatchCacheManager(
                 if (existingOfflineVideo != null && existingOfflineVideo.exists()) {
                     runCatching { existingOfflineVideo.delete() }
                 }
-                if (forceRedownload) {
-                    // Clear buffered media bytes while keeping any live Web Player captured URLs/tokens for this attempt
-                    AppCache.clearBufferedCacheOnly(
-                        context = appContext,
-                        clipId = clip.id,
-                        directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
-                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                    )
-                } else {
-                    AppCache.clearBufferedCacheOnly(
-                        context = appContext,
-                        clipId = clip.id,
-                        directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
-                        youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
-                    )
-                }
+                // Clear buffered media bytes while keeping any live Web Player captured URLs/tokens for this attempt
+                AppCache.clearBufferedCacheOnly(
+                    context = appContext,
+                    clipId = clip.id,
+                    directStreamUrl = clip.directStreamUrl ?: existing?.directStreamUrl,
+                    youtubeVideoId = clip.youtubeVideoId ?: existing?.youtubeVideoId
+                )
             } else if (hasHealthyOfflineVideo && existingOfflineVideo != null) {
                 if (autoExtractAudio && !existing.isOfflineAudioAvailable) {
                     extractAudioForItem(clip.id, existing, existingOfflineVideo.absolutePath)
@@ -485,7 +494,8 @@ class BatchCacheManager(
                                 streamUrl = activeStream.url,
                                 userAgent = activeStream.userAgent,
                                 cookieHeader = activeStream.cookieHeader,
-                                refererUrl = activeStream.refererUrl
+                                refererUrl = activeStream.refererUrl,
+                                allowCookieFallback = activeStream.fromRegisteredCache
                             )
                         }
                         validationError = AppCache.validateCachedClip(
@@ -510,6 +520,10 @@ class BatchCacheManager(
                         succeeded = true
                         break
                     }
+                    lastDownloadErrorMsg = attemptError?.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: validationError?.takeIf { it.isNotBlank() }
+                        ?: lastDownloadErrorMsg
+                    lastDownloadSourceLabel = activeStream.sourceLabel
 
                     // Purge only buffered media bytes while preserving WebView capture metadata for retries
                     AppCache.clearBufferedCacheOnly(
@@ -529,7 +543,9 @@ class BatchCacheManager(
                     attemptIndex++
                 }
                 if (!succeeded) {
-                    throw IllegalStateException("All stream download attempts failed.")
+                    throw IllegalStateException(
+                        lastDownloadErrorMsg ?: "All stream download attempts failed."
+                    )
                 }
                 AppCache.markClipFullyBuffered(appContext, clip.id)
             }
@@ -635,7 +651,12 @@ class BatchCacheManager(
             AppCache.notifyCacheChanged()
             throw ce
         } catch (t: Throwable) {
-            val message = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Caching failed"
+            val rawMessage = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Caching failed"
+            val message = selectPreferredFailureMessage(
+                finalErrorMessage = rawMessage,
+                lastDownloadErrorMessage = lastDownloadErrorMsg,
+                lastDownloadSourceLabel = lastDownloadSourceLabel
+            )
             val combinedTraceLines = buildList {
                 addAll(accumulatedTrace)
                 val excTrace = (t as? CacheResolutionException)?.attemptDetails
@@ -882,7 +903,10 @@ class BatchCacheManager(
                                 context = appContext,
                                 clipId = clip.id,
                                 videoId = videoId,
-                                timeoutMs = 24_000L
+                                timeoutMs = 24_000L,
+                                skipJsonOnlyEarlyFinish = excludeSourceLabels.any {
+                                    it.equals("Web Player JSON Progressive", ignoreCase = true)
+                                }
                             )
                             combined.addAll(captureOutcome.traceLines)
                             val freshCapture = AppCache.getWebCaptureSnapshot(appContext, clip.id, videoId)
@@ -994,7 +1018,8 @@ class BatchCacheManager(
         isAudioTrack: Boolean,
         clipId: String,
         progressStart: Int,
-        progressSpan: Int
+        progressSpan: Int,
+        allowCookieFallback: Boolean = true
     ) {
         val streamHost = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
         val isYouTubeRelated = streamHost.equals("youtube.com", true) ||
@@ -1015,13 +1040,14 @@ class BatchCacheManager(
             "https://www.youtube.com"
         }
         val effectiveCookie = cookieHeader?.takeIf { it.isNotBlank() }
-            ?: if (isYouTubeRelated && isBrowserUa) feedService.getYouTubeCookieHeader()
-            else if (!isYouTubeRelated) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: if (allowCookieFallback && isYouTubeRelated && isBrowserUa) feedService.getYouTubeCookieHeader()
+            else if (allowCookieFallback && !isYouTubeRelated) runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() }
             else null
 
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
         if (!userAgent.isNullOrBlank()) {
             reqBuilder.header("User-Agent", userAgent)
         } else {
@@ -1037,6 +1063,7 @@ class BatchCacheManager(
 
         val dlClient = feedService.httpClient.newBuilder()
             .followRedirects(true)
+            .readTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
             .build()
 
         var lastPct = -1
@@ -1062,7 +1089,7 @@ class BatchCacheManager(
 
         var shouldRetryChunkedRange = false
         var resumeFromOffset = 0L
-        var resumeKnownTotal = -1L
+        var resumeKnownTotal = parseClenFromUrl(url)
         var initialUsedUmp = false
         try {
             dlClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -1180,35 +1207,58 @@ class BatchCacheManager(
         }
 
         if (shouldRetryChunkedRange) {
-            val chunkSize = 2L * 1024L * 1024L
+            val isGoogleVideo = streamHost.equals("googlevideo.com", true) ||
+                streamHost.endsWith(".googlevideo.com", true)
+            var activeChunkSize = 2L * 1024L * 1024L
             var offset = resumeFromOffset.coerceAtLeast(0L)
             var knownTotal = resumeKnownTotal
             var totalWritten = offset
             var useUmpForRange = false
+            var preferQueryRange = isGoogleVideo
+            var queryRangeDisabled = !isGoogleVideo
             val appendToExisting = offset > 0L
             val callerContext = kotlin.coroutines.coroutineContext
+            var progressHops = 0
+            val maxProgressHops = 256
+            val maxChunkRetries = 8
 
             FileOutputStream(outFile, appendToExisting).use { fos ->
                 while (true) {
                     callerContext.ensureActive()
-                    val endByte = offset + chunkSize - 1L
                     var stopLoop = false
                     var chunkCompleted = false
                     var chunkRetryCount = 0
-                    var progressHops = 0
                     var lastChunkError: Throwable? = null
-                    val maxChunkRetries = 5
-                    val maxProgressHops = 48
 
                     while (!chunkCompleted && chunkRetryCount < maxChunkRetries) {
                         callerContext.ensureActive()
                         if (chunkRetryCount > 0) {
-                            delay(350L * chunkRetryCount)
+                            delay(250L * chunkRetryCount.coerceAtMost(4))
                             callerContext.ensureActive()
                         }
-                        val rangeReq = reqBuilder.build().newBuilder()
-                            .header("Range", "bytes=$offset-$endByte")
-                            .build()
+                        val endByte = if (knownTotal > 0L) {
+                            (offset + activeChunkSize - 1L).coerceAtMost(knownTotal - 1L)
+                        } else {
+                            offset + activeChunkSize - 1L
+                        }
+                        val requestedChunkLen = (endByte - offset + 1L).coerceAtLeast(1L)
+                        val useQueryRangeThisTry = !useUmpForRange && !queryRangeDisabled &&
+                            (preferQueryRange || chunkRetryCount % 2 == 1)
+                        val rangeMode = if (useQueryRangeThisTry) "query-range" else "header-range"
+                        val requestUrl = if (useQueryRangeThisTry) {
+                            buildGoogleVideoRangeUrl(url, offset, endByte)
+                        } else {
+                            url
+                        }
+                        val rangeReqBuilder = reqBuilder.build().newBuilder()
+                            .url(requestUrl)
+                            .header("Connection", "close")
+                        if (useQueryRangeThisTry) {
+                            rangeReqBuilder.removeHeader("Range")
+                        } else {
+                            rangeReqBuilder.header("Range", "bytes=$offset-$endByte")
+                        }
+                        val rangeReq = rangeReqBuilder.build()
 
                         var shouldRetryThisChunk = false
                         var hadForwardProgress = false
@@ -1222,8 +1272,15 @@ class BatchCacheManager(
                                         chunkCompleted = true
                                         return@use
                                     }
+                                    if (useQueryRangeThisTry && (resp.code == 400 || resp.code == 403 || resp.code == 404)) {
+                                        queryRangeDisabled = true
+                                        preferQueryRange = false
+                                        lastChunkError = IllegalStateException("Query-range HTTP ${resp.code}, falling back to header-range")
+                                        shouldRetryThisChunk = true
+                                        return@use
+                                    }
                                     val errBody = runCatching { resp.body?.string()?.take(240).orEmpty().trim() }.getOrDefault("")
-                                    val errMsg = "HTTP ${resp.code} ${resp.message} (ranged $offset-) for ${summarizeStreamUrlForLog(url)} " +
+                                    val errMsg = "HTTP ${resp.code} ${resp.message} ($rangeMode $offset-$endByte/$knownTotal) for ${summarizeStreamUrlForLog(url)} " +
                                         "(ct=${contentType.ifBlank { "none" }}, pot=${if (url.contains("pot=", true)) "yes" else "no"}, " +
                                         "cookie=${!effectiveCookie.isNullOrBlank()}${if (errBody.isNotBlank()) ", body=$errBody" else ""})"
                                     val transientHttp = resp.code == 429 || resp.code in 500..599 ||
@@ -1252,12 +1309,12 @@ class BatchCacheManager(
                                     knownTotal = rangeTotal
                                 }
                                 val body = resp.body ?: throw IllegalStateException("Empty ranged body for ${summarizeStreamUrlForLog(url)}.")
-                                if (knownTotal <= 0L && resp.code == 200 && body.contentLength() > 0L) {
+                                if (knownTotal <= 0L && resp.code == 200 && !useQueryRangeThisTry && body.contentLength() > 0L) {
                                     knownTotal = body.contentLength()
                                 }
 
                                 var chunkRawRead = 0L
-                                var skipRemaining = if (resp.code == 200 && offset > 0L) offset else 0L
+                                var skipRemaining = if (resp.code == 200 && !useQueryRangeThisTry && offset > 0L) offset else 0L
                                 PushbackInputStream(body.byteStream(), 512).use { pbInput ->
                                     if (offset == 0L) {
                                         val probe = ByteArray(512)
@@ -1269,7 +1326,7 @@ class BatchCacheManager(
                                         }
                                         val prefix = if (probeLen > 0) probe.copyOf(probeLen) else ByteArray(0)
                                         if (prefix.isEmpty()) {
-                                            throw IllegalStateException("Server returned 0 bytes on Range request for ${summarizeStreamUrlForLog(url)}.")
+                                            throw java.io.EOFException("Server returned 0 bytes on $rangeMode request for ${summarizeStreamUrlForLog(url)}.")
                                         }
                                         val asciiHead = String(prefix, 0, minOf(prefix.size, 128), Charsets.ISO_8859_1).trimStart().lowercase()
                                         if (asciiHead.startsWith("<!doctype") || asciiHead.startsWith("<html") || asciiHead.startsWith("{")) {
@@ -1317,8 +1374,9 @@ class BatchCacheManager(
                                 }
 
                                 offset += chunkRawRead
-                                val finishedFull200 = resp.code == 200 && (knownTotal <= 0L || offset >= knownTotal)
-                                if (finishedFull200 || (chunkRawRead <= 0L && resp.code != 200) || (knownTotal > 0L && offset >= knownTotal)) {
+                                val finishedFull200 = resp.code == 200 && !useQueryRangeThisTry && (knownTotal <= 0L || offset >= knownTotal)
+                                val queryRangeReachedEof = useQueryRangeThisTry && chunkRawRead < requestedChunkLen && knownTotal <= 0L
+                                if (finishedFull200 || queryRangeReachedEof || (chunkRawRead <= 0L && (resp.code != 200 || useQueryRangeThisTry)) || (knownTotal > 0L && offset >= knownTotal)) {
                                     stopLoop = true
                                 }
                                 chunkCompleted = true
@@ -1330,15 +1388,29 @@ class BatchCacheManager(
                             if (chunkBytesWrittenRaw > 0L) {
                                 offset += chunkBytesWrittenRaw
                             }
-                            lastChunkError = ioe
-                            if (!useUmpForRange && chunkBytesWrittenRaw >= 32L * 1024L && progressHops < maxProgressHops) {
+                            if (isGoogleVideo && !queryRangeDisabled) {
+                                preferQueryRange = !useQueryRangeThisTry
+                            }
+                            val detailedErr = java.io.IOException(
+                                "${ioe.message ?: ioe::class.java.simpleName} " +
+                                    "(offset=$offset/${if (knownTotal > 0L) knownTotal else "?"}, " +
+                                    "chunk=${activeChunkSize / 1024}KB, lastRead=${chunkBytesWrittenRaw}B, " +
+                                    "retries=${chunkRetryCount + 1}/$maxChunkRetries, hops=$progressHops/$maxProgressHops, mode=$rangeMode)",
+                                ioe
+                            )
+                            lastChunkError = detailedErr
+                            if (!useUmpForRange && chunkBytesWrittenRaw >= 4L * 1024L && progressHops < maxProgressHops) {
                                 hadForwardProgress = true
                                 progressHops++
+                                if (chunkBytesWrittenRaw < activeChunkSize / 2L) {
+                                    activeChunkSize = computeNextChunkSize(activeChunkSize, shrink = true)
+                                }
                                 shouldRetryThisChunk = true
                             } else {
+                                activeChunkSize = computeNextChunkSize(activeChunkSize, shrink = true)
                                 shouldRetryThisChunk = !useUmpForRange && chunkRetryCount + 1 < maxChunkRetries
                             }
-                            if (!shouldRetryThisChunk) throw ioe
+                            if (!shouldRetryThisChunk) throw detailedErr
                         }
                         if (shouldRetryThisChunk) {
                             if (hadForwardProgress) {
@@ -1349,7 +1421,7 @@ class BatchCacheManager(
                         }
                     }
                     if (!chunkCompleted) {
-                        throw (lastChunkError ?: IllegalStateException("Ranged download failed at offset $offset"))
+                        throw (lastChunkError ?: IllegalStateException("Ranged download failed at offset $offset/$knownTotal"))
                     }
                     if (stopLoop) break
                 }
@@ -1401,7 +1473,8 @@ class BatchCacheManager(
                 isAudioTrack = false,
                 clipId = clip.id,
                 progressStart = 0,
-                progressSpan = 45
+                progressSpan = 45,
+                allowCookieFallback = resolved.fromRegisteredCache
             )
             downloadTrackFile(
                 url = audioUrl,
@@ -1412,7 +1485,8 @@ class BatchCacheManager(
                 isAudioTrack = true,
                 clipId = clip.id,
                 progressStart = 45,
-                progressSpan = 35
+                progressSpan = 35,
+                allowCookieFallback = resolved.fromRegisteredCache
             )
 
             updateJob(clip.id) { it.copy(state = CacheJobState.CACHING, progressPercent = 82) }
@@ -1475,7 +1549,8 @@ class BatchCacheManager(
         streamUrl: String,
         userAgent: String?,
         cookieHeader: String?,
-        refererUrl: String? = null
+        refererUrl: String? = null,
+        allowCookieFallback: Boolean = true
     ) {
         val tempDir = File(appContext.cacheDir, "prog_dl_${clipId.hashCode()}_${System.nanoTime()}").apply { mkdirs() }
         try {
@@ -1489,7 +1564,8 @@ class BatchCacheManager(
                 isAudioTrack = streamUrl.contains("mime=audio", ignoreCase = true),
                 clipId = clipId,
                 progressStart = 0,
-                progressSpan = 100
+                progressSpan = 100,
+                allowCookieFallback = allowCookieFallback
             )
             val simpleCache = AppCache.getInstance(appContext)
             val cacheWriteSinkFactory = CacheDataSink.Factory()
@@ -1582,14 +1658,13 @@ class BatchCacheManager(
         } else {
             existing?.localVideoPath?.let(::File)
         }
-        if (!forceRedownload && isValidLocalMediaFile(existingFile, clip.durationSeconds, isAudioOnly)) {
-            val existingFileNonNull = existingFile!!
+        if (!forceRedownload && existingFile != null && isValidLocalMediaFile(existingFile, clip.durationSeconds, isAudioOnly)) {
             val label = existing?.savedLocationLabel?.takeIf { it.isNotBlank() }
-                ?: "App Offline Storage (${if (isAudioOnly) "offline_audio" else "offline_videos"}/${existingFileNonNull.name})"
+                ?: "App Offline Storage (${if (isAudioOnly) "offline_audio" else "offline_videos"}/${existingFile.name})"
             return ExportedStorageInfo(
-                path = existingFileNonNull.absolutePath,
+                path = existingFile.absolutePath,
                 savedLocationLabel = label,
-                fileSizeBytes = existingFileNonNull.length()
+                fileSizeBytes = existingFile.length()
             )
         } else if (existingFile != null && existingFile.exists()) {
             runCatching { existingFile.delete() }
@@ -1834,4 +1909,43 @@ internal fun parseContentRangeTotalBytes(header: String?): Long {
     return totalPart.toLongOrNull()?.takeIf { it > 0L } ?: -1L
 }
 
+internal fun parseClenFromUrl(url: String): Long {
+    val match = Regex("""[?&]clen=(\d+)""").find(url) ?: return -1L
+    return match.groupValues.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+}
+
+internal fun buildGoogleVideoRangeUrl(url: String, startOffset: Long, endByte: Long): String {
+    val stripped = YouTubeFeedService.stripUrlQueryParam(url, "range")
+    val safeStart = startOffset.coerceAtLeast(0L)
+    val safeEnd = endByte.coerceAtLeast(safeStart)
+    val hashIdx = stripped.indexOf('#')
+    val base = if (hashIdx >= 0) stripped.substring(0, hashIdx) else stripped
+    val fragment = if (hashIdx >= 0) stripped.substring(hashIdx) else ""
+    val sep = if (base.contains('?')) '&' else '?'
+    return "$base${sep}range=$safeStart-$safeEnd$fragment"
+}
+
+internal fun computeNextChunkSize(currentChunkSize: Long, shrink: Boolean): Long {
+    if (!shrink) return currentChunkSize.coerceIn(128L * 1024L, 2L * 1024L * 1024L)
+    return when {
+        currentChunkSize > 1024L * 1024L -> 1024L * 1024L
+        currentChunkSize > 512L * 1024L -> 512L * 1024L
+        currentChunkSize > 256L * 1024L -> 256L * 1024L
+        else -> 128L * 1024L
+    }
+}
+
+internal fun selectPreferredFailureMessage(
+    finalErrorMessage: String,
+    lastDownloadErrorMessage: String?,
+    lastDownloadSourceLabel: String?
+): String {
+    val cleanFinal = finalErrorMessage.trim()
+    val cleanDownload = lastDownloadErrorMessage?.trim()?.takeIf { it.isNotBlank() } ?: return cleanFinal
+    val isGenericExclusionBlock = cleanFinal.contains("No playable format available", ignoreCase = true) ||
+        cleanFinal.contains("Could not resolve a direct downloadable stream", ignoreCase = true)
+    if (!isGenericExclusionBlock) return cleanFinal
+    val srcSuffix = lastDownloadSourceLabel?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+    return "$cleanDownload$srcSuffix (all fallback streams also failed)"
+}
 

@@ -164,7 +164,14 @@ fun summarizeStreamUrlForLog(rawUrl: String?): String {
     }
 }
 
-fun formatDiagnosticReport(entry: CacheDownloadDiagnosticEntry): String = buildString {
+fun formatDiagnosticReport(
+    entry: CacheDownloadDiagnosticEntry,
+    environmentHeader: String? = null
+): String = buildString {
+    if (!environmentHeader.isNullOrBlank()) {
+        appendLine(environmentHeader.trim())
+        appendLine("---")
+    }
     appendLine("Clip: ${entry.title}")
     appendLine("Clip ID: ${entry.clipId}")
     val dt = formatDiagnosticDateTime(entry.timestampMs)
@@ -192,10 +199,16 @@ fun formatDiagnosticReport(entry: CacheDownloadDiagnosticEntry): String = buildS
     }
 }.trimEnd()
 
-fun formatAllDiagnosticsReport(entries: List<CacheDownloadDiagnosticEntry>): String {
+fun formatAllDiagnosticsReport(
+    entries: List<CacheDownloadDiagnosticEntry>,
+    environmentHeader: String? = null
+): String {
     if (entries.isEmpty()) return "No cache or download diagnostic events recorded."
     return buildString {
         appendLine("=== OfflineVideoTube Cache & Download Diagnostics ===")
+        if (!environmentHeader.isNullOrBlank()) {
+            appendLine(environmentHeader.trim())
+        }
         appendLine("Entries: ${entries.size}")
         val counts = buildDiagnosticSummaryCounts(entries)
         appendLine(
@@ -205,7 +218,7 @@ fun formatAllDiagnosticsReport(entries: List<CacheDownloadDiagnosticEntry>): Str
         entries.forEachIndexed { index, entry ->
             appendLine()
             appendLine("========== Entry ${index + 1}/${entries.size} ==========")
-            appendLine(formatDiagnosticReport(entry))
+            appendLine(formatDiagnosticReport(entry, environmentHeader = null))
         }
     }.trimEnd()
 }

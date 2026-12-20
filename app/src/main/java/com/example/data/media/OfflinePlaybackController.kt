@@ -219,6 +219,21 @@ class OfflinePlaybackController(
 
         override fun onPlayerError(error: PlaybackException) {
             positionJob?.cancel()
+            val currentItem = _state.value.currentItem
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.PLAYBACK,
+                title = currentItem?.title ?: "Offline playback error",
+                error = error,
+                contextDetails = buildString {
+                    append("Error code: ${error.errorCodeName} (${error.errorCode})")
+                    if (currentItem != null) {
+                        append("\nMedia ID: ${currentItem.id}")
+                        append("\nAudio-only: ${_state.value.isAudioOnlyMode}")
+                        append("\nLocal video exists: ${!currentItem.localVideoPath.isNullOrBlank()}")
+                        append("\nLocal audio exists: ${!currentItem.localAudioPath.isNullOrBlank()}")
+                    }
+                }
+            )
             _state.update { it.copy(isPlaying = false) }
             onPlaybackError(error.localizedMessage ?: "Offline playback failed for this media file.")
         }

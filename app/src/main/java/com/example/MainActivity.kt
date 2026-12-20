@@ -1,12 +1,15 @@
 package com.example
 
+import android.Manifest
 import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -99,6 +102,8 @@ import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.OrganizeMediaSheet
 import com.example.ui.components.PasteExternalUrlSheet
 import com.example.data.media.AppCache
+import com.example.data.media.AppErrorCategory
+import com.example.data.media.AppErrorLogger
 import com.example.data.media.CacheDownloadStage
 import com.example.data.media.StorageItemCategory
 import com.example.data.media.sanitizeMediaFileName
@@ -145,10 +150,16 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private val isInPipModeFlow = MutableStateFlow(false)
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Media3 gracefully handles granted or denied state */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppErrorLogger.init(applicationContext)
         enableEdgeToEdge()
         handleIncomingShareIntent(intent)
+        requestNotificationPermissionIfNeeded()
 
         setContent {
             val settings by viewModel.userSettings.collectAsStateWithLifecycle()
@@ -229,6 +240,17 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val alreadyGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!alreadyGranted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -280,9 +302,14 @@ fun OfflineYouTubeApp(
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
     val cacheDiagnostics by viewModel.cacheDownloadDiagnostics.collectAsStateWithLifecycle()
+    val appErrorLogs by viewModel.appErrorLogs.collectAsStateWithLifecycle()
     val failedDiagnosticCount = remember(cacheDiagnostics) {
         cacheDiagnostics.count { it.stage == CacheDownloadStage.FAILED }
     }
+    val nonDownloadErrorCount = remember(appErrorLogs) {
+        appErrorLogs.count { it.category != AppErrorCategory.DOWNLOAD }
+    }
+    val totalDiagnosticAlertCount = failedDiagnosticCount + nonDownloadErrorCount
 
     val allMediaMap = remember(allMedia) { allMedia.associateBy { it.id } }
     val cachedBadgeCount = remember(cachedClips) { cachedClips.size }
@@ -463,19 +490,19 @@ fun OfflineYouTubeApp(
                         ) {
                             BadgedBox(
                                 badge = {
-                                    if (failedDiagnosticCount > 0) {
+                                    if (totalDiagnosticAlertCount > 0) {
                                         Badge(containerColor = MaterialTheme.colorScheme.error) {
-                                            Text("$failedDiagnosticCount")
+                                            Text("$totalDiagnosticAlertCount")
                                         }
-                                    } else if (cacheDiagnostics.isNotEmpty()) {
+                                    } else if (cacheDiagnostics.isNotEmpty() || appErrorLogs.isNotEmpty()) {
                                         Badge(containerColor = MaterialTheme.colorScheme.primary)
                                     }
                                 }
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Info,
-                                    contentDescription = "Cache & download status info",
-                                    tint = if (failedDiagnosticCount > 0) {
+                                    contentDescription = "Cache, download & error diagnostics",
+                                    tint = if (totalDiagnosticAlertCount > 0) {
                                         MaterialTheme.colorScheme.error
                                     } else {
                                         MaterialTheme.colorScheme.onSurface
@@ -1340,8 +1367,14 @@ fun OfflineYouTubeApp(
     }
 
     if (showCacheDiagnosticsDialog) {
+        val diagContext = LocalContext.current
+        val environmentHeader = remember(showCacheDiagnosticsDialog, diagContext) {
+            AppErrorLogger.buildEnvironmentHeader(diagContext)
+        }
         CacheDownloadDiagnosticsDialog(
             entries = cacheDiagnostics,
+            appErrors = appErrorLogs,
+            environmentHeader = environmentHeader,
             focusedClipId = focusedDiagnosticClipId,
             onRepeatDownload = { clipId ->
                 viewModel.repeatDownloadById(clipId)
@@ -1350,6 +1383,7 @@ fun OfflineYouTubeApp(
                 viewModel.saveFromCacheById(clipId)
             },
             onClearLog = viewModel::clearCacheDiagnostics,
+            onClearAppErrors = viewModel::clearAppErrorLogs,
             onDismiss = { showCacheDiagnosticsDialog = false }
         )
     }

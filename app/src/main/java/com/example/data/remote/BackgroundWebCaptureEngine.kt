@@ -124,7 +124,8 @@ object BackgroundWebCaptureEngine {
         val id: Long,
         val clipId: String,
         val videoId: String,
-        val targetUrl: String
+        val targetUrl: String,
+        val skipJsonOnlyEarlyFinish: Boolean = false
     ) {
         val trace: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val completion = CompletableDeferred<Boolean>()
@@ -204,7 +205,7 @@ object BackgroundWebCaptureEngine {
                     cacheMode = WebSettings.LOAD_DEFAULT
                     userAgentString = YouTubeFeedService.MOBILE_USER_AGENT
                     setSupportMultipleWindows(false)
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 }
 
                 webChromeClient = object : WebChromeClient() {
@@ -487,7 +488,8 @@ object BackgroundWebCaptureEngine {
         context: Context,
         clipId: String,
         videoId: String,
-        timeoutMs: Long = 24_000L
+        timeoutMs: Long = 24_000L,
+        skipJsonOnlyEarlyFinish: Boolean = false
     ): CaptureOutcome = captureMutex.withLock {
         val appCtx = context.applicationContext
         appContextRef.set(appCtx)
@@ -509,7 +511,8 @@ object BackgroundWebCaptureEngine {
             id = sessionSeq.incrementAndGet(),
             clipId = clipId,
             videoId = videoId,
-            targetUrl = firstTarget.first
+            targetUrl = firstTarget.first,
+            skipJsonOnlyEarlyFinish = skipJsonOnlyEarlyFinish
         )
         activeSession = session
 
@@ -683,7 +686,8 @@ object BackgroundWebCaptureEngine {
             }
             return
         }
-        if (session.hasUsablePlayerJson.get() &&
+        if (!session.skipJsonOnlyEarlyFinish &&
+            session.hasUsablePlayerJson.get() &&
             session.jsonOnlyFinishScheduled.compareAndSet(false, true)
         ) {
             val r = Runnable {

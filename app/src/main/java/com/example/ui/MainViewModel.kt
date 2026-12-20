@@ -17,6 +17,9 @@ import com.example.data.local.extractCanonicalYouTubeId
 import com.example.data.local.hasValidLocalMedia
 import com.example.data.local.normalizeLooseSongTitleKey
 import com.example.data.media.AppCache
+import com.example.data.media.AppErrorCategory
+import com.example.data.media.AppErrorLogEntry
+import com.example.data.media.AppErrorLogger
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
 import com.example.data.media.BatchCacheManager
@@ -425,8 +428,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         merged.values.toList()
     }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val appErrorLogs: StateFlow<List<AppErrorLogEntry>> = AppErrorLogger.entries
+
     fun clearCacheDiagnostics() {
         batchCacheManager.clearDiagnostics()
+    }
+
+    fun clearAppErrorLogs() {
+        AppErrorLogger.clear()
     }
 
     val storageUsageBreakdown: StateFlow<StorageUsageBreakdown> = combine(
@@ -3427,6 +3436,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess {
                 _snackbarEvents.tryEmit("Saved full backup (settings, clip URLs & playlists) to file")
             }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.BACKUP,
+                    title = "Backup export failed",
+                    error = err,
+                    contextDetails = "Target URI: $uri"
+                )
                 _snackbarEvents.tryEmit("Failed to save backup file: ${err.localizedMessage}")
             }
         }
@@ -3438,6 +3453,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
                     input.bufferedReader(Charsets.UTF_8).readText()
                 }
+            }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.BACKUP,
+                    title = "Backup file read failed",
+                    error = err,
+                    contextDetails = "Source URI: $uri"
+                )
             }.getOrNull()
             if (content.isNullOrBlank()) {
                 _snackbarEvents.tryEmit("Selected backup file is empty or unreadable")
@@ -3445,6 +3467,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val ok = importAppSettingsJson(content, emitSuccessSnackbar = true)
             if (!ok) {
+                AppErrorLogger.recordMessage(
+                    category = AppErrorCategory.BACKUP,
+                    title = "Invalid backup format",
+                    message = "Backup JSON could not be parsed",
+                    contextDetails = "Source URI: $uri\nLength: ${content.length} chars"
+                )
                 _snackbarEvents.tryEmit("Invalid backup file format")
             }
         }
@@ -3665,6 +3693,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.BACKUP,
+                    title = "Backup restore failed",
+                    error = err
+                )
                 _snackbarEvents.tryEmit("Backup restore failed: ${err.localizedMessage ?: "invalid backup"}")
             }
         }

@@ -178,6 +178,14 @@ object MediaMuxerHelper {
                 outputExtension = targetExt
             )
         } catch (t: Throwable) {
+            if (t !is kotlinx.coroutines.CancellationException) {
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.MUXING,
+                    title = outputMp4File.nameWithoutExtension.ifBlank { "Adaptive muxing error" },
+                    error = t,
+                    contextDetails = "Video: ${videoFile.name} (${videoFile.length()}B)\nAudio: ${audioFile.name} (${audioFile.length()}B)"
+                )
+            }
             runCatching { outputMp4File.delete() }
             runCatching { outputWebmFile.delete() }
             throw t

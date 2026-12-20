@@ -135,7 +135,7 @@ dependencies {
   // implementation(libs.androidx.media3.effect)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.session)
-  implementation(libs.androidx.work.runtime.ktx)
+  // implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.jump3r)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

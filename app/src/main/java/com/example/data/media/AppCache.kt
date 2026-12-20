@@ -595,9 +595,11 @@ object AppCache {
                 }
             }
             val databaseProvider = StandaloneDatabaseProvider(appContext)
-            simpleCache = SimpleCache(cacheDir, notifyingEvictor, databaseProvider)
+            val created = SimpleCache(cacheDir, notifyingEvictor, databaseProvider)
+            simpleCache = created
+            return created
         }
-        return simpleCache!!
+        return simpleCache ?: error("SimpleCache initialization returned null")
     }
 
     fun notifyCacheChanged() {
@@ -1459,8 +1461,9 @@ object AppCache {
             .filter { it.isCached && it.length > 0L }
             .sortedBy { it.position }
         val firstSpan = spans.firstOrNull { it.position == 0L }
-        if (firstSpan?.file != null && firstSpan.file!!.exists()) {
-            firstSpan.file!!.inputStream().use { fis ->
+        val spanFile = firstSpan?.file
+        if (spanFile != null && spanFile.exists()) {
+            spanFile.inputStream().use { fis ->
                 val buf = ByteArray(maxBytes)
                 val read = fis.read(buf)
                 return@runCatching if (read > 0) buf.copyOf(read) else ByteArray(0)

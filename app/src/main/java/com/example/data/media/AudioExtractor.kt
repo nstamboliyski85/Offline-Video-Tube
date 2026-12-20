@@ -323,6 +323,12 @@ class AudioExtractor(private val context: Context) {
             if (tempFile.exists()) tempFile.delete()
             if (outputFile.exists()) outputFile.delete()
             if (e is kotlinx.coroutines.CancellationException) throw e
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.AUDIO_EXPORT,
+                title = title?.takeIf { it.isNotBlank() } ?: outputFile.nameWithoutExtension,
+                error = e,
+                contextDetails = "Source: ${inputFile.absolutePath}\nOutput: ${outputFile.absolutePath}\nBitrate: ${bitrateKbps}kbps"
+            )
             AudioExtractionResult.Failure(e.localizedMessage ?: "MP3 extraction failed")
         } finally {
             runCatching { encoder?.close() }

@@ -285,6 +285,15 @@ object MediaExportHelper {
                 resolver.update(itemUri, values, null, null)
             }
             itemUri
+        }.onFailure { err ->
+            if (err !is kotlinx.coroutines.CancellationException) {
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.AUDIO_EXPORT,
+                    title = displayTitle.ifBlank { "Audio export error" },
+                    error = err,
+                    contextDetails = "Source: $sourceAudioPath"
+                )
+            }
         }
     }
 

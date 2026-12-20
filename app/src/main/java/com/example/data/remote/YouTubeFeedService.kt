@@ -967,7 +967,7 @@ class YouTubeFeedService {
                             "client",
                             JSONObject().apply {
                                 put("clientName", "WEB")
-                                put("clientVersion", "2.20241120.01.00")
+                                put("clientVersion", WEB_CLIENT_VERSION)
                                 put("hl", "en")
                                 put("gl", "US")
                             }
@@ -1014,7 +1014,7 @@ class YouTubeFeedService {
                             "client",
                             JSONObject().apply {
                                 put("clientName", "WEB")
-                                put("clientVersion", "2.20241120.01.00")
+                                put("clientVersion", WEB_CLIENT_VERSION)
                                 put("hl", "en")
                                 put("gl", "US")
                             }
@@ -1126,7 +1126,7 @@ class YouTubeFeedService {
                             "client",
                             JSONObject().apply {
                                 put("clientName", "WEB")
-                                put("clientVersion", "2.20241120.01.00")
+                                put("clientVersion", WEB_CLIENT_VERSION)
                                 put("hl", "en")
                                 put("gl", "US")
                             }
@@ -1171,7 +1171,7 @@ class YouTubeFeedService {
                             "client",
                             JSONObject().apply {
                                 put("clientName", "WEB")
-                                put("clientVersion", "2.20241120.01.00")
+                                put("clientVersion", WEB_CLIENT_VERSION)
                                 put("hl", "en")
                                 put("gl", "US")
                             }
@@ -1851,7 +1851,7 @@ class YouTubeFeedService {
         val webClients = listOf(
             InnerTubeClientConfig(
                 clientName = "WEB",
-                clientVersion = "2.20260708.00.00",
+                clientVersion = WEB_CLIENT_VERSION,
                 youtubeClientId = "1",
                 userAgent = DESKTOP_USER_AGENT,
                 origin = "https://www.youtube.com",
@@ -1859,7 +1859,7 @@ class YouTubeFeedService {
             ),
             InnerTubeClientConfig(
                 clientName = "WEB",
-                clientVersion = "2.20260708.00.00",
+                clientVersion = WEB_CLIENT_VERSION,
                 youtubeClientId = "1",
                 userAgent = MAC_SAFARI_USER_AGENT,
                 origin = "https://www.youtube.com",
@@ -4549,6 +4549,7 @@ class YouTubeFeedService {
     }
 
     companion object {
+        private const val WEB_CLIENT_VERSION = "2.20260708.00.00"
         internal const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         internal const val DESKTOP_USER_AGENT =

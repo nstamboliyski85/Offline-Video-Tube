@@ -2461,4 +2461,142 @@ class ExampleUnitTest {
         assertTrue(targets[1].first.startsWith("https://www.youtube.com/watch?v=cNQclF9oHbw"))
         assertTrue(targets[1].second.contains("Windows NT"))
     }
+
+    @Test
+    fun queryRangeAndChunkRecoveryHelpers_workAsExpected() {
+        assertEquals(
+            21_543_210L,
+            com.example.data.media.parseClenFromUrl("https://rr4.googlevideo.com/videoplayback?itag=18&clen=21543210&mime=video%2Fmp4")
+        )
+        assertEquals(
+            -1L,
+            com.example.data.media.parseClenFromUrl("https://rr4.googlevideo.com/videoplayback?itag=18")
+        )
+
+        val rawUrl = "https://rr4.googlevideo.com/videoplayback?itag=18&range=0-1023&mime=video%2Fmp4#frag"
+        assertEquals(
+            "https://rr4.googlevideo.com/videoplayback?itag=18&mime=video%2Fmp4&range=2097152-3145727#frag",
+            com.example.data.media.buildGoogleVideoRangeUrl(rawUrl, 2_097_152L, 3_145_727L)
+        )
+
+        val twoMb = 2L * 1024L * 1024L
+        val oneMb = 1024L * 1024L
+        val halfMb = 512L * 1024L
+        val quarterMb = 256L * 1024L
+        val eighthMb = 128L * 1024L
+        assertEquals(oneMb, com.example.data.media.computeNextChunkSize(twoMb, shrink = true))
+        assertEquals(halfMb, com.example.data.media.computeNextChunkSize(oneMb, shrink = true))
+        assertEquals(quarterMb, com.example.data.media.computeNextChunkSize(halfMb, shrink = true))
+        assertEquals(eighthMb, com.example.data.media.computeNextChunkSize(quarterMb, shrink = true))
+        assertEquals(eighthMb, com.example.data.media.computeNextChunkSize(eighthMb, shrink = true))
+        assertEquals(twoMb, com.example.data.media.computeNextChunkSize(twoMb, shrink = false))
+    }
+
+    @Test
+    fun selectPreferredFailureMessage_preservesDownloadErrorsOverExclusionBlocks() {
+        assertEquals(
+            "unexpected end of stream [InnerTube (TVHTML5)] (all fallback streams also failed)",
+            com.example.data.media.selectPreferredFailureMessage(
+                finalErrorMessage = "Direct stream blocked (No playable format available for this stream.).",
+                lastDownloadErrorMessage = "unexpected end of stream",
+                lastDownloadSourceLabel = "InnerTube (TVHTML5)"
+            )
+        )
+        assertEquals(
+            "HTTP 403 Forbidden",
+            com.example.data.media.selectPreferredFailureMessage(
+                finalErrorMessage = "HTTP 403 Forbidden",
+                lastDownloadErrorMessage = "unexpected end of stream",
+                lastDownloadSourceLabel = "InnerTube (MWEB)"
+            )
+        )
+        assertEquals(
+            "Direct stream blocked (No playable format available for this stream.).",
+            com.example.data.media.selectPreferredFailureMessage(
+                finalErrorMessage = "Direct stream blocked (No playable format available for this stream.).",
+                lastDownloadErrorMessage = null,
+                lastDownloadSourceLabel = null
+            )
+        )
+    }
+
+    @Test
+    fun appErrorLogger_ringBufferTruncationSerializationAndFormatting_workAsExpected() {
+        val longTrace = "at com.example.Foo.bar(Foo.kt:1)\n".repeat(400)
+        val truncated = com.example.data.media.truncateStackTrace(longTrace, maxChars = 500)
+        assertTrue(truncated.length <= 500)
+        assertTrue(truncated.contains("[truncated"))
+
+        var list = emptyList<com.example.data.media.AppErrorLogEntry>()
+        for (i in 1..60) {
+            list = com.example.data.media.appendErrorLogEntry(
+                existing = list,
+                entry = com.example.data.media.AppErrorLogEntry(
+                    id = "err_$i",
+                    category = if (i == 60) {
+                        com.example.data.media.AppErrorCategory.CRASH
+                    } else {
+                        com.example.data.media.AppErrorCategory.PLAYBACK
+                    },
+                    title = "Error $i",
+                    message = "Boom $i",
+                    stackTrace = longTrace,
+                    contextDetails = "ctx_$i",
+                    timestampMs = 1_700_000_000_000L + i * 1000L
+                ),
+                maxEntries = 50,
+                maxStackChars = 600
+            )
+        }
+        assertEquals(50, list.size)
+        assertEquals("err_60", list.first().id)
+        assertEquals("err_11", list.last().id)
+        assertTrue(list.first().stackTrace.length <= 600)
+
+        // Updating an entry with the same dedupe ID moves it to the top without increasing size
+        val updated = com.example.data.media.appendErrorLogEntry(
+            existing = list,
+            entry = list.last().copy(message = "Updated Boom"),
+            maxEntries = 50,
+            maxStackChars = 600
+        )
+        assertEquals(50, updated.size)
+        assertEquals("err_11", updated.first().id)
+        assertEquals("Updated Boom", updated.first().message)
+
+        // JSON round-trip
+        val encoded = com.example.data.media.encodeErrorLogEntries(updated.take(3))
+        val decoded = com.example.data.media.decodeErrorLogEntries(encoded)
+        assertEquals(updated.take(3), decoded)
+        assertTrue(com.example.data.media.decodeErrorLogEntries("{corrupt").isEmpty())
+
+        // Report formatting includes environment header, category, stack trace, and combined entries
+        val env = "App: OfflineVideoTube 1.1 (2) | Device: Pixel | Android 15 (API 35) | Network: Wi-Fi"
+        val singleReport = com.example.data.media.formatAppErrorEntryReport(list.first(), env)
+        assertTrue(singleReport.contains(env))
+        assertTrue(singleReport.contains("Category: Crash"))
+        assertTrue(singleReport.contains("Boom 60"))
+        assertTrue(singleReport.contains("--- Stack Trace ---"))
+
+        val dlEntry = com.example.data.media.CacheDownloadDiagnosticEntry(
+            clipId = "yt_abc",
+            title = "Test Clip",
+            stage = com.example.data.media.CacheDownloadStage.FAILED,
+            statusHeadline = "Failed",
+            errorMessage = "Network reset"
+        )
+        val dlReport = com.example.data.media.formatAllDiagnosticsReport(listOf(dlEntry), env)
+        assertTrue(dlReport.contains(env))
+        assertTrue(dlReport.contains("Test Clip"))
+
+        val combined = com.example.data.media.formatCombinedDiagnosticsReport(
+            downloadEntries = listOf(dlEntry),
+            appErrors = listOf(list.first()),
+            environmentHeader = env
+        )
+        assertTrue(combined.contains(env))
+        assertTrue(combined.contains("OfflineVideoTube App Error & Crash Log"))
+        assertTrue(combined.contains("OfflineVideoTube Cache & Download Diagnostics"))
+        assertTrue(combined.contains("Crashes: 1"))
+    }
 }
