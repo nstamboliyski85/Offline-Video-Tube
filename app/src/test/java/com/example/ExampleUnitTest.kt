@@ -3378,4 +3378,105 @@ class ExampleUnitTest {
         assertEquals(337L, clip.durationSeconds)
         assertEquals("https://music.youtube.com/watch?v=xyz987ABC12", clip.sourceUrl)
     }
+
+    @Test
+    fun permanentBackupFileName_roundTripsEmbeddedMediaId() {
+        val videoName = com.example.data.media.buildPermanentBackupFileName(
+            title = "Midnight: City / Live?",
+            mediaId = "yt_abc123DEF45",
+            extension = "mp4"
+        )
+        assertEquals("Midnight City Live__yt_abc123DEF45.mp4", videoName)
+        assertEquals("yt_abc123DEF45", com.example.data.media.extractEmbeddedBackupId(videoName))
+
+        val audioName = com.example.data.media.buildPermanentBackupFileName(
+            title = "Acoustic Track",
+            mediaId = "cut_9876",
+            extension = ".MP3"
+        )
+        assertEquals("Acoustic Track__cut_9876.mp3", audioName)
+        assertEquals("cut_9876", com.example.data.media.extractEmbeddedBackupId(audioName))
+    }
+
+    @Test
+    fun findBestDiscoveredMatchForBackupClip_prefersExactFileNameThenEmbeddedId() {
+        val hint = com.example.data.local.BackupPermanentMediaHint(
+            mediaId = "yt_abc123DEF45",
+            title = "Midnight City",
+            youtubeVideoId = "abc123DEF45",
+            videoFileName = "Midnight City__yt_abc123DEF45.mp4"
+        )
+        val fuzzyMatch = com.example.data.media.DiscoveredOfflineMedia(
+            displayName = "Midnight City.mp4",
+            extension = "mp4",
+            isAudio = false,
+            sizeBytes = 1000L,
+            locationLabel = "Movies/OfflineVideoTube/Midnight City.mp4"
+        )
+        val exactMatch = com.example.data.media.DiscoveredOfflineMedia(
+            displayName = "Midnight City__yt_abc123DEF45.mp4",
+            extension = "mp4",
+            isAudio = false,
+            sizeBytes = 2500L,
+            locationLabel = "Movies/OfflineVideoTube/Midnight City__yt_abc123DEF45.mp4"
+        )
+        val audioWrongType = com.example.data.media.DiscoveredOfflineMedia(
+            displayName = "Midnight City__yt_abc123DEF45.mp3",
+            extension = "mp3",
+            isAudio = true,
+            sizeBytes = 900L,
+            locationLabel = "Music/OfflineVideoTube/Midnight City__yt_abc123DEF45.mp3"
+        )
+
+        val matched = com.example.data.local.findBestDiscoveredMatchForBackupClip(
+            hint = hint,
+            discovered = listOf(fuzzyMatch, audioWrongType, exactMatch),
+            isAudio = false
+        )
+        assertEquals("Midnight City__yt_abc123DEF45.mp4", matched?.displayName)
+
+        // When exact filename differs, embedded ID still wins over plain fuzzy title
+        val renamedExactId = exactMatch.copy(displayName = "Renamed Track__yt_abc123DEF45.mp4")
+        val idMatched = com.example.data.local.findBestDiscoveredMatchForBackupClip(
+            hint = hint.copy(videoFileName = "MissingName.mp4"),
+            discovered = listOf(fuzzyMatch, renamedExactId),
+            isAudio = false
+        )
+        assertEquals("Renamed Track__yt_abc123DEF45.mp4", idMatched?.displayName)
+    }
+
+    @Test
+    fun mediaClipBackup_preservesPermanentDownloadMetadataAndSupportsOldBackups() {
+        val codec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val rich = com.example.ui.MediaClipBackup(
+            id = "yt_abc123DEF45",
+            title = "Midnight City",
+            sourceUrl = "https://www.youtube.com/watch?v=abc123DEF45",
+            youtubeVideoId = "abc123DEF45",
+            wasPreviouslyDownloaded = true,
+            downloadStatus = "COMPLETED",
+            downloadType = "VIDEO_AND_AUDIO",
+            audioExtractionStatus = "COMPLETED",
+            downloadedBytes = 12_345_678L,
+            totalBytes = 12_345_678L,
+            permanentVideoFileName = "Midnight City__yt_abc123DEF45.mp4",
+            permanentAudioFileName = "Midnight City__yt_abc123DEF45.mp3",
+            savedLocationLabel = "Movies/OfflineVideoTube/Midnight City__yt_abc123DEF45.mp4"
+        )
+        val decoded = codec.decodeFromString<com.example.ui.MediaClipBackup>(
+            codec.encodeToString(com.example.ui.MediaClipBackup.serializer(), rich)
+        )
+        assertTrue(decoded.wasPreviouslyDownloaded)
+        assertEquals("COMPLETED", decoded.downloadStatus)
+        assertEquals("Midnight City__yt_abc123DEF45.mp4", decoded.permanentVideoFileName)
+        assertEquals("Midnight City__yt_abc123DEF45.mp3", decoded.permanentAudioFileName)
+        assertEquals(12_345_678L, decoded.downloadedBytes)
+
+        // Legacy backup JSON without new permanent fields must still decode cleanly
+        val legacyJson = """{"id":"yt_old12345678","title":"Legacy Clip"}"""
+        val legacyDecoded = codec.decodeFromString<com.example.ui.MediaClipBackup>(legacyJson)
+        assertFalse(legacyDecoded.wasPreviouslyDownloaded)
+        assertEquals("NONE", legacyDecoded.downloadStatus)
+        assertEquals(null, legacyDecoded.permanentVideoFileName)
+    }
 }

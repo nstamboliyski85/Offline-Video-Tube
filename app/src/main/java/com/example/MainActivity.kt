@@ -332,6 +332,9 @@ fun OfflineYouTubeApp(
     val mp3CutterState by viewModel.mp3CutterState.collectAsStateWithLifecycle()
     val offlineSuggestionsState by viewModel.offlineSuggestionsState.collectAsStateWithLifecycle()
     val isScanningFolders by viewModel.isScanningDeviceFolders.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
+    val backupStatusText by viewModel.backupStatusText.collectAsStateWithLifecycle()
+    val previouslyDownloadedBackupIds by viewModel.previouslyDownloadedBackupIds.collectAsStateWithLifecycle()
     val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
@@ -421,6 +424,12 @@ fun OfflineYouTubeApp(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         uri?.let(viewModel::saveAppSettingsBackupToUri)
+    }
+
+    val exportBackupFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        uri?.let(viewModel::saveFullBackupWithMediaToFolder)
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -877,6 +886,7 @@ fun OfflineYouTubeApp(
                                     ytMusicProposals = ytMusicProposals,
                                     onFindYtMusicForClip = viewModel::proposeAndSearchYouTubeMusic,
                                     onCacheYtMusicProposal = viewModel::cacheProposedYouTubeMusicTrack,
+                                    previouslyDownloadedIds = previouslyDownloadedBackupIds,
                                     watchState = watchState,
                                     allMediaMap = allMediaMap,
                                     watchedClips = watchedClips,
@@ -1373,9 +1383,14 @@ fun OfflineYouTubeApp(
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
                 exportBackupLauncher.launch("OfflineVideoTube_Backup_$stamp.json")
             },
+            onExportBackupFolder = {
+                exportBackupFolderLauncher.launch(null)
+            },
             onImportBackupFromFile = {
                 importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
             },
+            isBackupBusy = isBackupBusy,
+            backupStatusText = backupStatusText,
             onMaxCacheSizeGbSelect = viewModel::setMaxCacheSizeGb,
             onCacheAutoCleanupDaysSelect = viewModel::setCacheAutoCleanupDays,
             onRemoveFromCacheAfterDownloadChange = viewModel::setRemoveFromCacheAfterDownload,
@@ -1435,28 +1450,52 @@ fun OfflineYouTubeApp(
     }
 
     if (pendingRestoredClips.isNotEmpty()) {
+        val previouslyDownloadedCount = pendingRestoredClips.count { it.id in previouslyDownloadedBackupIds }
         AlertDialog(
             onDismissRequest = viewModel::dismissPendingRestoredClips,
-            title = { Text("Re-download Restored Clips?") },
+            title = { Text("Load Permanent Files or Re-download?") },
             text = {
                 Text(
-                    "${pendingRestoredClips.size} restored clip${if (pendingRestoredClips.size == 1) "" else "s"} from your backup don't have local offline files on this device yet. Download them from cache now or keep links only?"
+                    buildString {
+                        append("${pendingRestoredClips.size} restored clip${if (pendingRestoredClips.size == 1) "" else "s"} from your backup don't have linked offline files yet")
+                        if (previouslyDownloadedCount > 0) {
+                            append(" ($previouslyDownloadedCount marked as previously downloaded)")
+                        }
+                        append(". Choose your permanent OfflineVideoTube or backup folder to load them without re-downloading, or download them again.")
+                    }
                 )
             },
             confirmButton = {
-                Button(
-                    onClick = viewModel::confirmDownloadPendingRestoredClips,
-                    modifier = Modifier.testTag("confirm_redownload_restored_button")
-                ) {
-                    Text("Download (${pendingRestoredClips.size})")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(
-                    onClick = viewModel::dismissPendingRestoredClips,
-                    modifier = Modifier.testTag("keep_links_only_restored_button")
-                ) {
-                    Text("Keep Links Only")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { pickScanFolderLauncher.launch(null) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("load_permanent_folder_restored_button")
+                    ) {
+                        Text("Load From Permanent Folder")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = viewModel::dismissPendingRestoredClips,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("keep_links_only_restored_button")
+                        ) {
+                            Text("Keep Links", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::confirmDownloadPendingRestoredClips,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("confirm_redownload_restored_button")
+                        ) {
+                            Text("Download (${pendingRestoredClips.size})", maxLines = 1)
+                        }
+                    }
                 }
             }
         )

@@ -531,6 +531,11 @@ class MediaRepository(
                     localVideoPath = resolvedVideoPath,
                     localAudioPath = resolvedAudioPath,
                     downloadStatus = if (resolvedVideoPath != null || resolvedAudioPath != null) DownloadStatus.COMPLETED else existing.downloadStatus,
+                    downloadProgress = if (resolvedVideoPath != null || resolvedAudioPath != null) 100 else existing.downloadProgress,
+                    downloadedBytes = maxOf(existing.downloadedBytes, clip.downloadedBytes),
+                    totalBytes = maxOf(existing.totalBytes, clip.totalBytes),
+                    audioExtractionStatus = if (resolvedAudioPath != null) ExtractionStatus.COMPLETED else existing.audioExtractionStatus,
+                    audioExtractionProgress = if (resolvedAudioPath != null) 100 else existing.audioExtractionProgress,
                     savedLocationLabel = clip.savedLocationLabel?.takeIf { it.isNotBlank() } ?: existing.savedLocationLabel
                 )
                 dao.upsertMedia(merged)
@@ -817,6 +822,122 @@ class MediaRepository(
 
         reconcileAllRestoredContainerLinks()
         relinkedCount to importedCount
+    }
+
+    suspend fun updateMediaSavedLocationLabel(mediaId: String, label: String) = withContext(Dispatchers.IO) {
+        val existing = dao.getMediaById(mediaId) ?: return@withContext
+        if (existing.savedLocationLabel != label && label.isNotBlank()) {
+            dao.upsertMedia(existing.copy(savedLocationLabel = label))
+        }
+    }
+
+    suspend fun relinkBackupClipsFromPermanentStorage(
+        hints: List<BackupPermanentMediaHint>,
+        discovered: List<DiscoveredOfflineMedia>
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        if (discovered.isEmpty()) return@withContext 0 to 0
+
+        fun discoveredKey(item: DiscoveredOfflineMedia): String =
+            item.localFilePath?.let { "file:$it" }
+                ?: item.contentUri?.let { "uri:$it" }
+                ?: "name:${item.displayName}:${item.sizeBytes}"
+
+        val usedKeys = mutableSetOf<String>()
+        var exactRelinked = 0
+
+        suspend fun materializeDiscovered(item: DiscoveredOfflineMedia, targetId: String): File? {
+            val directLocal = item.localFilePath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+            if (directLocal != null) return directLocal
+            val uri = item.contentUri ?: return null
+            val subDirName = when {
+                item.isAudio && item.locationLabel.contains("mp3Cut", ignoreCase = true) -> "offline_audio/mp3Cut"
+                item.isAudio -> "offline_audio"
+                else -> "offline_videos"
+            }
+            val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
+            val baseTitle = item.displayName.substringBeforeLast('.').ifBlank { targetId }
+            val outFile = resolveUniqueLocalFile(targetDir, baseTitle, item.extension, targetId)
+            val copied = MediaExportHelper.copyContentUriToAppStorage(context, uri, outFile)
+            return if (copied && outFile.exists() && outFile.length() > 0L) outFile else null
+        }
+
+        for (hint in hints) {
+            val current = dao.getMediaById(hint.mediaId) ?: continue
+            var updated = current
+            var changed = false
+
+            val needsVideo = updated.localVideoPath.isNullOrBlank() || !File(updated.localVideoPath!!).let { it.exists() && it.length() > 0L }
+            if (needsVideo) {
+                val available = discovered.filter { discoveredKey(it) !in usedKeys }
+                val matchedVideo = findBestDiscoveredMatchForBackupClip(hint, available, isAudio = false)
+                if (matchedVideo != null) {
+                    val file = materializeDiscovered(matchedVideo, updated.id)
+                    if (file != null) {
+                        val restoredLabel = "${matchedVideo.locationLabel} • Restored"
+                        updated = updated.copy(
+                            localVideoPath = file.absolutePath,
+                            downloadStatus = DownloadStatus.COMPLETED,
+                            downloadType = if (!updated.localAudioPath.isNullOrBlank()) {
+                                DownloadMediaType.VIDEO_AND_AUDIO
+                            } else {
+                                DownloadMediaType.VIDEO
+                            },
+                            downloadProgress = 100,
+                            downloadedBytes = maxOf(updated.downloadedBytes, file.length()),
+                            totalBytes = maxOf(updated.totalBytes, file.length()),
+                            savedLocationLabel = restoredLabel
+                        )
+                        usedKeys.add(discoveredKey(matchedVideo))
+                        changed = true
+                    }
+                }
+            }
+
+            val needsAudio = updated.localAudioPath.isNullOrBlank() || !File(updated.localAudioPath!!).let { it.exists() && it.length() > 0L }
+            if (needsAudio) {
+                val available = discovered.filter { discoveredKey(it) !in usedKeys }
+                val matchedAudio = findBestDiscoveredMatchForBackupClip(hint, available, isAudio = true)
+                if (matchedAudio != null) {
+                    val file = materializeDiscovered(matchedAudio, updated.id)
+                    if (file != null) {
+                        val audioLabel = "${matchedAudio.locationLabel} • Restored"
+                        val combinedLabel = when {
+                            updated.savedLocationLabel.isNullOrBlank() -> audioLabel
+                            updated.savedLocationLabel!!.contains(matchedAudio.displayName) -> updated.savedLocationLabel
+                            updated.savedLocationLabel!!.startsWith("Previously downloaded", ignoreCase = true) -> audioLabel
+                            else -> "${updated.savedLocationLabel} • $audioLabel"
+                        }
+                        updated = updated.copy(
+                            localAudioPath = file.absolutePath,
+                            downloadStatus = DownloadStatus.COMPLETED,
+                            downloadType = if (!updated.localVideoPath.isNullOrBlank()) {
+                                DownloadMediaType.VIDEO_AND_AUDIO
+                            } else {
+                                DownloadMediaType.AUDIO_ONLY
+                            },
+                            downloadProgress = 100,
+                            downloadedBytes = maxOf(updated.downloadedBytes, file.length()),
+                            totalBytes = maxOf(updated.totalBytes, file.length()),
+                            audioExtractionStatus = ExtractionStatus.COMPLETED,
+                            audioExtractionProgress = 100,
+                            savedLocationLabel = combinedLabel
+                        )
+                        usedKeys.add(discoveredKey(matchedAudio))
+                        changed = true
+                    }
+                }
+            }
+
+            if (changed) {
+                dao.upsertMedia(updated)
+                exactRelinked++
+            }
+        }
+
+        val remaining = discovered.filter { discoveredKey(it) !in usedKeys }
+        val (extraRelinked, imported) = relinkOrImportDiscoveredMedia(remaining)
+        reconcileAllRestoredContainerLinks()
+        (exactRelinked + extraRelinked) to imported
     }
 
     suspend fun updateMp3Id3Metadata(

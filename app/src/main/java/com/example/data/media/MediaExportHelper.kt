@@ -165,6 +165,37 @@ fun normalizeMediaMatchKey(rawNameOrTitle: String): String {
         .replace(Regex("[^\\p{L}\\p{N}]+"), "")
 }
 
+data class PermanentMediaRef(
+    val displayName: String,
+    val contentUri: String,
+    val relativePath: String,
+    val sizeBytes: Long,
+    val isAudio: Boolean
+)
+
+private val EMBEDDED_BACKUP_ID_REGEX = Regex(
+    "__([A-Za-z0-9_-]{3,40})\\.(mp4|webm|mkv|mov|m4v|mp3|m4a|ogg|opus|wav|aac|flac)$",
+    RegexOption.IGNORE_CASE
+)
+
+fun buildPermanentBackupFileName(title: String, mediaId: String, extension: String): String {
+    val cleanExt = extension.trim().trimStart('.').lowercase().ifBlank { "mp4" }
+    val cleanTitle = sanitizeMediaDisplayTitle(title, "Offline_Media")
+        .take(64)
+        .trim()
+        .ifBlank { "Offline_Media" }
+    val cleanId = mediaId.trim()
+        .replace(Regex("[^A-Za-z0-9_-]"), "_")
+        .take(36)
+        .ifBlank { "clip" }
+    return "${cleanTitle}__${cleanId}.${cleanExt}"
+}
+
+fun extractEmbeddedBackupId(fileName: String): String? {
+    val match = EMBEDDED_BACKUP_ID_REGEX.find(fileName.trim()) ?: return null
+    return match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+}
+
 object MediaExportHelper {
 
     fun shareOfflineMedia(
@@ -702,6 +733,317 @@ object MediaExportHelper {
                 } ?: error("Failed to write ${toneType.label} audio")
                 itemUri to "${toneType.folderName}/$cleanTitle.$ext"
             }
+        }
+    }
+
+    fun isUriReadable(context: Context, uriString: String?): Boolean {
+        val raw = uriString?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        return runCatching {
+            val uri = Uri.parse(raw)
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                stream.read() >= 0
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun findExistingMediaStoreEntry(
+        context: Context,
+        collection: Uri,
+        displayName: String,
+        relativePathPrefix: String,
+        minSizeBytes: Long
+    ): PermanentMediaRef? {
+        return runCatching {
+            val resolver = context.contentResolver
+            val projection = buildList {
+                add(MediaStore.MediaColumns._ID)
+                add(MediaStore.MediaColumns.DISPLAY_NAME)
+                add(MediaStore.MediaColumns.SIZE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(MediaStore.MediaColumns.RELATIVE_PATH)
+                }
+            }.toTypedArray()
+            val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            } else {
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            }
+            val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                arrayOf(displayName, "%${relativePathPrefix.trim('/')}%")
+            } else {
+                arrayOf(displayName)
+            }
+            resolver.query(collection, projection, selection, args, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                while (cursor.moveToNext()) {
+                    val id = if (idCol >= 0) cursor.getLong(idCol) else continue
+                    val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else continue
+                    val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                    if (size >= minSizeBytes && size > 0L) {
+                        val itemUri = ContentUris.withAppendedId(collection, id)
+                        return@runCatching PermanentMediaRef(
+                            displayName = name,
+                            contentUri = itemUri.toString(),
+                            relativePath = "${relativePathPrefix.trimEnd('/')}/$name",
+                            sizeBytes = size,
+                            isAudio = isAudioMediaExtension(name.substringAfterLast('.', ""))
+                        )
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    suspend fun ensureVideoInPermanentStorage(
+        context: Context,
+        sourceVideoPath: String,
+        displayTitle: String,
+        mediaId: String
+    ): Result<PermanentMediaRef> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourceVideoPath)
+            require(source.exists() && source.length() > 0L) { "Video file not found" }
+            val ext = source.extension.lowercase().ifBlank { "mp4" }
+            val fileName = buildPermanentBackupFileName(displayTitle, mediaId, ext)
+            val relativeFolder = "${Environment.DIRECTORY_MOVIES}/OfflineVideoTube"
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
+            findExistingMediaStoreEntry(
+                context = context,
+                collection = collection,
+                displayName = fileName,
+                relativePathPrefix = relativeFolder,
+                minSizeBytes = (source.length() * 98L) / 100L
+            )?.let { return@runCatching it.copy(isAudio = false) }
+
+            val mimeType = resolveMediaShareMimeType(sourceVideoPath, isAudio = false)
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, relativeFolder)
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+            }
+            val resolver = context.contentResolver
+            val itemUri = resolver.insert(collection, values)
+                ?: error("Could not create permanent video entry")
+            resolver.openOutputStream(itemUri)?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            } ?: error("Failed to write permanent video")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            }
+            PermanentMediaRef(
+                displayName = fileName,
+                contentUri = itemUri.toString(),
+                relativePath = "$relativeFolder/$fileName",
+                sizeBytes = source.length(),
+                isAudio = false
+            )
+        }
+    }
+
+    suspend fun ensureAudioInPermanentStorage(
+        context: Context,
+        sourceAudioPath: String,
+        displayTitle: String,
+        mediaId: String,
+        isMp3Cut: Boolean = false
+    ): Result<PermanentMediaRef> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourceAudioPath)
+            require(source.exists() && source.length() > 0L) { "Audio file not found" }
+            val ext = source.extension.lowercase().ifBlank { "mp3" }
+            val fileName = buildPermanentBackupFileName(displayTitle, mediaId, ext)
+            val relativeFolder = if (isMp3Cut) {
+                "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube/mp3Cut"
+            } else {
+                "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube"
+            }
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            }
+            findExistingMediaStoreEntry(
+                context = context,
+                collection = collection,
+                displayName = fileName,
+                relativePathPrefix = relativeFolder,
+                minSizeBytes = (source.length() * 98L) / 100L
+            )?.let { return@runCatching it.copy(isAudio = true) }
+
+            val mimeType = resolveMediaShareMimeType(sourceAudioPath, isAudio = true)
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Audio.Media.TITLE, sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio"))
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, relativeFolder)
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+            }
+            val resolver = context.contentResolver
+            val itemUri = resolver.insert(collection, values)
+                ?: error("Could not create permanent audio entry")
+            resolver.openOutputStream(itemUri)?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            } ?: error("Failed to write permanent audio")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            }
+            PermanentMediaRef(
+                displayName = fileName,
+                contentUri = itemUri.toString(),
+                relativePath = "$relativeFolder/$fileName",
+                sizeBytes = source.length(),
+                isAudio = true
+            )
+        }
+    }
+
+    private fun getOrCreateChildDir(context: Context, treeUri: Uri, parentDocId: String, dirName: String): String? {
+        val resolver = context.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                    val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR && name.equals(dirName, ignoreCase = true)) {
+                        return if (idCol >= 0) cursor.getString(idCol) else null
+                    }
+                }
+            }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        return runCatching {
+            val created = DocumentsContract.createDocument(
+                resolver,
+                parentUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                dirName
+            )
+            created?.let { DocumentsContract.getDocumentId(it) }
+        }.getOrNull()
+    }
+
+    private fun findChildDocument(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        fileName: String
+    ): Pair<Uri, Long>? {
+        val resolver = context.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        return runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (cursor.moveToNext()) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else continue
+                    if (name.equals(fileName, ignoreCase = true)) {
+                        val id = if (idCol >= 0) cursor.getString(idCol) else continue
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        return@runCatching DocumentsContract.buildDocumentUriUsingTree(treeUri, id) to size
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    suspend fun copyPermanentMediaToTreeUri(
+        context: Context,
+        treeUri: Uri,
+        sourcePath: String,
+        targetFileName: String,
+        isAudio: Boolean
+    ): Result<PermanentMediaRef> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(sourcePath)
+            require(source.exists() && source.length() > 0L) { "Source media file not found" }
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val subName = if (isAudio) "audio" else "videos"
+            val targetDirDocId = getOrCreateChildDir(context, treeUri, rootDocId, subName) ?: rootDocId
+            val rootLabel = rootDocId.substringAfterLast(':').ifBlank { "Backup Folder" }
+            val existing = findChildDocument(context, treeUri, targetDirDocId, targetFileName)
+            if (existing != null && existing.second >= (source.length() * 98L) / 100L) {
+                return@runCatching PermanentMediaRef(
+                    displayName = targetFileName,
+                    contentUri = existing.first.toString(),
+                    relativePath = "$rootLabel/$subName/$targetFileName",
+                    sizeBytes = existing.second,
+                    isAudio = isAudio
+                )
+            }
+            val mimeType = resolveMediaShareMimeType(sourcePath, isAudio = isAudio)
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, targetDirDocId)
+            val docUri = existing?.first ?: DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                mimeType,
+                targetFileName
+            ) ?: error("Unable to create $targetFileName in backup folder")
+            context.contentResolver.openOutputStream(docUri, "wt")?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            } ?: error("Unable to write $targetFileName")
+            PermanentMediaRef(
+                displayName = targetFileName,
+                contentUri = docUri.toString(),
+                relativePath = "$rootLabel/$subName/$targetFileName",
+                sizeBytes = source.length(),
+                isAudio = isAudio
+            )
+        }
+    }
+
+    suspend fun writeTextToTreeUri(
+        context: Context,
+        treeUri: Uri,
+        fileName: String,
+        mimeType: String,
+        text: String
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            val existing = findChildDocument(context, treeUri, rootDocId, fileName)?.first
+            val docUri = existing ?: DocumentsContract.createDocument(
+                context.contentResolver,
+                parentUri,
+                mimeType,
+                fileName
+            ) ?: error("Unable to create $fileName in backup folder")
+            context.contentResolver.openOutputStream(docUri, "wt")?.use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+            } ?: error("Unable to write $fileName")
+            docUri
         }
     }
 

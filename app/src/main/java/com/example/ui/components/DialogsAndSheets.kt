@@ -635,7 +635,10 @@ fun SettingsSheet(
     onPickFolderToScan: () -> Unit = {},
     isScanningFolders: Boolean = false,
     onExportBackupToFile: () -> Unit = {},
+    onExportBackupFolder: () -> Unit = {},
     onImportBackupFromFile: () -> Unit = {},
+    isBackupBusy: Boolean = false,
+    backupStatusText: String? = null,
     onMaxCacheSizeGbSelect: (Int) -> Unit = {},
     onCacheAutoCleanupDaysSelect: (Int) -> Unit = {},
     onRemoveFromCacheAfterDownloadChange: (Boolean) -> Unit = {},
@@ -1193,16 +1196,29 @@ fun SettingsSheet(
 
                     3 -> {
                         // Backup & Restore Tab
-                        Text("Backup & Restore (Settings, Clips & Playlists)", style = MaterialTheme.typography.titleSmall)
+                        Text("Backup & Restore (Settings, Media & Playlists)", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Save your settings, equalizer presets, search history, sign-in profile, cached/saved clip URLs, folders, and playlists into a .json file to restore after reinstalling.",
+                            text = "Saves your settings, playlists, folders, and copies downloaded videos and audio into permanent OfflineVideoTube folders. Restoring loads those permanent files automatically without re-downloading them.",
                             style = MaterialTheme.typography.bodySmall,
                             color = extendedColors.mutedText
                         )
+                        if (isBackupBusy) {
+                            Spacer(Modifier.height(10.dp))
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            if (!backupStatusText.isNullOrBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = backupStatusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = onExportBackupToFile,
+                                enabled = !isBackupBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -1210,10 +1226,11 @@ fun SettingsSheet(
                             ) {
                                 Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Save Backup File")
+                                Text("Save Backup File", maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onImportBackupFromFile,
+                                enabled = !isBackupBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
@@ -1221,9 +1238,28 @@ fun SettingsSheet(
                             ) {
                                 Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Load Backup File")
+                                Text("Load Backup File", maxLines = 1)
                             }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onExportBackupFolder,
+                            enabled = !isBackupBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("settings_export_backup_folder")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save Backup + Media to Folder", maxLines = 1)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Tip: Choose a permanent folder (like Downloads or an SD card) for one-tap restore after reinstalling.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extendedColors.mutedText
+                        )
                     }
                 }
                 Spacer(Modifier.height(16.dp))

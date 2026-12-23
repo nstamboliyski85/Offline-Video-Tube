@@ -167,6 +167,7 @@ fun WatchScreen(
     ytMusicProposals: Map<String, YouTubeFeedClip> = emptyMap(),
     onFindYtMusicForClip: (YouTubeFeedClip) -> Unit = {},
     onCacheYtMusicProposal: (String, YouTubeFeedClip) -> Unit = { _, _ -> },
+    previouslyDownloadedIds: Set<String> = emptySet(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1028,7 +1029,8 @@ fun WatchScreen(
                         onRepeatDownload = { onRepeatDownload(clip) },
                         ytMusicProposal = ytMusicProposals[clip.id],
                         onFindYtMusic = { onFindYtMusicForClip(clip) },
-                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) }
+                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) },
+                        wasPreviouslyDownloadedInBackup = clip.id in previouslyDownloadedIds
                     )
                 }
 
@@ -1099,7 +1101,8 @@ fun WatchScreen(
                         onRepeatDownload = { onRepeatDownload(asClip) },
                         ytMusicProposal = ytMusicProposals[asClip.id],
                         onFindYtMusic = { onFindYtMusicForClip(asClip) },
-                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(asClip.id, proposal) }
+                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(asClip.id, proposal) },
+                        wasPreviouslyDownloadedInBackup = asClip.id in previouslyDownloadedIds
                     )
                 }
             }
@@ -1144,7 +1147,8 @@ fun WatchScreen(
                     onRepeatDownload = { onRepeatDownload(clip) },
                     ytMusicProposal = ytMusicProposals[clip.id],
                     onFindYtMusic = { onFindYtMusicForClip(clip) },
-                    onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) }
+                    onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) },
+                    wasPreviouslyDownloadedInBackup = clip.id in previouslyDownloadedIds
                 )
             }
         }
@@ -1193,7 +1197,8 @@ private fun FeedClipRowCard(
     onRepeatDownload: () -> Unit = {},
     ytMusicProposal: YouTubeFeedClip? = null,
     onFindYtMusic: () -> Unit = {},
-    onCacheYtMusicProposal: (YouTubeFeedClip) -> Unit = {}
+    onCacheYtMusicProposal: (YouTubeFeedClip) -> Unit = {},
+    wasPreviouslyDownloadedInBackup: Boolean = false
 ) {
     val isYtMusic = clip.platformName.equals("YouTube Music", ignoreCase = true)
     val context = LocalContext.current
@@ -1380,7 +1385,7 @@ private fun FeedClipRowCard(
                             )
                         }
                     }
-                    if (isOffline || isOfflineBroken || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED) {
+                    if (isOffline || isOfflineBroken || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED || wasPreviouslyDownloadedInBackup) {
                         Spacer(Modifier.height(4.dp))
                         val statusColor = when {
                             isOfflineBroken || cacheJob?.state == CacheJobState.FAILED -> MaterialTheme.colorScheme.error
@@ -1394,7 +1399,7 @@ private fun FeedClipRowCard(
                             Text(
                                 text = when {
                                     isOfflineBroken -> "INCOMPLETE FILE — TAP REPEAT DOWNLOAD"
-                                    isOffline -> "✓ DOWNLOADED FROM CACHE"
+                                    isOffline -> "✓ ALREADY DOWNLOADED • OFFLINE"
                                     cacheJob?.state == CacheJobState.QUEUED -> "QUEUED FOR CACHE"
                                     cacheJob?.state == CacheJobState.RESOLVING -> "RESOLVING STREAM..."
                                     cacheJob?.state == CacheJobState.CACHING -> "CACHING ${cacheJob.progressPercent}%"
@@ -1402,7 +1407,8 @@ private fun FeedClipRowCard(
                                     cacheJob?.state == CacheJobState.EXTRACTING_AUDIO -> "EXTRACTING AUDIO ${cacheJob.progressPercent}%"
                                     cacheJob?.state == CacheJobState.FAILED -> "CACHE FAILED — TAP TO RETRY"
                                     isFullyCached -> "✓ CACHED 100% — READY"
-                                    else -> "CACHING ${cacheStatus.progressPercent}%"
+                                    isPartiallyCached -> "CACHING ${cacheStatus.progressPercent}%"
+                                    else -> "✓ PREVIOUSLY DOWNLOADED (BACKUP)"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,

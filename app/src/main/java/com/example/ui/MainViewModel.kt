@@ -6,10 +6,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.AudioAnimationMode
+import com.example.data.local.BackupPermanentMediaHint
 import com.example.data.local.ContainerTrackTarget
 import com.example.data.local.CustomMirrorEntry
 import com.example.data.local.DownloadQuality
 import com.example.data.local.MediaRepository
+import com.example.data.local.PreviouslyDownloadedBackupStore
 import com.example.data.local.RestoredFolderRestoreSpec
 import com.example.data.local.RestoredPlaylistRestoreSpec
 import com.example.data.local.StorageDestination
@@ -34,9 +36,12 @@ import com.example.data.media.CacheJobState
 import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
 import com.example.data.media.CleanupCandidate
+import com.example.data.media.DiscoveredOfflineMedia
 import com.example.data.media.EqualizerPresets
 import com.example.data.media.findLibraryCleanupCandidates
 import com.example.data.media.MediaExportHelper
+import com.example.data.media.PermanentMediaRef
+import com.example.data.media.buildPermanentBackupFileName
 import com.example.data.media.Mp3CutResult
 import com.example.data.media.Mp3CutterEngine
 import com.example.data.media.Mp3Id3TagHelper
@@ -687,6 +692,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isScanningDeviceFolders = MutableStateFlow(false)
     val isScanningDeviceFolders: StateFlow<Boolean> = _isScanningDeviceFolders.asStateFlow()
+
+    private val backupStateStore = PreviouslyDownloadedBackupStore.fromContext(application)
+
+    private val _previouslyDownloadedBackupIds = MutableStateFlow(backupStateStore.getPreviouslyDownloadedIds())
+    val previouslyDownloadedBackupIds: StateFlow<Set<String>> = _previouslyDownloadedBackupIds.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
+    private val _backupStatusText = MutableStateFlow<String?>(null)
+    val backupStatusText: StateFlow<String?> = _backupStatusText.asStateFlow()
 
     private val _pendingRestoredClipsToDownload = MutableStateFlow<List<YouTubeFeedClip>>(emptyList())
     val pendingRestoredClipsToDownload: StateFlow<List<YouTubeFeedClip>> = _pendingRestoredClipsToDownload.asStateFlow()
@@ -2594,25 +2610,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isScanningDeviceFolders.value = true
             runCatching {
                 val appContext = getApplication<Application>()
+                if (treeUri != null) {
+                    runCatching {
+                        appContext.contentResolver.takePersistableUriPermission(
+                            treeUri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                    backupStateStore.setSavedBackupTreeUri(treeUri.toString())
+                }
                 val discovered = if (treeUri != null) {
                     MediaExportHelper.scanTreeUriForMedia(appContext, treeUri)
                 } else {
-                    MediaExportHelper.scanPublicOfflineFoldersForMedia(appContext)
+                    collectAllAccessiblePermanentMedia(appContext)
                 }
-                repository.relinkOrImportDiscoveredMedia(discovered) to discovered.size
+                val savedHints = backupStateStore.getSavedBackupHints()
+                val counts = if (savedHints.isNotEmpty()) {
+                    repository.relinkBackupClipsFromPermanentStorage(savedHints, discovered)
+                } else {
+                    repository.relinkOrImportDiscoveredMedia(discovered)
+                }
+                // Remove any pending restored clips that now have valid local offline files
+                val latestSnapshot = repository.getAllMediaSnapshot()
+                val nowOfflineIds = latestSnapshot
+                    .filter { it.hasValidLocalMedia() }
+                    .map { it.id }
+                    .toSet()
+                val nowOfflineYtIds = latestSnapshot
+                    .filter { it.hasValidLocalMedia() }
+                    .mapNotNull { extractCanonicalYouTubeId(it.youtubeVideoId, it.id, it.sourceUrl) }
+                    .toSet()
+                if (nowOfflineIds.isNotEmpty() || nowOfflineYtIds.isNotEmpty()) {
+                    _pendingRestoredClipsToDownload.update { pending ->
+                        pending.filterNot { clip ->
+                            clip.id in nowOfflineIds ||
+                                extractCanonicalYouTubeId(clip.youtubeVideoId, clip.id, clip.sourceUrl)
+                                    ?.let { it in nowOfflineYtIds } == true
+                        }
+                    }
+                }
+                counts to discovered.size
             }.onSuccess { (counts, totalFound) ->
                 val (relinked, imported) = counts
                 val message = when {
                     relinked > 0 || imported > 0 -> buildString {
-                        append("Folder scan: ")
+                        append("Loaded permanent files: ")
                         val parts = buildList {
-                            if (relinked > 0) add("$relinked relinked")
+                            if (relinked > 0) add("$relinked restored (already downloaded)")
                             if (imported > 0) add("$imported imported")
                         }
                         append(parts.joinToString(", "))
                     }
                     totalFound == 0 && treeUri == null ->
-                        "No OfflineVideoTube files found automatically. After reinstall, use Pick Folder to grant access to Movies/Music/OfflineVideoTube."
+                        "No OfflineVideoTube files found automatically. After reinstall, use Pick Folder to grant access to Movies/Music/OfflineVideoTube or your backup folder."
                     else ->
                         "All $totalFound discovered files are already in your Library"
                 }
@@ -2622,6 +2672,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _isScanningDeviceFolders.value = false
         }
+    }
+
+    private suspend fun collectAllAccessiblePermanentMedia(appContext: Application): List<DiscoveredOfflineMedia> {
+        val combined = mutableListOf<DiscoveredOfflineMedia>()
+        val seenKeys = mutableSetOf<String>()
+        fun addUnique(items: List<DiscoveredOfflineMedia>) {
+            for (item in items) {
+                val key = item.localFilePath?.let { "file:$it" }
+                    ?: item.contentUri?.let { "uri:$it" }
+                    ?: "name:${item.displayName}:${item.sizeBytes}"
+                if (seenKeys.add(key)) {
+                    combined.add(item)
+                }
+            }
+        }
+        addUnique(MediaExportHelper.scanPublicOfflineFoldersForMedia(appContext))
+        val savedTree = backupStateStore.getSavedBackupTreeUri()
+        if (!savedTree.isNullOrBlank()) {
+            val treeItems = runCatching {
+                MediaExportHelper.scanTreeUriForMedia(appContext, Uri.parse(savedTree))
+            }.getOrDefault(emptyList())
+            addUnique(treeItems)
+        }
+        return combined
     }
 
     fun confirmDownloadPendingRestoredClips() {
@@ -3756,10 +3830,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun buildFullBackupJsonFromDatabase(): String {
+    private suspend fun buildFullBackupJsonFromDatabase(
+        permanentVideoRefs: Map<String, PermanentMediaRef> = emptyMap(),
+        permanentAudioRefs: Map<String, PermanentMediaRef> = emptyMap()
+    ): String {
         val mediaById = linkedMapOf<String, MediaClipBackup>()
         repository.getAllMediaSnapshot().forEach { entity ->
-            mediaById[entity.id] = entity.toBackupRecord()
+            mediaById[entity.id] = entity.toBackupRecord(
+                permanentVideo = permanentVideoRefs[entity.id],
+                permanentAudio = permanentAudioRefs[entity.id]
+            )
         }
         cachedClips.value.forEach { cached ->
             if (cached.clip.id !in mediaById) {
@@ -3855,15 +3935,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return kotlinx.serialization.json.Json { prettyPrint = true }.encodeToString(backup)
     }
 
+    private suspend fun exportAllDownloadedClipsToPermanentStorage(
+        appContext: Application,
+        targetTreeUri: Uri? = null
+    ): Pair<Map<String, PermanentMediaRef>, Map<String, PermanentMediaRef>> {
+        val videoRefs = linkedMapOf<String, PermanentMediaRef>()
+        val audioRefs = linkedMapOf<String, PermanentMediaRef>()
+        val allItems = repository.getAllMediaSnapshot()
+        val mediaWithFiles = allItems.filter { item ->
+            val hasVid = item.localVideoPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+            val hasAud = item.localAudioPath?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true
+            hasVid || hasAud
+        }
+        val total = mediaWithFiles.size
+        mediaWithFiles.forEachIndexed { index, item ->
+            _backupStatusText.value = "Saving clip ${index + 1}/$total to permanent storage..."
+            val videoFile = item.localVideoPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+            val audioFile = item.localAudioPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+
+            var videoRef: PermanentMediaRef? = null
+            var audioRef: PermanentMediaRef? = null
+
+            if (videoFile != null) {
+                val ext = videoFile.extension.lowercase().ifBlank { "mp4" }
+                val fileName = buildPermanentBackupFileName(item.title, item.id, ext)
+                videoRef = if (targetTreeUri != null) {
+                    MediaExportHelper.copyPermanentMediaToTreeUri(
+                        context = appContext,
+                        treeUri = targetTreeUri,
+                        sourcePath = videoFile.absolutePath,
+                        targetFileName = fileName,
+                        isAudio = false
+                    ).getOrNull()
+                } else null
+                val mediaStoreRef = MediaExportHelper.ensureVideoInPermanentStorage(
+                    context = appContext,
+                    sourceVideoPath = videoFile.absolutePath,
+                    displayTitle = item.title,
+                    mediaId = item.id
+                ).getOrNull()
+                val chosen = videoRef ?: mediaStoreRef
+                if (chosen != null) {
+                    videoRefs[item.id] = chosen
+                }
+            }
+
+            if (audioFile != null) {
+                val ext = audioFile.extension.lowercase().ifBlank { "mp3" }
+                val fileName = buildPermanentBackupFileName(item.title, item.id, ext)
+                audioRef = if (targetTreeUri != null) {
+                    MediaExportHelper.copyPermanentMediaToTreeUri(
+                        context = appContext,
+                        treeUri = targetTreeUri,
+                        sourcePath = audioFile.absolutePath,
+                        targetFileName = fileName,
+                        isAudio = true
+                    ).getOrNull()
+                } else null
+                val mediaStoreRef = MediaExportHelper.ensureAudioInPermanentStorage(
+                    context = appContext,
+                    sourceAudioPath = audioFile.absolutePath,
+                    displayTitle = item.title,
+                    mediaId = item.id,
+                    isMp3Cut = item.id.startsWith("cut_")
+                ).getOrNull()
+                val chosen = audioRef ?: mediaStoreRef
+                if (chosen != null) {
+                    audioRefs[item.id] = chosen
+                }
+            }
+
+            val labelParts = listOfNotNull(videoRefs[item.id]?.relativePath, audioRefs[item.id]?.relativePath)
+            if (labelParts.isNotEmpty()) {
+                repository.updateMediaSavedLocationLabel(item.id, labelParts.joinToString(" • "))
+            }
+        }
+        return videoRefs to audioRefs
+    }
+
     fun saveAppSettingsBackupToUri(uri: Uri) {
+        if (_isBackupBusy.value) return
         viewModelScope.launch(Dispatchers.IO) {
+            _isBackupBusy.value = true
+            _backupStatusText.value = "Preparing permanent media backup..."
             runCatching {
-                val json = buildFullBackupJsonFromDatabase()
-                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                val appContext = getApplication<Application>()
+                val (videoRefs, audioRefs) = exportAllDownloadedClipsToPermanentStorage(appContext, targetTreeUri = null)
+                _backupStatusText.value = "Writing backup file..."
+                val json = buildFullBackupJsonFromDatabase(videoRefs, audioRefs)
+                appContext.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                 } ?: error("Unable to open backup file for writing")
-            }.onSuccess {
-                _snackbarEvents.tryEmit("Saved full backup (settings, clip URLs & playlists) to file")
+                videoRefs.size to audioRefs.size
+            }.onSuccess { (videoCount, audioCount) ->
+                val mediaSummary = buildList {
+                    if (videoCount > 0) add("$videoCount video${if (videoCount == 1) "" else "s"}")
+                    if (audioCount > 0) add("$audioCount audio")
+                }.joinToString(" & ")
+                if (mediaSummary.isNotEmpty()) {
+                    _snackbarEvents.tryEmit("Backup saved + $mediaSummary stored permanently in OfflineVideoTube folders")
+                } else {
+                    _snackbarEvents.tryEmit("Saved full backup (settings, clip URLs & playlists) to file")
+                }
             }.onFailure { err ->
                 AppErrorLogger.recordError(
                     category = AppErrorCategory.BACKUP,
@@ -3873,6 +4046,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _snackbarEvents.tryEmit("Failed to save backup file: ${err.localizedMessage}")
             }
+            _backupStatusText.value = null
+            _isBackupBusy.value = false
+        }
+    }
+
+    fun saveFullBackupWithMediaToFolder(treeUri: Uri) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupBusy.value = true
+            _backupStatusText.value = "Preparing backup folder..."
+            runCatching {
+                val appContext = getApplication<Application>()
+                runCatching {
+                    appContext.contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                }
+                backupStateStore.setSavedBackupTreeUri(treeUri.toString())
+                val (videoRefs, audioRefs) = exportAllDownloadedClipsToPermanentStorage(appContext, targetTreeUri = treeUri)
+                _backupStatusText.value = "Writing backup JSON to folder..."
+                val json = buildFullBackupJsonFromDatabase(videoRefs, audioRefs)
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
+                val fileName = "OfflineVideoTube_Backup_$stamp.json"
+                MediaExportHelper.writeTextToTreeUri(
+                    context = appContext,
+                    treeUri = treeUri,
+                    fileName = fileName,
+                    mimeType = "application/json",
+                    text = json
+                ).getOrThrow()
+                Triple(fileName, videoRefs.size, audioRefs.size)
+            }.onSuccess { (fileName, videoCount, audioCount) ->
+                _snackbarEvents.tryEmit(
+                    "Saved $fileName + $videoCount video & $audioCount audio files to permanent folder"
+                )
+            }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.BACKUP,
+                    title = "Folder backup export failed",
+                    error = err,
+                    contextDetails = "Target folder URI: $treeUri"
+                )
+                _snackbarEvents.tryEmit("Failed to save backup folder: ${err.localizedMessage}")
+            }
+            _backupStatusText.value = null
+            _isBackupBusy.value = false
         }
     }
 
@@ -4044,9 +4265,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Triple(0, 0, 0)
                 }
 
-                // Auto-scan device OfflineVideoTube folders to relink any surviving local files
-                val discovered = MediaExportHelper.scanPublicOfflineFoldersForMedia(getApplication())
-                val (relinkedCount, importedCount) = repository.relinkOrImportDiscoveredMedia(discovered)
+                // Persist permanent file hints & previously-downloaded flags from the backup
+                val backupHints = backup.clips.map { clip ->
+                    BackupPermanentMediaHint(
+                        mediaId = clip.id,
+                        title = clip.title,
+                        youtubeVideoId = extractCanonicalYouTubeId(clip.youtubeVideoId, clip.id, clip.sourceUrl),
+                        videoFileName = clip.permanentVideoFileName,
+                        audioFileName = clip.permanentAudioFileName,
+                        videoUri = clip.permanentVideoUri,
+                        audioUri = clip.permanentAudioUri,
+                        savedLocationLabel = clip.savedLocationLabel
+                    )
+                }
+                val prevDownloadedFromBackup = backup.clips
+                    .filter {
+                        it.wasPreviouslyDownloaded ||
+                            it.downloadStatus == DownloadStatus.COMPLETED.name ||
+                            !it.permanentVideoFileName.isNullOrBlank() ||
+                            !it.permanentAudioFileName.isNullOrBlank()
+                    }
+                    .map { it.id }
+                backupStateStore.mergeBackupHints(backupHints)
+                if (prevDownloadedFromBackup.isNotEmpty()) {
+                    backupStateStore.addPreviouslyDownloadedIds(prevDownloadedFromBackup)
+                    _previouslyDownloadedBackupIds.value = backupStateStore.getPreviouslyDownloadedIds()
+                }
+
+                // Auto-scan device OfflineVideoTube folders, direct permanent URIs, and saved SAF backup folder
+                val appContext = getApplication<Application>()
+                val discovered = collectAllAccessiblePermanentMedia(appContext).toMutableList()
+                val existingUris = discovered.mapNotNull { it.contentUri?.toString() }.toMutableSet()
+                backup.clips.forEach { clip ->
+                    listOf(
+                        Triple(clip.permanentVideoUri, clip.permanentVideoFileName, false),
+                        Triple(clip.permanentAudioUri, clip.permanentAudioFileName, true)
+                    ).forEach { (uriStr, fileName, isAudio) ->
+                        if (!uriStr.isNullOrBlank() && uriStr !in existingUris && MediaExportHelper.isUriReadable(appContext, uriStr)) {
+                            val name = fileName?.takeIf { it.isNotBlank() }
+                                ?: buildPermanentBackupFileName(clip.title, clip.id, if (isAudio) "mp3" else "mp4")
+                            val ext = name.substringAfterLast('.', if (isAudio) "mp3" else "mp4").lowercase()
+                            discovered.add(
+                                DiscoveredOfflineMedia(
+                                    displayName = name,
+                                    extension = ext,
+                                    isAudio = isAudio,
+                                    sizeBytes = maxOf(clip.downloadedBytes, 1L),
+                                    locationLabel = clip.savedLocationLabel ?: "Permanent Backup/$name",
+                                    contentUri = Uri.parse(uriStr)
+                                )
+                            )
+                            existingUris.add(uriStr)
+                        }
+                    }
+                }
+                val (relinkedCount, importedCount) = repository.relinkBackupClipsFromPermanentStorage(
+                    hints = backupStateStore.getSavedBackupHints(),
+                    discovered = discovered
+                )
                 repository.reconcileAllRestoredContainerLinks()
 
                 // Collect missing remote clips from backup.clips AND from playlist/folder track targets
@@ -4112,18 +4388,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isDirectDownloadable = !clip.directStreamUrl.isNullOrBlank()
                     )
                 }
-                if (missingDownloadableClips.isNotEmpty()) {
-                    _pendingRestoredClipsToDownload.value = missingDownloadableClips
-                }
+                _pendingRestoredClipsToDownload.value = missingDownloadableClips
 
                 if (emitSuccessSnackbar) {
                     val (clipsAdded, foldersAdded, playlistsAdded) = restoredStats
                     val summary = buildList {
-                        if (clipsAdded > 0) add("$clipsAdded clip URLs")
+                        if (relinkedCount > 0) add("$relinkedCount loaded from permanent storage (already downloaded)")
+                        if (importedCount > 0) add("$importedCount imported")
+                        if (clipsAdded > 0) add("$clipsAdded clip records")
                         if (playlistsAdded > 0) add("$playlistsAdded playlists")
                         if (foldersAdded > 0) add("$foldersAdded folders")
-                        if (relinkedCount > 0) add("$relinkedCount files relinked")
-                        if (importedCount > 0) add("$importedCount files imported")
                     }
                     if (summary.isNotEmpty()) {
                         _snackbarEvents.tryEmit("Restored ${summary.joinToString(", ")}")
@@ -4151,11 +4425,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
-private fun MediaItemEntity.toBackupRecord(): MediaClipBackup {
+private fun MediaItemEntity.toBackupRecord(
+    permanentVideo: PermanentMediaRef? = null,
+    permanentAudio: PermanentMediaRef? = null
+): MediaClipBackup {
     val resolvedYtId = extractCanonicalYouTubeId(youtubeVideoId, id, sourceUrl)
     val resolvedSourceUrl = sourceUrl.ifBlank {
         resolvedYtId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
     }
+    val hasLocalVideo = !localVideoPath.isNullOrBlank() && File(localVideoPath).let { it.exists() && it.length() > 0L }
+    val hasLocalAudio = !localAudioPath.isNullOrBlank() && File(localAudioPath).let { it.exists() && it.length() > 0L }
+    val wasDownloaded = hasLocalVideo || hasLocalAudio ||
+        permanentVideo != null || permanentAudio != null ||
+        downloadStatus == DownloadStatus.COMPLETED
+    val combinedLocationLabel = listOfNotNull(
+        permanentVideo?.relativePath,
+        permanentAudio?.relativePath
+    ).joinToString(" • ").ifBlank { savedLocationLabel.orEmpty() }.takeIf { it.isNotBlank() }
+    val fallbackVideoFileName = if (hasLocalVideo) {
+        val ext = File(localVideoPath!!).extension.lowercase().ifBlank { "mp4" }
+        buildPermanentBackupFileName(title, id, ext)
+    } else null
+    val fallbackAudioFileName = if (hasLocalAudio) {
+        val ext = File(localAudioPath!!).extension.lowercase().ifBlank { "mp3" }
+        buildPermanentBackupFileName(title, id, ext)
+    } else null
     return MediaClipBackup(
         id = id,
         title = title,
@@ -4170,7 +4464,18 @@ private fun MediaItemEntity.toBackupRecord(): MediaClipBackup {
         watchedAt = watchedAt,
         createdAt = createdAt,
         lastPlaybackPositionMs = lastPlaybackPositionMs,
-        isBookmarkedForDownload = isBookmarkedForDownload
+        isBookmarkedForDownload = isBookmarkedForDownload,
+        wasPreviouslyDownloaded = wasDownloaded,
+        downloadStatus = if (wasDownloaded) DownloadStatus.COMPLETED.name else downloadStatus.name,
+        downloadType = downloadType.name,
+        audioExtractionStatus = if (hasLocalAudio || permanentAudio != null) ExtractionStatus.COMPLETED.name else audioExtractionStatus.name,
+        downloadedBytes = maxOf(downloadedBytes, permanentVideo?.sizeBytes ?: 0L, permanentAudio?.sizeBytes ?: 0L),
+        totalBytes = maxOf(totalBytes, permanentVideo?.sizeBytes ?: 0L, permanentAudio?.sizeBytes ?: 0L),
+        permanentVideoFileName = permanentVideo?.displayName ?: fallbackVideoFileName,
+        permanentAudioFileName = permanentAudio?.displayName ?: fallbackAudioFileName,
+        permanentVideoUri = permanentVideo?.contentUri,
+        permanentAudioUri = permanentAudio?.contentUri,
+        savedLocationLabel = combinedLocationLabel
     )
 }
 
@@ -4198,6 +4503,22 @@ private fun MediaClipBackup.toEntity(): MediaItemEntity {
     val resolvedSourceUrl = sourceUrl.ifBlank {
         resolvedYtId?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
     }
+    val parsedType = runCatching { DownloadMediaType.valueOf(downloadType) }.getOrDefault(DownloadMediaType.VIDEO)
+    val markedPrevious = wasPreviouslyDownloaded ||
+        downloadStatus == DownloadStatus.COMPLETED.name ||
+        !permanentVideoFileName.isNullOrBlank() ||
+        !permanentAudioFileName.isNullOrBlank()
+    val locationHint = when {
+        !savedLocationLabel.isNullOrBlank() && markedPrevious ->
+            "Previously downloaded • $savedLocationLabel"
+        !savedLocationLabel.isNullOrBlank() -> savedLocationLabel
+        !permanentVideoFileName.isNullOrBlank() ->
+            "Previously downloaded • Movies/OfflineVideoTube/$permanentVideoFileName"
+        !permanentAudioFileName.isNullOrBlank() ->
+            "Previously downloaded • Music/OfflineVideoTube/$permanentAudioFileName"
+        markedPrevious -> "Previously downloaded (backup)"
+        else -> null
+    }
     return MediaItemEntity(
         id = id,
         title = title,
@@ -4211,9 +4532,13 @@ private fun MediaClipBackup.toEntity(): MediaItemEntity {
         durationSeconds = durationSeconds,
         watchedAt = if (watchedAt > 0L) watchedAt else System.currentTimeMillis(),
         lastPlaybackPositionMs = lastPlaybackPositionMs,
-        isBookmarkedForDownload = isBookmarkedForDownload,
+        isBookmarkedForDownload = isBookmarkedForDownload || markedPrevious,
         downloadStatus = DownloadStatus.NONE,
-        createdAt = if (createdAt > 0L) createdAt else System.currentTimeMillis()
+        downloadType = parsedType,
+        downloadedBytes = downloadedBytes,
+        totalBytes = totalBytes,
+        createdAt = if (createdAt > 0L) createdAt else System.currentTimeMillis(),
+        savedLocationLabel = locationHint
     )
 }
 
@@ -4232,7 +4557,18 @@ data class MediaClipBackup(
     val watchedAt: Long = 0L,
     val createdAt: Long = 0L,
     val lastPlaybackPositionMs: Long = 0L,
-    val isBookmarkedForDownload: Boolean = false
+    val isBookmarkedForDownload: Boolean = false,
+    val wasPreviouslyDownloaded: Boolean = false,
+    val downloadStatus: String = DownloadStatus.NONE.name,
+    val downloadType: String = DownloadMediaType.VIDEO.name,
+    val audioExtractionStatus: String = ExtractionStatus.NONE.name,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val permanentVideoFileName: String? = null,
+    val permanentAudioFileName: String? = null,
+    val permanentVideoUri: String? = null,
+    val permanentAudioUri: String? = null,
+    val savedLocationLabel: String? = null
 )
 
 @kotlinx.serialization.Serializable
