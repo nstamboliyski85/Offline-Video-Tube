@@ -6,4 +6,7 @@
     <files-path
         name="offline_audio"
         path="offline_audio/" />
+    <files-path
+        name="app_updates"
+        path="app_updates/" />
 </paths>

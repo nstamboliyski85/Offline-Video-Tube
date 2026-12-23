@@ -336,6 +336,8 @@ fun OfflineYouTubeApp(
     val backupStatusText by viewModel.backupStatusText.collectAsStateWithLifecycle()
     val previouslyDownloadedBackupIds by viewModel.previouslyDownloadedBackupIds.collectAsStateWithLifecycle()
     val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
+    val localApkUpdates by viewModel.localApkUpdates.collectAsStateWithLifecycle()
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
     val cacheDiagnostics by viewModel.cacheDownloadDiagnostics.collectAsStateWithLifecycle()
@@ -436,6 +438,12 @@ fun OfflineYouTubeApp(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let(viewModel::importAppSettingsBackupFromUri)
+    }
+
+    val pickApkLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let(viewModel::importApkFromDeviceUri)
     }
 
     val view = LocalView.current
@@ -1395,7 +1403,26 @@ fun OfflineYouTubeApp(
             onCacheAutoCleanupDaysSelect = viewModel::setCacheAutoCleanupDays,
             onRemoveFromCacheAfterDownloadChange = viewModel::setRemoveFromCacheAfterDownload,
             onSmartStoragePolicyChange = viewModel::setSmartStoragePolicyEnabled,
-            storageUsageBreakdown = storageUsageBreakdown
+            storageUsageBreakdown = storageUsageBreakdown,
+            githubUpdateRepo = settings.githubUpdateRepo,
+            appUpdateState = appUpdateState,
+            localApkUpdates = localApkUpdates,
+            installedVersionName = BuildConfig.VERSION_NAME,
+            installedVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            installedPackageName = BuildConfig.APPLICATION_ID,
+            onSaveGithubRepo = viewModel::setGithubUpdateRepo,
+            onCheckForUpdate = { repo -> viewModel.checkForGitHubUpdate(repo) },
+            onDownloadUpdate = viewModel::downloadGitHubUpdate,
+            onCancelUpdateDownload = viewModel::cancelApkDownload,
+            onScanLocalApks = viewModel::scanLocalApkUpdates,
+            onPickApkFile = {
+                pickApkLauncher.launch(
+                    arrayOf("application/vnd.android.package-archive", "application/octet-stream", "*/*")
+                )
+            },
+            onInstallApk = viewModel::installReadyApk,
+            onOpenReleasePage = viewModel::openUpdateReleasePage,
+            onDismissUpdateStatus = viewModel::dismissUpdateStatus
         )
     }
 

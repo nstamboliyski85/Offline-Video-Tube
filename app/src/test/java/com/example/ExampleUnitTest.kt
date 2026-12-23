@@ -3479,4 +3479,76 @@ class ExampleUnitTest {
         assertEquals("NONE", legacyDecoded.downloadStatus)
         assertEquals(null, legacyDecoded.permanentVideoFileName)
     }
+
+    @Test
+    fun normalizeGitHubRepoSlug_acceptsSlugAndUrlsAndRejectsInvalid() {
+        assertEquals("owner/repo", com.example.data.media.normalizeGitHubRepoSlug("owner/repo"))
+        assertEquals("owner/repo", com.example.data.media.normalizeGitHubRepoSlug("  https://github.com/owner/repo/  "))
+        assertEquals("owner/repo", com.example.data.media.normalizeGitHubRepoSlug("https://github.com/owner/repo.git"))
+        assertEquals("owner/repo", com.example.data.media.normalizeGitHubRepoSlug("https://github.com/owner/repo/releases/latest"))
+        assertEquals("my-org/offline_tube.app", com.example.data.media.normalizeGitHubRepoSlug("http://www.github.com/my-org/offline_tube.app?tab=readme"))
+        assertNull(com.example.data.media.normalizeGitHubRepoSlug(""))
+        assertNull(com.example.data.media.normalizeGitHubRepoSlug("just-one-word"))
+        assertNull(com.example.data.media.normalizeGitHubRepoSlug("owner/repo with space"))
+        assertNull(com.example.data.media.normalizeGitHubRepoSlug("https://github.com/only-owner"))
+    }
+
+    @Test
+    fun compareVersionNames_handlesPrefixesPreReleasesAndMultiPartVersions() {
+        assertTrue(com.example.data.media.compareVersionNames("1.3", "1.2") > 0)
+        assertTrue(com.example.data.media.compareVersionNames("v2.0.0", "1.9.9") > 0)
+        assertTrue(com.example.data.media.compareVersionNames("1.2.1", "1.2") > 0)
+        assertEquals(0, com.example.data.media.compareVersionNames("v1.2.0", "1.2"))
+        assertTrue(com.example.data.media.compareVersionNames("1.1.9", "1.2") < 0)
+        assertTrue(com.example.data.media.compareVersionNames("1.2-beta1", "1.2") < 0)
+        assertTrue(com.example.data.media.compareVersionNames("1.2", "1.2-rc1") > 0)
+    }
+
+    @Test
+    fun parseGitHubReleaseJson_extractsApkAssetDigestAndHandlesArray() {
+        val validDigest = "a".repeat(64)
+        val singleJson = """
+            {
+              "tag_name": "v1.3.0",
+              "name": "Offline Video Tube 1.3",
+              "body": "Bug fixes and faster caching",
+              "html_url": "https://github.com/owner/repo/releases/tag/v1.3.0",
+              "published_at": "2026-12-20T10:00:00Z",
+              "assets": [
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://example.com/checksums.txt",
+                  "size": 128
+                },
+                {
+                  "name": "OfflineVideoTube-1.3.0.apk",
+                  "browser_download_url": "https://github.com/owner/repo/releases/download/v1.3.0/OfflineVideoTube-1.3.0.apk",
+                  "size": 18432000,
+                  "digest": "sha256:$validDigest"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = com.example.data.media.parseGitHubReleaseJson(singleJson)
+        assertEquals("v1.3.0", parsed?.tagName)
+        assertEquals("1.3.0", parsed?.versionName)
+        assertEquals("OfflineVideoTube-1.3.0.apk", parsed?.apkName)
+        assertEquals(18432000L, parsed?.apkSizeBytes)
+        assertEquals(validDigest, parsed?.apkSha256)
+
+        val arrayJson = """
+            [
+              { "tag_name": "v2.0-draft", "draft": true, "assets": [{"name":"app.apk","browser_download_url":"https://example.com/draft.apk","size":100}] },
+              { "tag_name": "v1.4", "draft": false, "assets": [{"name":"app-1.4.apk","browser_download_url":"https://example.com/app-1.4.apk","size":2048}] }
+            ]
+        """.trimIndent()
+        val fromArray = com.example.data.media.parseGitHubReleaseJson(arrayJson)
+        assertEquals("v1.4", fromArray?.tagName)
+        assertEquals("app-1.4.apk", fromArray?.apkName)
+        assertNull(fromArray?.apkSha256)
+
+        val noApkJson = """{"tag_name":"v1.5","assets":[{"name":"source.zip","browser_download_url":"https://example.com/source.zip","size":10}]}"""
+        assertNull(com.example.data.media.parseGitHubReleaseJson(noApkJson))
+    }
 }

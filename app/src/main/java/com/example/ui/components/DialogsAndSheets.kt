@@ -128,9 +128,12 @@ import com.example.data.local.StorageDestination
 import com.example.data.local.UserSettings
 import com.example.data.media.AppErrorCategory
 import com.example.data.media.AppErrorLogEntry
+import com.example.data.media.AppUpdateState
+import com.example.data.media.ApkInspectionResult
 import com.example.data.media.CacheDownloadDiagnosticEntry
 import com.example.data.media.CacheDownloadStage
 import com.example.data.media.EqualizerPresets
+import com.example.data.media.GitHubReleaseInfo
 import com.example.data.media.OfflinePlayerState
 import com.example.data.media.StorageUsageBreakdown
 import com.example.data.media.buildDiagnosticSummaryCounts
@@ -643,7 +646,22 @@ fun SettingsSheet(
     onCacheAutoCleanupDaysSelect: (Int) -> Unit = {},
     onRemoveFromCacheAfterDownloadChange: (Boolean) -> Unit = {},
     onSmartStoragePolicyChange: (Boolean) -> Unit = {},
-    storageUsageBreakdown: StorageUsageBreakdown = StorageUsageBreakdown()
+    storageUsageBreakdown: StorageUsageBreakdown = StorageUsageBreakdown(),
+    githubUpdateRepo: String = "",
+    appUpdateState: AppUpdateState = AppUpdateState.Idle,
+    localApkUpdates: List<ApkInspectionResult> = emptyList(),
+    installedVersionName: String = "",
+    installedVersionCode: Long = 0L,
+    installedPackageName: String = "",
+    onSaveGithubRepo: (String) -> Unit = {},
+    onCheckForUpdate: (String) -> Unit = {},
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onScanLocalApks: () -> Unit = {},
+    onPickApkFile: () -> Unit = {},
+    onInstallApk: (String, String?) -> Unit = { _, _ -> },
+    onOpenReleasePage: (String) -> Unit = {},
+    onDismissUpdateStatus: () -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
     var selectedTabIndex by remember { mutableIntStateOf(0) }
@@ -657,7 +675,8 @@ fun SettingsSheet(
             "Appearance" to Icons.Rounded.Palette,
             "Audio & Play" to Icons.Rounded.Headphones,
             "Storage & Cache" to Icons.Rounded.Storage,
-            "Backup & Restore" to Icons.Rounded.Save
+            "Backup & Restore" to Icons.Rounded.Save,
+            "Updates" to Icons.Rounded.Download
         )
     }
 
@@ -1260,6 +1279,549 @@ fun SettingsSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = extendedColors.mutedText
                         )
+                    }
+
+                    4 -> {
+                        // Updates Tab (GitHub Releases + Internal Storage APK)
+                        var repoInput by remember(githubUpdateRepo) { mutableStateOf(githubUpdateRepo) }
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("Installed Version", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "v${installedVersionName.ifBlank { "1.2" }} • build $installedVersionCode",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (installedPackageName.isNotBlank()) {
+                                    Text(
+                                        text = installedPackageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = extendedColors.mutedText,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                Text(
+                                    text = "Updates signed with the same key install in place and keep your data.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extendedColors.mutedText
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text("GitHub Releases", style = MaterialTheme.typography.titleSmall)
+                                }
+                                Text(
+                                    text = "Enter a public GitHub repository (owner/repo or URL) that publishes .apk files in Releases.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText
+                                )
+                                OutlinedTextField(
+                                    value = repoInput,
+                                    onValueChange = { repoInput = it },
+                                    singleLine = true,
+                                    label = { Text("GitHub Repository") },
+                                    placeholder = { Text("owner/repo") },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("updates_repo_input")
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onSaveGithubRepo(repoInput) },
+                                        modifier = Modifier
+                                            .weight(0.9f)
+                                            .height(48.dp)
+                                            .testTag("updates_save_repo_button")
+                                    ) {
+                                        Text("Save", maxLines = 1)
+                                    }
+                                    Button(
+                                        onClick = { onCheckForUpdate(repoInput) },
+                                        enabled = appUpdateState !is AppUpdateState.Checking &&
+                                            appUpdateState !is AppUpdateState.Downloading,
+                                        modifier = Modifier
+                                            .weight(1.4f)
+                                            .height(48.dp)
+                                            .testTag("updates_check_github_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Check Updates", maxLines = 1)
+                                    }
+                                }
+
+                                when (val state = appUpdateState) {
+                                    AppUpdateState.Idle -> Unit
+                                    AppUpdateState.Checking -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Text(
+                                                text = "Checking latest GitHub release...",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    }
+
+                                    is AppUpdateState.UpToDate -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("updates_status_uptodate")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Text(
+                                                    text = "Up to date (v${state.currentVersion}${state.checkedTag?.let { " • latest $it" }.orEmpty()})",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    is AppUpdateState.UpdateAvailable -> {
+                                        val release = state.release
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("updates_status_available")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Update Available: ${release.tagName}",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                )
+                                                Text(
+                                                    text = "${release.apkName} • ${formatBytes(release.apkSizeBytes)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                                )
+                                                if (release.releaseNotes.isNotBlank()) {
+                                                    Text(
+                                                        text = release.releaseNotes.take(400),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        maxLines = 6,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Button(
+                                                        onClick = { onDownloadUpdate(release) },
+                                                        modifier = Modifier
+                                                            .weight(1.2f)
+                                                            .height(48.dp)
+                                                            .testTag("updates_download_apk_button")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Download,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("Download APK", maxLines = 1)
+                                                    }
+                                                    if (release.htmlUrl.isNotBlank()) {
+                                                        OutlinedButton(
+                                                            onClick = { onOpenReleasePage(release.htmlUrl) },
+                                                            modifier = Modifier
+                                                                .weight(0.9f)
+                                                                .height(48.dp)
+                                                                .testTag("updates_open_release_button")
+                                                        ) {
+                                                            Text("Release", maxLines = 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    is AppUpdateState.Downloading -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("updates_status_downloading")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Downloading ${state.fileName}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (state.totalBytes > 0L) {
+                                                    LinearProgressIndicator(
+                                                        progress = { (state.progressPercent / 100f).coerceIn(0f, 1f) },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                    Text(
+                                                        text = "${state.progressPercent}% • ${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = extendedColors.mutedText
+                                                    )
+                                                } else {
+                                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                                    Text(
+                                                        text = formatBytes(state.downloadedBytes),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = extendedColors.mutedText
+                                                    )
+                                                }
+                                                OutlinedButton(
+                                                    onClick = onCancelUpdateDownload,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(48.dp)
+                                                        .testTag("updates_cancel_download_button")
+                                                ) {
+                                                    Text("Cancel Download")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    is AppUpdateState.ReadyToInstall -> {
+                                        val info = state.inspection
+                                        val hasSignerMismatch = info.signatureMatchesInstalled == false
+                                        val hasPkgMismatch = !info.matchesAppPackage
+                                        val showWarning = hasSignerMismatch || hasPkgMismatch || state.digestVerified == false
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (showWarning) {
+                                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                                            } else {
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("updates_status_ready")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Ready: ${info.fileName}",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = buildString {
+                                                        append("v${info.versionName ?: "?"} (build ${info.versionCode})")
+                                                        append(" • ${formatBytes(info.fileSizeBytes)}")
+                                                        when (state.digestVerified) {
+                                                            true -> append(" • SHA-256 verified")
+                                                            false -> append(" • SHA-256 mismatch!")
+                                                            null -> Unit
+                                                        }
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                                when {
+                                                    hasPkgMismatch -> Text(
+                                                        text = "Warning: Package ID (${info.packageName}) does not match this app.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                    hasSignerMismatch -> Text(
+                                                        text = "Warning: Signing key differs from the installed app. Back up your library first before replacing it.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                                    )
+                                                    info.signatureMatchesInstalled == true -> Text(
+                                                        text = "Signing key matches — safe to update in place without uninstalling.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    )
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Button(
+                                                        onClick = { onInstallApk(info.filePath, state.releaseUrl) },
+                                                        modifier = Modifier
+                                                            .weight(1.3f)
+                                                            .height(48.dp)
+                                                            .testTag("updates_install_ready_button")
+                                                    ) {
+                                                        Text("Open APK to Install", maxLines = 1)
+                                                    }
+                                                    if (hasSignerMismatch) {
+                                                        OutlinedButton(
+                                                            onClick = { selectedTabIndex = 3 },
+                                                            modifier = Modifier
+                                                                .weight(0.9f)
+                                                                .height(48.dp)
+                                                                .testTag("updates_go_to_backup_button")
+                                                        ) {
+                                                            Text("Backup", maxLines = 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    is AppUpdateState.Error -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("updates_status_error")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = state.message,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    if (!state.releaseUrl.isNullOrBlank()) {
+                                                        OutlinedButton(
+                                                            onClick = { onOpenReleasePage(state.releaseUrl) },
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .height(48.dp)
+                                                        ) {
+                                                            Text("Open Releases", maxLines = 1)
+                                                        }
+                                                    }
+                                                    TextButton(
+                                                        onClick = onDismissUpdateStatus,
+                                                        modifier = Modifier.height(48.dp)
+                                                    ) {
+                                                        Text("Dismiss")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text("Internal Storage APK", style = MaterialTheme.typography.titleSmall)
+                                }
+                                Text(
+                                    text = "Scan Downloads/OfflineVideoTube or pick any downloaded .apk file to inspect its version and signing key before installing.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extendedColors.mutedText
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onScanLocalApks,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("updates_scan_local_apks_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Scan APKs", maxLines = 1)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = onPickApkFile,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("updates_pick_apk_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.UploadFile,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Pick APK", maxLines = 1)
+                                    }
+                                }
+
+                                if (localApkUpdates.isNotEmpty()) {
+                                    HorizontalDivider(color = extendedColors.subtleBorder)
+                                    localApkUpdates.forEach { apk ->
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(12.dp))
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = apk.fileName,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "v${apk.versionName ?: "?"} (build ${apk.versionCode}) • ${formatBytes(apk.fileSizeBytes)} • ${apk.sourceLabel}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = extendedColors.mutedText,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val statusLine = when {
+                                                    !apk.matchesAppPackage -> "Different package ID"
+                                                    apk.signatureMatchesInstalled == false -> "Signing key differs — backup recommended"
+                                                    apk.isNewerThanInstalled -> "Newer version • same signing key"
+                                                    apk.isSameVersionAsInstalled -> "Same version as installed"
+                                                    else -> "Ready to inspect/install"
+                                                }
+                                                Text(
+                                                    text = statusLine,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (!apk.matchesAppPackage || apk.signatureMatchesInstalled == false) {
+                                                        MaterialTheme.colorScheme.error
+                                                    } else {
+                                                        MaterialTheme.colorScheme.primary
+                                                    }
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Button(
+                                                        onClick = { onInstallApk(apk.filePath, null) },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(48.dp)
+                                                    ) {
+                                                        Text("Install APK", maxLines = 1)
+                                                    }
+                                                    if (apk.signatureMatchesInstalled == false) {
+                                                        OutlinedButton(
+                                                            onClick = { selectedTabIndex = 3 },
+                                                            modifier = Modifier.height(48.dp)
+                                                        ) {
+                                                            Text("Backup", maxLines = 1)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(16.dp))

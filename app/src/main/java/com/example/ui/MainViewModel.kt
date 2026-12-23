@@ -23,10 +23,17 @@ import com.example.data.local.mergeCustomMirror
 import com.example.data.local.normalizeCustomMirrorKind
 import com.example.data.local.normalizeCustomMirrorUrl
 import com.example.data.local.normalizeLooseSongTitleKey
+import com.example.BuildConfig
 import com.example.data.media.AppCache
+import com.example.data.media.ApkInspectionResult
 import com.example.data.media.AppErrorCategory
 import com.example.data.media.AppErrorLogEntry
 import com.example.data.media.AppErrorLogger
+import com.example.data.media.AppUpdateManager
+import com.example.data.media.AppUpdateState
+import com.example.data.media.GitHubReleaseInfo
+import com.example.data.media.compareVersionNames
+import com.example.data.media.normalizeGitHubRepoSlug
 import com.example.data.media.AudioExtractionResult
 import com.example.data.media.AudioExtractor
 import com.example.data.media.BatchCacheManager
@@ -231,6 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var sleepTimerJob: Job? = null
     private var mp3PrepareJob: Job? = null
     private var suggestionsJob: Job? = null
+    private var apkDownloadJob: Job? = null
 
     private val database = AppDatabase.getInstance(application)
     private val repository = MediaRepository(application, database.mediaDao())
@@ -706,6 +714,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingRestoredClipsToDownload = MutableStateFlow<List<YouTubeFeedClip>>(emptyList())
     val pendingRestoredClipsToDownload: StateFlow<List<YouTubeFeedClip>> = _pendingRestoredClipsToDownload.asStateFlow()
+
+    private val _appUpdateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+
+    private val _localApkUpdates = MutableStateFlow<List<ApkInspectionResult>>(emptyList())
+    val localApkUpdates: StateFlow<List<ApkInspectionResult>> = _localApkUpdates.asStateFlow()
 
     private val _cacheLimitAlert = MutableStateFlow<CacheLimitAlertState?>(null)
     val cacheLimitAlert: StateFlow<CacheLimitAlertState?> = _cacheLimitAlert.asStateFlow()
@@ -3926,6 +3940,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             removeFromCacheAfterDownload = settings.removeFromCacheAfterDownload,
             smartStoragePolicyEnabled = settings.smartStoragePolicyEnabled,
             customMirrors = settings.customMirrors,
+            githubUpdateRepo = settings.githubUpdateRepo,
             recentSearches = settings.recentSearches,
             youtubeCookieHeader = cookieHeader,
             clips = clips,
@@ -4097,6 +4112,223 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setGithubUpdateRepo(rawInput: String) {
+        viewModelScope.launch {
+            val trimmed = rawInput.trim()
+            if (trimmed.isEmpty()) {
+                prefsRepository.setGithubUpdateRepo("")
+                _snackbarEvents.tryEmit("GitHub update repository cleared")
+                return@launch
+            }
+            val normalized = normalizeGitHubRepoSlug(trimmed)
+            if (normalized == null) {
+                _snackbarEvents.tryEmit("Enter a valid GitHub repo (owner/repo or URL)")
+                return@launch
+            }
+            prefsRepository.setGithubUpdateRepo(normalized)
+            _snackbarEvents.tryEmit("Saved update repository: $normalized")
+        }
+    }
+
+    fun checkForGitHubUpdate(repoOverride: String? = null) {
+        val raw = (repoOverride ?: userSettings.value.githubUpdateRepo).trim()
+        val normalized = normalizeGitHubRepoSlug(raw)
+        if (normalized == null) {
+            _appUpdateState.value = AppUpdateState.Error(
+                "Enter a valid GitHub repository (for example: owner/repo or https://github.com/owner/repo)."
+            )
+            return
+        }
+        viewModelScope.launch {
+            if (normalized != userSettings.value.githubUpdateRepo) {
+                prefsRepository.setGithubUpdateRepo(normalized)
+            }
+            _appUpdateState.value = AppUpdateState.Checking
+            AppUpdateManager.checkGitHubLatestRelease(normalized)
+                .onSuccess { release ->
+                    val cmp = compareVersionNames(release.versionName, BuildConfig.VERSION_NAME)
+                    _appUpdateState.value = if (cmp > 0) {
+                        AppUpdateState.UpdateAvailable(release)
+                    } else {
+                        AppUpdateState.UpToDate(
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            checkedTag = release.tagName
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _appUpdateState.value = AppUpdateState.Error(
+                        message = err.localizedMessage ?: "Failed to check GitHub Releases",
+                        releaseUrl = "https://github.com/$normalized/releases"
+                    )
+                }
+        }
+    }
+
+    fun downloadGitHubUpdate(release: GitHubReleaseInfo) {
+        apkDownloadJob?.cancel()
+        apkDownloadJob = viewModelScope.launch {
+            val appContext = getApplication<Application>()
+            _appUpdateState.value = AppUpdateState.Downloading(
+                fileName = release.apkName,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes,
+                progressPercent = 0,
+                releaseUrl = release.htmlUrl
+            )
+            AppUpdateManager.downloadApkWithProgress(
+                context = appContext,
+                downloadUrl = release.apkDownloadUrl,
+                fileName = release.apkName,
+                expectedSha256 = release.apkSha256,
+                onProgress = { downloaded, total, percent ->
+                    _appUpdateState.value = AppUpdateState.Downloading(
+                        fileName = release.apkName,
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        progressPercent = percent,
+                        releaseUrl = release.htmlUrl
+                    )
+                }
+            ).onSuccess { (apkFile, digestVerified) ->
+                val inspection = AppUpdateManager.inspectApkFile(
+                    context = appContext,
+                    apkFile = apkFile,
+                    sourceLabel = "GitHub Release (${release.tagName})"
+                )
+                _localApkUpdates.update { existing ->
+                    listOf(inspection) + existing.filterNot { it.filePath == inspection.filePath }
+                }
+                _appUpdateState.value = AppUpdateState.ReadyToInstall(
+                    inspection = inspection,
+                    releaseUrl = release.htmlUrl,
+                    digestVerified = digestVerified
+                )
+                val msg = if (digestVerified == false) {
+                    "Warning: APK SHA-256 did not match GitHub release metadata"
+                } else {
+                    "Update APK downloaded and saved to Downloads/OfflineVideoTube"
+                }
+                _snackbarEvents.tryEmit(msg)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _appUpdateState.value = AppUpdateState.Idle
+                    return@onFailure
+                }
+                _appUpdateState.value = AppUpdateState.Error(
+                    message = err.localizedMessage ?: "APK download failed",
+                    releaseUrl = release.htmlUrl
+                )
+            }
+        }
+    }
+
+    fun cancelApkDownload() {
+        apkDownloadJob?.cancel()
+        apkDownloadJob = null
+        _appUpdateState.value = AppUpdateState.Idle
+        _snackbarEvents.tryEmit("APK download cancelled")
+    }
+
+    fun scanLocalApkUpdates() {
+        viewModelScope.launch {
+            val appContext = getApplication<Application>()
+            val found = AppUpdateManager.scanInternalAndDownloadsApks(appContext)
+            _localApkUpdates.value = found
+            _snackbarEvents.tryEmit(
+                if (found.isEmpty()) {
+                    "No compatible APK files found in Downloads or app updates folder"
+                } else {
+                    "Found ${found.size} APK file${if (found.size == 1) "" else "s"} ready to inspect"
+                }
+            )
+        }
+    }
+
+    fun importApkFromDeviceUri(uri: Uri) {
+        viewModelScope.launch {
+            val appContext = getApplication<Application>()
+            val displayName = runCatching {
+                appContext.contentResolver.query(
+                    uri,
+                    arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }.getOrNull()
+
+            AppUpdateManager.copyApkUriToInternalUpdates(appContext, uri, displayName)
+                .onSuccess { copiedFile ->
+                    val inspection = AppUpdateManager.inspectApkFile(
+                        context = appContext,
+                        apkFile = copiedFile,
+                        sourceLabel = "Selected from storage"
+                    )
+                    _localApkUpdates.update { existing ->
+                        listOf(inspection) + existing.filterNot { it.filePath == inspection.filePath }
+                    }
+                    _appUpdateState.value = AppUpdateState.ReadyToInstall(inspection = inspection)
+                    val verdict = when {
+                        !inspection.matchesAppPackage -> "Warning: selected APK has a different package ID"
+                        inspection.signatureMatchesInstalled == false -> "Warning: signing key differs — back up before reinstalling"
+                        inspection.isNewerThanInstalled -> "Update v${inspection.versionName ?: "?"} is ready to install"
+                        else -> "APK inspected and ready"
+                    }
+                    _snackbarEvents.tryEmit(verdict)
+                }
+                .onFailure { err ->
+                    _appUpdateState.value = AppUpdateState.Error(
+                        err.localizedMessage ?: "Failed to read selected APK file"
+                    )
+                }
+        }
+    }
+
+    fun installReadyApk(apkFilePath: String, fallbackReleaseUrl: String? = null) {
+        val appContext = getApplication<Application>()
+        val file = File(apkFilePath)
+        if (!file.exists() || file.length() <= 0L) {
+            _snackbarEvents.tryEmit("APK file is missing. Download or pick it again.")
+            return
+        }
+        val launched = runCatching {
+            val intent = AppUpdateManager.buildInstallIntent(appContext, file)
+            appContext.startActivity(intent)
+        }.onFailure { err ->
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.GENERAL,
+                title = "APK installer handoff failed",
+                error = err,
+                contextDetails = "File: ${file.absolutePath}"
+            )
+        }.isSuccess
+        if (!launched) {
+            val openedBrowser = !fallbackReleaseUrl.isNullOrBlank() &&
+                AppUpdateManager.openExternalUrl(appContext, fallbackReleaseUrl)
+            _snackbarEvents.tryEmit(
+                if (openedBrowser) {
+                    "Opened release page in browser to install manually"
+                } else {
+                    "Open Downloads/OfflineVideoTube in your Files app to install the APK"
+                }
+            )
+        }
+    }
+
+    fun openUpdateReleasePage(url: String) {
+        val opened = AppUpdateManager.openExternalUrl(getApplication(), url)
+        if (!opened) {
+            _snackbarEvents.tryEmit("Could not open release page URL")
+        }
+    }
+
+    fun dismissUpdateStatus() {
+        _appUpdateState.value = AppUpdateState.Idle
+    }
+
     fun importAppSettingsBackupFromUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val content = runCatching {
@@ -4171,6 +4403,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     feedService.setCustomMirrors(mergedMirrors)
                     prefsRepository.setCustomMirrors(mergedMirrors)
+                }
+                normalizeGitHubRepoSlug(backup.githubUpdateRepo)?.let { normalizedRepo ->
+                    prefsRepository.setGithubUpdateRepo(normalizedRepo)
                 }
                 backup.recentSearches.reversed().forEach { prefsRepository.addRecentSearch(it) }
 
@@ -4614,6 +4849,7 @@ data class AppSettingsBackup(
     val removeFromCacheAfterDownload: Boolean = true,
     val smartStoragePolicyEnabled: Boolean = true,
     val customMirrors: List<CustomMirrorEntry> = emptyList(),
+    val githubUpdateRepo: String = "",
     val recentSearches: List<String>,
     val youtubeCookieHeader: String?,
     val clips: List<MediaClipBackup> = emptyList(),

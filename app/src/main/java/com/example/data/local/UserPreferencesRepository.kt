@@ -176,6 +176,7 @@ data class UserSettings(
     val preferredDownloadQuality: DownloadQuality = DownloadQuality.AUTO,
     val preferredMirrorOrigin: String? = null,
     val customMirrors: List<CustomMirrorEntry> = emptyList(),
+    val githubUpdateRepo: String = "",
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -208,6 +209,7 @@ class UserPreferencesRepository(private val context: Context) {
         val PREFERRED_DOWNLOAD_QUALITY = stringPreferencesKey("preferred_download_quality")
         val PREFERRED_MIRROR_ORIGIN = stringPreferencesKey("preferred_mirror_origin")
         val CUSTOM_MIRRORS = stringPreferencesKey("custom_mirrors_json")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -268,6 +270,7 @@ class UserPreferencesRepository(private val context: Context) {
             preferredDownloadQuality = DownloadQuality.fromId(prefs[Keys.PREFERRED_DOWNLOAD_QUALITY]),
             preferredMirrorOrigin = prefs[Keys.PREFERRED_MIRROR_ORIGIN]?.takeIf { it.isNotBlank() },
             customMirrors = customMirrors,
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO].orEmpty(),
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -420,6 +423,17 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs.remove(Keys.CUSTOM_MIRRORS)
             } else {
                 prefs[Keys.CUSTOM_MIRRORS] = prefsJson.encodeToString(normalized)
+            }
+        }
+    }
+
+    suspend fun setGithubUpdateRepo(repo: String) {
+        context.dataStore.edit { prefs ->
+            val cleaned = repo.trim()
+            if (cleaned.isEmpty()) {
+                prefs.remove(Keys.GITHUB_UPDATE_REPO)
+            } else {
+                prefs[Keys.GITHUB_UPDATE_REPO] = cleaned
             }
         }
     }
