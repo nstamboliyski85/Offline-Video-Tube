@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Edit
@@ -84,7 +85,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.media.Mp3Id3Tags
+import com.example.data.media.SmartRingtonePreset
 import com.example.data.media.SystemToneType
+import com.example.data.media.buildSmartRingtoneSuggestion
 import com.example.data.media.formatSavedLocationSummary
 import com.example.data.model.MediaItemEntity
 import com.example.ui.Mp3CutDestination
@@ -164,6 +167,15 @@ fun Mp3CutterScreen(
     var selectedDestination by remember { mutableStateOf(Mp3CutDestination.MUSIC_MP3_CUT) }
     var fadeInEnabled by remember { mutableStateOf(false) }
     var fadeOutEnabled by remember { mutableStateOf(false) }
+    var activeSmartPreset by remember(cutterState.mp3FilePath, cutterState.durationMs) {
+        mutableStateOf<SmartRingtonePreset?>(null)
+    }
+    var customFadeInMs by remember(cutterState.mp3FilePath, cutterState.durationMs) {
+        mutableLongStateOf(2000L)
+    }
+    var customFadeOutMs by remember(cutterState.mp3FilePath, cutterState.durationMs) {
+        mutableLongStateOf(2000L)
+    }
 
     // Dedicated ExoPlayer for trimming preview
     var isPreviewPlaying by remember { mutableStateOf(false) }
@@ -620,6 +632,187 @@ fun Mp3CutterScreen(
                 }
             }
 
+            // Smart Ringtone Maker Card
+            val smartSuggestions = remember(cutterState.waveformPeaks, totalDurationMs) {
+                SmartRingtonePreset.entries.associateWith { preset ->
+                    buildSmartRingtoneSuggestion(
+                        peaks = cutterState.waveformPeaks,
+                        durationMs = totalDurationMs,
+                        preset = preset
+                    )
+                }
+            }
+            val selectedSuggestion = activeSmartPreset?.let { smartSuggestions[it] }
+
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                        MaterialTheme.shapes.large
+                    )
+                    .testTag("smart_ringtone_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Smart Ringtone Maker",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (cutterState.waveformPeaks.isNotEmpty()) {
+                                    "Finds the loudest, catchiest hook from the waveform automatically."
+                                } else {
+                                    "Picks an ideal segment skipping quiet intros, ready for one-tap export."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SmartRingtonePreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = activeSmartPreset == preset,
+                                onClick = {
+                                    val suggestion = smartSuggestions[preset] ?: return@FilterChip
+                                    activeSmartPreset = preset
+                                    startMs = suggestion.startMs
+                                    endMs = suggestion.endMs
+                                    fadeInEnabled = true
+                                    fadeOutEnabled = true
+                                    customFadeInMs = preset.fadeInMs
+                                    customFadeOutMs = preset.fadeOutMs
+                                    selectedDestination = if (preset.toneType == SystemToneType.ALARM) {
+                                        Mp3CutDestination.ALARMS
+                                    } else {
+                                        Mp3CutDestination.RINGTONES
+                                    }
+                                    val baseTitle = tagTitle.trim().ifBlank { selectedItem.title }
+                                    outputTitle = "$baseTitle (${preset.label})"
+                                    previewPlayer.pause()
+                                    previewPlayer.seekTo(suggestion.startMs)
+                                    previewPositionMs = suggestion.startMs
+                                    isPreviewPlaying = false
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (preset.toneType == SystemToneType.ALARM) {
+                                            Icons.Rounded.Alarm
+                                        } else {
+                                            Icons.Rounded.NotificationsActive
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text(preset.label) },
+                                modifier = Modifier.testTag("smart_ringtone_preset_${preset.id}")
+                            )
+                        }
+                    }
+
+                    if (selectedSuggestion != null) {
+                        val energyPercent = (selectedSuggestion.averageEnergy * 100f).toInt().coerceIn(0, 100)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Peak segment: ${formatMillis(startMs)} – ${formatMillis(endMs)}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(selectedSuggestion.preset.shortDescription)
+                                            if (energyPercent > 0) append(" • Energy $energyPercent%")
+                                            append(" • Smart fade applied")
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText
+                                    )
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                val resolvedArtist = tagArtist.trim().ifBlank { selectedItem.channelName }
+                                val resolvedAlbum = tagAlbum.trim().ifBlank { "Offline Video Tube" }
+                                val dest = if (selectedSuggestion.preset.toneType == SystemToneType.ALARM) {
+                                    Mp3CutDestination.ALARMS
+                                } else {
+                                    Mp3CutDestination.RINGTONES
+                                }
+                                val resolvedTitle = outputTitle.trim()
+                                    .ifBlank { "${selectedItem.title} (${selectedSuggestion.preset.label})" }
+                                onCutAndSave(
+                                    startMs,
+                                    endMs,
+                                    resolvedTitle,
+                                    resolvedArtist,
+                                    resolvedAlbum,
+                                    dest,
+                                    customFadeInMs,
+                                    customFadeOutMs
+                                )
+                            },
+                            enabled = !cutterState.isCutting && (endMs - startMs) >= 300L,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("smart_ringtone_save_btn")
+                        ) {
+                            Icon(
+                                imageVector = if (selectedSuggestion.preset.toneType == SystemToneType.ALARM) {
+                                    Icons.Rounded.Alarm
+                                } else {
+                                    Icons.Rounded.NotificationsActive
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Save as ${selectedSuggestion.preset.toneType.label}")
+                        }
+                    }
+                }
+            }
+
             // ID3 Tag Editor Card (Edit Title / Artist / Album on Loaded MP3)
             Surface(
                 shape = MaterialTheme.shapes.large,
@@ -808,8 +1001,8 @@ fun Mp3CutterScreen(
 
                     Button(
                         onClick = {
-                            val fadeIn = if (fadeInEnabled) 2000L else 0L
-                            val fadeOut = if (fadeOutEnabled) 2000L else 0L
+                            val fadeIn = if (fadeInEnabled) customFadeInMs else 0L
+                            val fadeOut = if (fadeOutEnabled) customFadeOutMs else 0L
                             val resolvedArtist = tagArtist.trim().ifBlank { selectedItem.channelName }
                             val resolvedAlbum = tagAlbum.trim().ifBlank { "Offline Video Tube" }
                             if (selectedDestination == Mp3CutDestination.CUSTOM_PICKER) {

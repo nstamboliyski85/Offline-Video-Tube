@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.History
@@ -46,9 +49,13 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +64,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,16 +79,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.R
+import com.example.data.local.DownloadQuality
 import com.example.data.local.filterSearchSuggestions
 import com.example.data.media.AppCache
 import com.example.data.media.CacheJobState
@@ -145,6 +158,15 @@ fun WatchScreen(
     onOpenCacheInfo: (String?) -> Unit = {},
     playlists: List<PlaylistWithItems> = emptyList(),
     keepScreenAwake: Boolean = true,
+    preferredDownloadQuality: DownloadQuality = DownloadQuality.AUTO,
+    onDownloadQualityChange: (DownloadQuality) -> Unit = {},
+    preferredMirrorOrigin: String? = null,
+    onOpenMirrorHealthSheet: () -> Unit = {},
+    onToggleSearchAudioOnly: (Boolean) -> Unit = {},
+    onSearchYouTubeMusicAlternative: () -> Unit = {},
+    ytMusicProposals: Map<String, YouTubeFeedClip> = emptyMap(),
+    onFindYtMusicForClip: (YouTubeFeedClip) -> Unit = {},
+    onCacheYtMusicProposal: (String, YouTubeFeedClip) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -155,6 +177,7 @@ fun WatchScreen(
     var batchAutoSave by remember { mutableStateOf(true) }
     var batchExtractAudio by remember { mutableStateOf(false) }
     var showSearchSuggestions by remember { mutableStateOf(false) }
+    var showQualityMenu by remember { mutableStateOf(false) }
     val searchInteractionSource = remember { MutableInteractionSource() }
     val cacheTick by AppCache.cacheUpdates.collectAsStateWithLifecycle()
 
@@ -339,7 +362,13 @@ fun WatchScreen(
                             }
                         },
                         singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = extendedColors.subtleBorder
+                        ),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
                             onSearch = {
@@ -356,6 +385,40 @@ fun WatchScreen(
                                 }
                             }
                             .testTag("watch_url_input")
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = !watchState.searchYouTubeAudioOnly,
+                        onClick = { onToggleSearchAudioOnly(false) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.VideoLibrary,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        label = { Text("All YouTube") },
+                        modifier = Modifier.testTag("search_filter_all_chip")
+                    )
+                    FilterChip(
+                        selected = watchState.searchYouTubeAudioOnly,
+                        onClick = { onToggleSearchAudioOnly(true) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Headphones,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        label = { Text("YouTube Audio") },
+                        modifier = Modifier.testTag("search_filter_audio_chip")
                     )
                 }
 
@@ -503,27 +566,49 @@ fun WatchScreen(
         } else if (!watchState.isSearchingYouTube) {
             item(key = "watch_empty_prompt") {
                 Surface(
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 1.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.large)
+                        .border(0.5.dp, extendedColors.subtleBorder, RoundedCornerShape(16.dp))
                         .testTag("watch_empty_prompt")
                 ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            text = "Ready to Watch & Cache",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Search videos above or tap the paste icon in the search bar to load any supported video link.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = extendedColors.mutedText
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_vinyl_offline_fg_1797983264784),
+                                contentDescription = "Offline Video Tube emblem",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Ready to play",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Search above or paste any link to save offline videos, MP3s, and ringtones.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extendedColors.mutedText
+                            )
+                        }
                     }
                 }
             }
@@ -573,6 +658,59 @@ fun WatchScreen(
                         )
                     },
                     modifier = Modifier.testTag("watch_batch_cache_chip")
+                )
+                Box {
+                    FilterChip(
+                        selected = preferredDownloadQuality != DownloadQuality.AUTO,
+                        onClick = { showQualityMenu = true },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Quality: ${preferredDownloadQuality.shortLabel}") },
+                        modifier = Modifier.testTag("watch_quality_chip")
+                    )
+                    DropdownMenu(
+                        expanded = showQualityMenu,
+                        onDismissRequest = { showQualityMenu = false }
+                    ) {
+                        DownloadQuality.entries.forEach { quality ->
+                            DropdownMenuItem(
+                                text = { Text(quality.label) },
+                                leadingIcon = if (quality == preferredDownloadQuality) {
+                                    {
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = "Selected quality",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    showQualityMenu = false
+                                    onDownloadQualityChange(quality)
+                                },
+                                modifier = Modifier.testTag("watch_quality_option_${quality.id}")
+                            )
+                        }
+                    }
+                }
+                FilterChip(
+                    selected = !preferredMirrorOrigin.isNullOrBlank(),
+                    onClick = onOpenMirrorHealthSheet,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = {
+                        Text(
+                            if (!preferredMirrorOrigin.isNullOrBlank()) {
+                                "Mirror: Pinned"
+                            } else {
+                                "Mirrors"
+                            }
+                        )
+                    },
+                    modifier = Modifier.testTag("watch_mirrors_chip")
                 )
                 FilterChip(
                     selected = watchState.isYouTubeSignedIn,
@@ -777,9 +915,14 @@ fun WatchScreen(
                         )
                         Text(
                             text = if (watchState.isSearchingYouTube) {
-                                "Searching videos for \"${watchState.activeSearchQuery}\"..."
+                                if (watchState.searchYouTubeAudioOnly) {
+                                    "Searching YouTube Music audio for \"${watchState.activeSearchQuery}\"..."
+                                } else {
+                                    "Searching videos for \"${watchState.activeSearchQuery}\"..."
+                                }
                             } else {
-                                "Page $searchCurrentPage of $searchTotalPages • Showing ${if (uniqueSearchResults.isEmpty()) 0 else searchStartIndex + 1}–${minOf(searchStartIndex + searchPageSize, uniqueSearchResults.size)} of ${uniqueSearchResults.size} videos"
+                                val unitLabel = if (watchState.searchYouTubeAudioOnly) "audio tracks" else "videos"
+                                "Page $searchCurrentPage of $searchTotalPages • Showing ${if (uniqueSearchResults.isEmpty()) 0 else searchStartIndex + 1}–${minOf(searchStartIndex + searchPageSize, uniqueSearchResults.size)} of ${uniqueSearchResults.size} $unitLabel"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = extendedColors.mutedText
@@ -811,19 +954,34 @@ fun WatchScreen(
                             .fillMaxWidth()
                             .border(1.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = watchState.searchError,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = extendedColors.mutedText,
-                                modifier = Modifier.weight(1f)
+                                color = extendedColors.mutedText
                             )
-                            TextButton(onClick = onSubmitSearchOrUrl) {
-                                Text("Retry")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onSubmitSearchOrUrl,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Retry")
+                                }
+                                Button(
+                                    onClick = onSearchYouTubeMusicAlternative,
+                                    modifier = Modifier.weight(1.3f)
+                                ) {
+                                    Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Propose YT Music")
+                                }
                             }
                         }
                     }
@@ -867,7 +1025,10 @@ fun WatchScreen(
                         onCacheClip = { onCacheClip(clip) },
                         onCancelCache = { onCancelCacheJob(clip.id) },
                         onShareOffline = { saved?.let { onShareOffline(it, false) } },
-                        onRepeatDownload = { onRepeatDownload(clip) }
+                        onRepeatDownload = { onRepeatDownload(clip) },
+                        ytMusicProposal = ytMusicProposals[clip.id],
+                        onFindYtMusic = { onFindYtMusicForClip(clip) },
+                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) }
                     )
                 }
 
@@ -935,7 +1096,10 @@ fun WatchScreen(
                         onCacheClip = { onCacheClip(asClip) },
                         onCancelCache = { onCancelCacheJob(asClip.id) },
                         onShareOffline = { onShareOffline(entity, false) },
-                        onRepeatDownload = { onRepeatDownload(asClip) }
+                        onRepeatDownload = { onRepeatDownload(asClip) },
+                        ytMusicProposal = ytMusicProposals[asClip.id],
+                        onFindYtMusic = { onFindYtMusicForClip(asClip) },
+                        onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(asClip.id, proposal) }
                     )
                 }
             }
@@ -977,7 +1141,10 @@ fun WatchScreen(
                     onCacheClip = { onCacheClip(clip) },
                     onCancelCache = { onCancelCacheJob(clip.id) },
                     onShareOffline = { saved?.let { onShareOffline(it, false) } },
-                    onRepeatDownload = { onRepeatDownload(clip) }
+                    onRepeatDownload = { onRepeatDownload(clip) },
+                    ytMusicProposal = ytMusicProposals[clip.id],
+                    onFindYtMusic = { onFindYtMusicForClip(clip) },
+                    onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(clip.id, proposal) }
                 )
             }
         }
@@ -1023,8 +1190,12 @@ private fun FeedClipRowCard(
     onCacheClip: () -> Unit,
     onCancelCache: () -> Unit,
     onShareOffline: () -> Unit,
-    onRepeatDownload: () -> Unit = {}
+    onRepeatDownload: () -> Unit = {},
+    ytMusicProposal: YouTubeFeedClip? = null,
+    onFindYtMusic: () -> Unit = {},
+    onCacheYtMusicProposal: (YouTubeFeedClip) -> Unit = {}
 ) {
+    val isYtMusic = clip.platformName.equals("YouTube Music", ignoreCase = true)
     val context = LocalContext.current
     val extendedColors = LocalExtendedColors.current
     val rawVideoFile = remember(savedEntity?.localVideoPath) {
@@ -1101,8 +1272,8 @@ private fun FeedClipRowCard(
 
                 Box(
                     modifier = Modifier
-                        .width(124.dp)
-                        .aspectRatio(16f / 9f)
+                        .width(if (isYtMusic) 78.dp else 124.dp)
+                        .aspectRatio(if (isYtMusic) 1f else 16f / 9f)
                         .clip(RoundedCornerShape(10.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center
@@ -1194,6 +1365,21 @@ private fun FeedClipRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (isYtMusic) {
+                        Spacer(Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = extendedColors.audioIndigo.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = "YT MUSIC",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = extendedColors.audioIndigo,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     if (isOffline || isOfflineBroken || isFullyCached || isPartiallyCached || isJobActive || cacheJob?.state == CacheJobState.FAILED) {
                         Spacer(Modifier.height(4.dp))
                         val statusColor = when {
@@ -1236,6 +1422,80 @@ private fun FeedClipRowCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
                 )
+            }
+
+            if (cacheJob?.state == CacheJobState.FAILED && !clip.id.startsWith("local_") && !clip.id.startsWith("cut_")) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = extendedColors.audioIndigo.copy(alpha = 0.1f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, extendedColors.audioIndigo.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                ) {
+                    if (ytMusicProposal != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Headphones,
+                                contentDescription = null,
+                                tint = extendedColors.audioIndigo,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "YT Music alternative",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extendedColors.audioIndigo,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "${ytMusicProposal.title} • ${ytMusicProposal.channelName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = { onCacheYtMusicProposal(ytMusicProposal) },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("clip_cache_ytm_proposal_${clip.id}")
+                            ) {
+                                Text("Cache Audio")
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Unavailable here — try audio track?",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onFindYtMusic,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("clip_find_ytm_${clip.id}")
+                            ) {
+                                Text("Find YT Music")
+                            }
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -1290,15 +1550,15 @@ private fun FeedClipRowCard(
                 }
                 IconButton(
                     onClick = onExtractAudio,
-                    enabled = isOffline || isAudioOffline || isFullyCached,
+                    enabled = isOffline || isAudioOffline || isFullyCached || isYtMusic,
                     modifier = Modifier
-                        .alpha(if (isOffline || isAudioOffline || isFullyCached) 1f else 0.4f)
+                        .alpha(if (isOffline || isAudioOffline || isFullyCached || isYtMusic) 1f else 0.4f)
                         .testTag("clip_audio_${clip.id}")
                 ) {
                     Icon(
                         Icons.Rounded.Headphones,
-                        contentDescription = "Extract or play audio",
-                        tint = if (isAudioOffline) extendedColors.audioIndigo else MaterialTheme.colorScheme.onSurfaceVariant
+                        contentDescription = if (isYtMusic && !isAudioOffline) "Cache YouTube Music audio only" else "Extract or play audio",
+                        tint = if (isAudioOffline || isYtMusic) extendedColors.audioIndigo else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 if ((isOffline || isOfflineBroken) && !clip.id.startsWith("local_") && !clip.id.startsWith("cut_")) {

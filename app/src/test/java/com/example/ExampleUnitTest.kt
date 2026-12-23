@@ -23,6 +23,7 @@ import com.example.data.media.calculateCacheCoverage
 import com.example.data.media.computeSpanReadSlices
 import com.example.data.media.isValidLocalMediaFile
 import com.example.data.media.validateExportedMediaFile
+import com.example.data.model.YouTubeFeedClip
 import com.example.data.media.validateMediaHeaderAndSize
 import com.example.data.media.computeWriterProgressPercent
 import com.example.data.media.countActiveCacheJobs
@@ -2676,5 +2677,705 @@ class ExampleUnitTest {
                 "https://inv.example.org/latest_version?id=3Y4MWULrLto&itag=18&local=true"
             )
         )
+    }
+
+    @Test
+    fun retryQueueManager_upsertSerializeAndNetworkResume_workAsExpected() {
+        val sampleClip = com.example.data.model.YouTubeFeedClip(
+            id = "yt_abc123",
+            title = "Sample Clip",
+            channelName = "Test Channel",
+            sourceUrl = "https://www.youtube.com/watch?v=abc123",
+            youtubeVideoId = "abc123",
+            thumbnailUrl = "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+            durationSeconds = 215L
+        )
+        val localClip = sampleClip.copy(id = "local_999")
+
+        // Local/trimmed clips are ignored
+        val afterLocal = com.example.data.media.upsertRetryQueueEntry(
+            existing = emptyList(),
+            clip = localClip,
+            autoSaveToStorage = true,
+            autoExtractAudio = false,
+            preferAudioOnly = false,
+            errorMessage = "fail"
+        )
+        assertTrue(afterLocal.isEmpty())
+
+        // Upsert increments retryCount and keeps latest error/options
+        val first = com.example.data.media.upsertRetryQueueEntry(
+            existing = emptyList(),
+            clip = sampleClip,
+            autoSaveToStorage = true,
+            autoExtractAudio = false,
+            preferAudioOnly = false,
+            errorMessage = "timeout 1",
+            nowMs = 1000L
+        )
+        assertEquals(1, first.size)
+        assertEquals(1, first.first().retryCount)
+
+        val second = com.example.data.media.upsertRetryQueueEntry(
+            existing = first,
+            clip = sampleClip,
+            autoSaveToStorage = true,
+            autoExtractAudio = false,
+            preferAudioOnly = true,
+            errorMessage = "timeout 2",
+            nowMs = 2000L
+        )
+        assertEquals(1, second.size)
+        assertEquals(2, second.first().retryCount)
+        assertTrue(second.first().preferAudioOnly)
+        assertEquals("timeout 2", second.first().lastError)
+        assertEquals(1000L, second.first().queuedAtMs)
+
+        // Cap auto-retries at maxAutoAttempts
+        val third = com.example.data.media.upsertRetryQueueEntry(
+            existing = second,
+            clip = sampleClip,
+            autoSaveToStorage = true,
+            autoExtractAudio = false,
+            preferAudioOnly = true,
+            errorMessage = "timeout 3"
+        )
+        assertTrue(com.example.data.media.selectEligibleAutoRetryEntries(second, maxAutoAttempts = 3).isNotEmpty())
+        assertTrue(com.example.data.media.selectEligibleAutoRetryEntries(third, maxAutoAttempts = 3).isEmpty())
+
+        // Serialization round-trip
+        val encoded = com.example.data.media.encodeRetryQueueEntries(third)
+        val decoded = com.example.data.media.decodeRetryQueueEntries(encoded)
+        assertEquals(third, decoded)
+        assertTrue(com.example.data.media.decodeRetryQueueEntries("{bad").isEmpty())
+
+        // Network-change auto-resume gating
+        assertTrue(
+            com.example.data.media.shouldAutoResumeOnNetworkChange(
+                previousSignature = null,
+                currentSignature = "1:WIFI",
+                isValidatedInternet = true,
+                hasPendingAutoEntries = true,
+                autoResumeEnabled = true
+            )
+        )
+        assertTrue(
+            com.example.data.media.shouldAutoResumeOnNetworkChange(
+                previousSignature = "1:WIFI",
+                currentSignature = "2:CELLULAR",
+                isValidatedInternet = true,
+                hasPendingAutoEntries = true,
+                autoResumeEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.data.media.shouldAutoResumeOnNetworkChange(
+                previousSignature = "1:WIFI",
+                currentSignature = "1:WIFI",
+                isValidatedInternet = true,
+                hasPendingAutoEntries = true,
+                autoResumeEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.data.media.shouldAutoResumeOnNetworkChange(
+                previousSignature = "1:WIFI",
+                currentSignature = "2:CELLULAR",
+                isValidatedInternet = false,
+                hasPendingAutoEntries = true,
+                autoResumeEnabled = true
+            )
+        )
+        assertFalse(
+            com.example.data.media.shouldAutoResumeOnNetworkChange(
+                previousSignature = "1:WIFI",
+                currentSignature = "2:CELLULAR",
+                isValidatedInternet = true,
+                hasPendingAutoEntries = true,
+                autoResumeEnabled = false
+            )
+        )
+    }
+
+    @Test
+    fun downloadQualityAndAdaptiveHeightScoring_workAsExpected() {
+        assertEquals(com.example.data.local.DownloadQuality.AUTO, com.example.data.local.DownloadQuality.fromId(null))
+        assertEquals(com.example.data.local.DownloadQuality.AUTO, com.example.data.local.DownloadQuality.fromId("unknown"))
+        assertEquals(com.example.data.local.DownloadQuality.Q_720P, com.example.data.local.DownloadQuality.fromId("720p"))
+        assertEquals(com.example.data.local.DownloadQuality.Q_480P, com.example.data.local.DownloadQuality.fromId("480P"))
+        assertEquals(com.example.data.local.DownloadQuality.Q_360P, com.example.data.local.DownloadQuality.fromId("360p"))
+        assertEquals(com.example.data.local.DownloadQuality.AUDIO_ONLY, com.example.data.local.DownloadQuality.fromId("audio"))
+
+        // Auto prefers <= 720p highest
+        assertTrue(
+            com.example.data.remote.scoreAdaptiveVideoHeight(720, 0) >
+                com.example.data.remote.scoreAdaptiveVideoHeight(480, 0)
+        )
+        // Cap at 480p prefers 480p over 720p and 360p
+        assertTrue(
+            com.example.data.remote.scoreAdaptiveVideoHeight(480, 480) >
+                com.example.data.remote.scoreAdaptiveVideoHeight(720, 480)
+        )
+        assertTrue(
+            com.example.data.remote.scoreAdaptiveVideoHeight(480, 480) >
+                com.example.data.remote.scoreAdaptiveVideoHeight(360, 480)
+        )
+        // Cap at 360p prefers 360p over 720p
+        assertTrue(
+            com.example.data.remote.scoreAdaptiveVideoHeight(360, 360) >
+                com.example.data.remote.scoreAdaptiveVideoHeight(720, 360)
+        )
+    }
+
+    @Test
+    fun findLibraryCleanupCandidates_detectsBrokenAndDuplicateEntriesAndKeepsHealthiest() {
+        val existingHealthy = java.io.File.createTempFile("cleanup_ok", ".mp4").apply {
+            writeBytes(ByteArray(1024) { 1 })
+            deleteOnExit()
+        }
+        val existingSmall = java.io.File.createTempFile("cleanup_small", ".mp4").apply {
+            writeBytes(ByteArray(256) { 2 })
+            deleteOnExit()
+        }
+        val missingFile = "/tmp/does_not_exist_${System.nanoTime()}.mp4"
+
+        val items = listOf(
+            // Broken missing file
+            com.example.data.model.MediaItemEntity(
+                id = "yt_missing01",
+                title = "Missing Video",
+                channelName = "Chan",
+                sourceUrl = "https://www.youtube.com/watch?v=missing01",
+                localVideoPath = missingFile,
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED,
+                downloadedBytes = 5_000_000L
+            ),
+            // Duplicate YouTube ID: keep video+audio copy, flag smaller copy
+            com.example.data.model.MediaItemEntity(
+                id = "yt_dupABC12345",
+                title = "Song One (Official)",
+                channelName = "Artist A",
+                sourceUrl = "https://www.youtube.com/watch?v=dupABC12345",
+                youtubeVideoId = "dupABC12345",
+                localVideoPath = existingHealthy.absolutePath,
+                localAudioPath = existingHealthy.absolutePath,
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED,
+                audioExtractionStatus = com.example.data.model.ExtractionStatus.COMPLETED,
+                downloadedBytes = 10_000_000L
+            ),
+            com.example.data.model.MediaItemEntity(
+                id = "local_dup_copy",
+                title = "Song One",
+                channelName = "Artist A",
+                sourceUrl = "https://youtu.be/dupABC12345",
+                localVideoPath = existingSmall.absolutePath,
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED,
+                downloadedBytes = 3_000_000L
+            ),
+            // User-created cut_ trim must NOT be flagged as duplicate
+            com.example.data.model.MediaItemEntity(
+                id = "cut_ringtone_1",
+                title = "Song One",
+                channelName = "Artist A",
+                sourceUrl = "",
+                localAudioPath = existingSmall.absolutePath,
+                audioExtractionStatus = com.example.data.model.ExtractionStatus.COMPLETED,
+                downloadedBytes = 500_000L
+            )
+        )
+
+        val candidates = com.example.data.media.findLibraryCleanupCandidates(
+            allMedia = items,
+            fileValidator = { file, _, _ -> file != null && file.exists() && file.length() > 0L }
+        )
+
+        assertEquals(2, candidates.size)
+        val broken = candidates.firstOrNull { it.mediaId == "yt_missing01" }
+        val duplicate = candidates.firstOrNull { it.mediaId == "local_dup_copy" }
+        assertTrue(broken?.kind == com.example.data.media.CleanupCandidateKind.BROKEN_FILE)
+        assertTrue(duplicate?.kind == com.example.data.media.CleanupCandidateKind.DUPLICATE_ENTRY)
+        assertEquals("Song One (Official)", duplicate?.keptTitle)
+        assertTrue(candidates.none { it.mediaId == "cut_ringtone_1" })
+        assertTrue(candidates.none { it.mediaId == "yt_dupABC12345" })
+    }
+
+    @Test
+    fun miniPlayerWidgetDisplayText_handlesEmptyAndPopulatedSnapshots() {
+        val emptySnapshot = com.example.widget.MiniPlayerWidgetSnapshot()
+        assertFalse(emptySnapshot.hasTrack)
+        assertEquals(
+            "Nothing playing" to "Tap to open Offline Video Tube",
+            com.example.widget.resolveWidgetDisplayText(
+                snapshot = emptySnapshot,
+                emptyTitle = "Nothing playing",
+                emptySubtitle = "Tap to open Offline Video Tube"
+            )
+        )
+
+        val noArtistSnapshot = com.example.widget.MiniPlayerWidgetSnapshot(
+            mediaId = "yt_12345678901",
+            title = "Roadtrip Mix",
+            artist = "   ",
+            isPlaying = true
+        )
+        assertTrue(noArtistSnapshot.hasTrack)
+        assertEquals(
+            "Roadtrip Mix" to "Offline Video Tube",
+            com.example.widget.resolveWidgetDisplayText(
+                snapshot = noArtistSnapshot,
+                emptyTitle = "Nothing playing",
+                emptySubtitle = "Tap to open Offline Video Tube"
+            )
+        )
+
+        val fullSnapshot = com.example.widget.MiniPlayerWidgetSnapshot(
+            mediaId = "yt_12345678901",
+            title = "Midnight Drive",
+            artist = "Synth Channel",
+            artworkUri = "https://example.com/thumb.jpg",
+            isPlaying = true
+        )
+        assertEquals(
+            "Midnight Drive" to "Synth Channel",
+            com.example.widget.resolveWidgetDisplayText(
+                snapshot = fullSnapshot,
+                emptyTitle = "Nothing playing",
+                emptySubtitle = "Tap to open Offline Video Tube"
+            )
+        )
+    }
+
+    @Test
+    fun buildSmartPlaylists_groupsPlayableOfflineItemsAndSkipsEmpty() {
+        val onlineOnly = com.example.data.model.MediaItemEntity(
+            id = "online_1",
+            title = "Not Saved",
+            channelName = "Ch",
+            sourceUrl = "https://youtube.com/watch?v=1",
+            durationSeconds = 900L,
+            watchedAt = 5000L,
+            createdAt = 5000L
+        )
+        val audioOnlyShort = com.example.data.model.MediaItemEntity(
+            id = "audio_1",
+            title = "Short MP3",
+            channelName = "Ch A",
+            sourceUrl = "https://youtube.com/watch?v=2",
+            localAudioPath = "/tmp/a1.mp3",
+            durationSeconds = 120L,
+            watchedAt = 0L,
+            createdAt = 2000L
+        )
+        val videoLong = com.example.data.model.MediaItemEntity(
+            id = "video_1",
+            title = "Long Talk",
+            channelName = "Ch B",
+            sourceUrl = "https://youtube.com/watch?v=3",
+            localVideoPath = "/tmp/v1.mp4",
+            durationSeconds = 780L,
+            watchedAt = 4000L,
+            createdAt = 3000L
+        )
+
+        val smart = com.example.data.media.buildSmartPlaylists(
+            listOf(onlineOnly, audioOnlyShort, videoLong)
+        )
+        val byKind = smart.associateBy { it.kind }
+
+        assertEquals(
+            listOf("video_1", "audio_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.RECENTLY_ADDED]?.items?.map { it.id }
+        )
+        assertEquals(
+            listOf("video_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.RECENTLY_PLAYED]?.items?.map { it.id }
+        )
+        assertEquals(
+            listOf("audio_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.AUDIO_ONLY]?.items?.map { it.id }
+        )
+        assertEquals(true, byKind[com.example.data.media.SmartPlaylistKind.AUDIO_ONLY]?.preferAudioOnly)
+        assertEquals(
+            listOf("video_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.OFFLINE_VIDEOS]?.items?.map { it.id }
+        )
+        assertEquals(
+            listOf("video_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.LONG_PLAYS]?.items?.map { it.id }
+        )
+        assertEquals(
+            listOf("audio_1"),
+            byKind[com.example.data.media.SmartPlaylistKind.QUICK_CLIPS]?.items?.map { it.id }
+        )
+        assertTrue(com.example.data.media.buildSmartPlaylists(listOf(onlineOnly)).isEmpty())
+    }
+
+    @Test
+    fun findBestRingtoneSegment_detectsLoudestWindowAndHandlesEdgeCases() {
+        // 100 bins across 100_000 ms (1000 ms per bin). Chorus peak is at bins 50..79.
+        val peaks = MutableList(100) { 0.1f }.apply {
+            for (i in 50..79) this[i] = 0.95f
+        }
+        val (startMs, endMs) = com.example.data.media.findBestRingtoneSegment(
+            peaks = peaks,
+            durationMs = 100_000L,
+            targetDurationMs = 30_000L
+        )
+        assertEquals(30_000L, endMs - startMs)
+        assertTrue("Expected chorus near 50s, got $startMs", startMs in 48_000L..52_000L)
+
+        // Short audio returns full span.
+        assertEquals(
+            0L to 12_000L,
+            com.example.data.media.findBestRingtoneSegment(
+                peaks = listOf(0.2f, 0.9f),
+                durationMs = 12_000L,
+                targetDurationMs = 30_000L
+            )
+        )
+
+        // Empty peaks skips ~15% intro safely.
+        val (fallbackStart, fallbackEnd) = com.example.data.media.findBestRingtoneSegment(
+            peaks = emptyList(),
+            durationMs = 100_000L,
+            targetDurationMs = 30_000L
+        )
+        assertEquals(15_000L, fallbackStart)
+        assertEquals(45_000L, fallbackEnd)
+
+        val suggestion = com.example.data.media.buildSmartRingtoneSuggestion(
+            peaks = peaks,
+            durationMs = 100_000L,
+            preset = com.example.data.media.SmartRingtonePreset.ALERT_15S
+        )
+        assertEquals(15_000L, suggestion.endMs - suggestion.startMs)
+        assertTrue(suggestion.averageEnergy > 0.8f)
+    }
+
+    @Test
+    fun customMirrors_normalizeMergeDirectoryAndBackup() {
+        // Normalization handles missing scheme, trailing slash, path/query/fragment, and default ports
+        assertEquals(
+            "https://invidious.example.com",
+            com.example.data.local.normalizeCustomMirrorUrl("  INVIDIOUS.Example.com/watch?v=abc#top  ")
+        )
+        assertEquals(
+            "http://localhost:3000",
+            com.example.data.local.normalizeCustomMirrorUrl("http://localhost:3000/api/v1/stats")
+        )
+        assertEquals(
+            "https://piped.example.org",
+            com.example.data.local.normalizeCustomMirrorUrl("https://piped.example.org:443/")
+        )
+        assertEquals(
+            "http://my.mirror.local",
+            com.example.data.local.normalizeCustomMirrorUrl("http://my.mirror.local:80/")
+        )
+
+        // Rejects invalid schemes, credentials, blanks, whitespace, and malformed hosts
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl(""))
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl("ftp://mirror.example.com"))
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl("javascript:alert(1)"))
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl("https://user:pass@mirror.example.com"))
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl("not a url"))
+        assertNull(com.example.data.local.normalizeCustomMirrorUrl("justword"))
+
+        assertEquals("Piped", com.example.data.local.normalizeCustomMirrorKind("piped"))
+        assertEquals("Cobalt", com.example.data.local.normalizeCustomMirrorKind("COBALT"))
+        assertEquals("Invidious", com.example.data.local.normalizeCustomMirrorKind("unknown"))
+
+        // Merging deduplicates by origin and updates kind while keeping newest first
+        val first = com.example.data.local.mergeCustomMirror(
+            emptyList(),
+            "piped.myhost.org/",
+            "Piped"
+        )!!
+        assertEquals(
+            listOf(com.example.data.local.CustomMirrorEntry("https://piped.myhost.org", "Piped")),
+            first
+        )
+        val second = com.example.data.local.mergeCustomMirror(
+            first,
+            "https://inv.myhost.org",
+            "Invidious"
+        )!!
+        val updated = com.example.data.local.mergeCustomMirror(
+            second,
+            "https://PIPED.myhost.org/streams",
+            "Cobalt"
+        )!!
+        assertEquals(2, updated.size)
+        assertEquals("https://piped.myhost.org", updated[0].origin)
+        assertEquals("Cobalt", updated[0].kind)
+
+        // YouTubeFeedService includes custom mirrors in snapshot and embed URLs by kind
+        try {
+            feedService.setCustomMirrors(
+                listOf(
+                    com.example.data.local.CustomMirrorEntry("https://custom-inv.example.test", "Invidious"),
+                    com.example.data.local.CustomMirrorEntry("https://custom-piped.example.test", "Piped"),
+                    com.example.data.local.CustomMirrorEntry("https://custom-cobalt.example.test", "Cobalt")
+                )
+            )
+            val snapshot = YouTubeFeedService.getMirrorDirectorySnapshot(videoId = "dQw4w9WgXcQ")
+            val invEntry = snapshot.entries.firstOrNull { it.origin == "https://custom-inv.example.test" }
+            val pipedEntry = snapshot.entries.firstOrNull { it.origin == "https://custom-piped.example.test" }
+            assertTrue(invEntry != null && invEntry.isCustom && invEntry.kind == "Invidious")
+            assertTrue(pipedEntry != null && pipedEntry.isCustom && pipedEntry.kind == "Piped")
+            val embeds = YouTubeFeedService.buildMirrorEmbedUrls("dQw4w9WgXcQ")
+            assertTrue(embeds.any { it.startsWith("https://custom-inv.example.test/embed/dQw4w9WgXcQ") })
+            assertTrue(embeds.any { it.startsWith("https://custom-piped.example.test/embed/dQw4w9WgXcQ") })
+            assertFalse(embeds.any { it.startsWith("https://custom-cobalt.example.test/") })
+        } finally {
+            feedService.setCustomMirrors(emptyList())
+        }
+
+        // Backup round-trips customMirrors and defaults cleanly when missing
+        val jsonCodec = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val backup = AppSettingsBackup(
+            themePreference = "SYSTEM",
+            audioQualityKbps = 320,
+            autoExtractAudioOnDownload = false,
+            audioAnimationMode = "ANIMATED",
+            backgroundPlaybackEnabled = true,
+            audioVisualizerStyle = "Vinyl Video",
+            customMirrors = listOf(
+                com.example.data.local.CustomMirrorEntry("https://custom-inv.example.test", "Invidious")
+            ),
+            recentSearches = emptyList(),
+            youtubeCookieHeader = null
+        )
+        val decoded = jsonCodec.decodeFromString<AppSettingsBackup>(jsonCodec.encodeToString(backup))
+        assertEquals(backup.customMirrors, decoded.customMirrors)
+    }
+
+    @Test
+    fun youtubeMusicUrl_extractsIdAndRecognizesPlatform() {
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", feedService.extractYouTubeId("https://music.youtube.com/track/dQw4w9WgXcQ?si=abc"))
+
+        val clip = kotlinx.coroutines.runBlocking {
+            feedService.resolveInputUrl("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        }
+        assertTrue(clip != null)
+        assertEquals("yt_dQw4w9WgXcQ", clip?.id)
+        assertEquals("YouTube Music", clip?.platformName)
+        assertEquals("https://music.youtube.com/watch?v=dQw4w9WgXcQ", clip?.sourceUrl)
+    }
+
+    @Test
+    fun isLikelyMusicVideoClip_detectsVideosAndAllowsAudio() {
+        val officialVideo = YouTubeFeedClip(
+            id = "yt_11111111111",
+            title = "Blinding Lights (Official Music Video)",
+            channelName = "TheWeekndVEVO",
+            sourceUrl = "https://www.youtube.com/watch?v=11111111111",
+            embedUrl = "",
+            platformName = "YouTube",
+            youtubeVideoId = "11111111111",
+            durationSeconds = 260L
+        )
+        val mvClip = officialVideo.copy(id = "yt_22222222222", title = "Song Name [MV]")
+        val liveClip = officialVideo.copy(id = "yt_33333333333", title = "Song Name (Live at Wembley)")
+        val officialAudio = officialVideo.copy(
+            id = "yt_44444444444",
+            title = "Blinding Lights (Official Audio)",
+            channelName = "The Weeknd - Topic"
+        )
+        val ytmSong = officialVideo.copy(
+            id = "yt_55555555555",
+            title = "Blinding Lights",
+            channelName = "The Weeknd",
+            platformName = "YouTube Music"
+        )
+
+        assertTrue(YouTubeFeedService.isLikelyMusicVideoClip(officialVideo))
+        assertTrue(YouTubeFeedService.isLikelyMusicVideoClip(mvClip))
+        assertTrue(YouTubeFeedService.isLikelyMusicVideoClip(liveClip))
+        assertFalse(YouTubeFeedService.isLikelyMusicVideoClip(officialAudio))
+        assertFalse(YouTubeFeedService.isLikelyMusicVideoClip(ytmSong))
+    }
+
+    @Test
+    fun rankYouTubeAudioResults_prioritizesAudioAndTopicOverMusicVideos() {
+        val musicVideo = YouTubeFeedClip(
+            id = "yt_vid00000001",
+            title = "Sunset Drive (Official Music Video)",
+            channelName = "ArtistVEVO",
+            sourceUrl = "https://www.youtube.com/watch?v=vid00000001",
+            embedUrl = "",
+            platformName = "YouTube",
+            youtubeVideoId = "vid00000001",
+            durationSeconds = 240L
+        )
+        val liveClip = YouTubeFeedClip(
+            id = "yt_vid00000002",
+            title = "Sunset Drive Live at Tokyo",
+            channelName = "Artist Concerts",
+            sourceUrl = "https://www.youtube.com/watch?v=vid00000002",
+            embedUrl = "",
+            platformName = "YouTube",
+            youtubeVideoId = "vid00000002",
+            durationSeconds = 290L
+        )
+        val officialAudio = YouTubeFeedClip(
+            id = "yt_aud00000001",
+            title = "Sunset Drive (Official Audio)",
+            channelName = "Artist",
+            sourceUrl = "https://www.youtube.com/watch?v=aud00000001",
+            embedUrl = "",
+            platformName = "YouTube",
+            youtubeVideoId = "aud00000001",
+            durationSeconds = 210L
+        )
+        val topicTrack = YouTubeFeedClip(
+            id = "yt_top00000001",
+            title = "Sunset Drive",
+            channelName = "Artist - Topic",
+            sourceUrl = "https://www.youtube.com/watch?v=top00000001",
+            embedUrl = "",
+            platformName = "YouTube",
+            youtubeVideoId = "top00000001",
+            durationSeconds = 205L
+        )
+        val ytmTrack = YouTubeFeedClip(
+            id = "yt_ytm00000001",
+            title = "Sunset Drive",
+            channelName = "Artist",
+            sourceUrl = "https://music.youtube.com/watch?v=ytm00000001",
+            embedUrl = "",
+            platformName = "YouTube Music",
+            youtubeVideoId = "ytm00000001",
+            durationSeconds = 205L
+        )
+
+        // Input deliberately starts with video clips
+        val ranked = YouTubeFeedService.rankYouTubeAudioResults(
+            listOf(musicVideo, liveClip, officialAudio, topicTrack, ytmTrack),
+            query = "Sunset Drive"
+        )
+        assertEquals("yt_ytm00000001", ranked[0].id)
+        assertEquals("yt_top00000001", ranked[1].id)
+        assertEquals("yt_aud00000001", ranked[2].id)
+        // Video clips must appear strictly after all audio tracks
+        assertTrue(ranked.indexOfFirst { it.id == "yt_vid00000001" } >= 3)
+        assertTrue(ranked.indexOfFirst { it.id == "yt_vid00000002" } >= 3)
+
+        // Clean title helper strips common video suffixes
+        assertEquals(
+            "Sunset Drive",
+            YouTubeFeedService.cleanTitleForAudioLookup("Sunset Drive (Official Music Video) [4K]")
+        )
+
+        // Explicit live query does not penalize live performance below studio video with lower match
+        val liveRanked = YouTubeFeedService.rankYouTubeAudioResults(
+            listOf(musicVideo, liveClip),
+            query = "Sunset Drive live"
+        )
+        assertEquals("yt_vid00000002", liveRanked.first().id)
+    }
+
+    @Test
+    fun parseYouTubeMusicSearchJsonExtended_extractsSongAndContinuation() {
+        val sampleJson = """
+            {
+              "contents": {
+                "tabbedSearchResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "musicShelfRenderer": {
+                              "contents": [{
+                                "musicResponsiveListItemRenderer": {
+                                  "playlistItemData": { "videoId": "abc123DEF45" },
+                                  "thumbnail": {
+                                    "musicThumbnailRenderer": {
+                                      "thumbnail": {
+                                        "thumbnails": [
+                                          { "url": "//lh3.googleusercontent.com/cover=w120-h120" }
+                                        ]
+                                      }
+                                    }
+                                  },
+                                  "flexColumns": [
+                                    {
+                                      "musicResponsiveListItemFlexColumnRenderer": {
+                                        "text": { "runs": [{ "text": "Midnight City" }] }
+                                      }
+                                    },
+                                    {
+                                      "musicResponsiveListItemFlexColumnRenderer": {
+                                        "text": {
+                                          "runs": [
+                                            { "text": "Song" },
+                                            { "text": " • " },
+                                            { "text": "M83" },
+                                            { "text": " • " },
+                                            { "text": "Hurry Up, We're Dreaming" },
+                                            { "text": " • " },
+                                            { "text": "4:04" }
+                                          ]
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }],
+                              "continuations": [{
+                                "nextContinuationData": { "continuation": "NEXT_YTM_TOKEN_1" }
+                              }]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = feedService.parseYouTubeMusicSearchJsonExtended(sampleJson)
+        assertTrue(parsed.isYtMusic)
+        assertEquals("NEXT_YTM_TOKEN_1", parsed.continuationToken)
+        assertEquals(1, parsed.clips.size)
+        val clip = parsed.clips.first()
+        assertEquals("yt_abc123DEF45", clip.id)
+        assertEquals("Midnight City", clip.title)
+        assertEquals("M83", clip.channelName)
+        assertEquals("YouTube Music", clip.platformName)
+        assertEquals("https://music.youtube.com/watch?v=abc123DEF45", clip.sourceUrl)
+        assertEquals("https://lh3.googleusercontent.com/cover=w120-h120", clip.thumbnailUrl)
+        assertEquals(244L, clip.durationSeconds)
+        assertEquals("Hurry Up, We're Dreaming", clip.publishedLabel)
+    }
+
+    @Test
+    fun parsePipedMusicSearchJson_extractsAudioTracks() {
+        val sampleJson = """
+            {
+              "items": [
+                {
+                  "url": "/watch?v=xyz987ABC12",
+                  "title": "Instant Crush",
+                  "uploaderName": "Daft Punk",
+                  "thumbnail": "https://img.example.test/cover.jpg",
+                  "duration": 337
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = feedService.parsePipedMusicSearchJson(sampleJson)
+        assertEquals(1, parsed.size)
+        val clip = parsed.first()
+        assertEquals("yt_xyz987ABC12", clip.id)
+        assertEquals("Instant Crush", clip.title)
+        assertEquals("Daft Punk", clip.channelName)
+        assertEquals("YouTube Music", clip.platformName)
+        assertEquals(337L, clip.durationSeconds)
+        assertEquals("https://music.youtube.com/watch?v=xyz987ABC12", clip.sourceUrl)
     }
 }

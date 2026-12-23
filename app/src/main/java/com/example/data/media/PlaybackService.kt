@@ -6,6 +6,8 @@ import android.webkit.CookieManager
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -17,6 +19,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
 import com.example.data.local.UserPreferencesRepository
+import com.example.widget.MiniPlayerWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +48,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         val cookieHeader = runCatching {
             val manager = CookieManager.getInstance()
             manager.getCookie("https://www.youtube.com") ?: manager.getCookie("https://m.youtube.com")
@@ -98,6 +102,22 @@ class PlaybackService : MediaSessionService() {
                     virtualizerStrength = lastVirtualizer,
                     loudnessNormalized = lastLoudnessNormalized
                 )
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                pushWidgetSnapshot(player)
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                pushWidgetSnapshot(player)
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                pushWidgetSnapshot(player)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                pushWidgetSnapshot(player)
             }
         })
 
@@ -155,6 +175,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        MiniPlayerWidgetProvider.updatePlayStateOnly(applicationContext, isPlaying = false)
         equalizerManager.release()
         activeExoPlayer = null
         serviceScope.cancel()
@@ -164,5 +188,70 @@ class PlaybackService : MediaSessionService() {
             mediaSession = null
         }
         super.onDestroy()
+    }
+
+    private fun pushWidgetSnapshot(player: Player) {
+        val current = player.currentMediaItem
+        val meta = current?.mediaMetadata ?: player.mediaMetadata
+        val title = meta.title?.toString()?.takeIf { it.isNotBlank() }
+        val artist = meta.artist?.toString()?.takeIf { it.isNotBlank() }
+        val artwork = meta.artworkUri?.toString()?.takeIf { it.isNotBlank() }
+        if (current != null || title != null) {
+            MiniPlayerWidgetProvider.updateFromPlayback(
+                context = applicationContext,
+                mediaId = current?.mediaId,
+                title = title,
+                artist = artist,
+                artworkUri = artwork,
+                isPlaying = player.isPlaying
+            )
+        } else {
+            MiniPlayerWidgetProvider.updatePlayStateOnly(applicationContext, isPlaying = false)
+        }
+    }
+
+    private fun performWidgetAction(action: String): Boolean {
+        val player = activeExoPlayer ?: return false
+        if (player.mediaItemCount == 0) return false
+        when (action) {
+            MiniPlayerWidgetProvider.ACTION_PLAY_PAUSE -> {
+                if (player.isPlaying) {
+                    player.pause()
+                } else {
+                    if (player.playbackState == Player.STATE_ENDED) {
+                        player.seekTo(0L)
+                    }
+                    player.prepare()
+                    player.play()
+                }
+            }
+            MiniPlayerWidgetProvider.ACTION_PREVIOUS -> {
+                if (player.currentPosition > 3_000L || !player.hasPreviousMediaItem()) {
+                    player.seekTo(0L)
+                } else {
+                    player.seekToPreviousMediaItem()
+                }
+            }
+            MiniPlayerWidgetProvider.ACTION_NEXT -> {
+                if (player.hasNextMediaItem()) {
+                    player.seekToNextMediaItem()
+                } else {
+                    player.seekTo(0L)
+                }
+            }
+            else -> return false
+        }
+        pushWidgetSnapshot(player)
+        return true
+    }
+
+    companion object {
+        @Volatile
+        private var activeInstance: PlaybackService? = null
+
+        fun handleWidgetAction(action: String): Boolean {
+            val service = activeInstance ?: return false
+            return service.performWidgetAction(action)
+        }
     }
 }

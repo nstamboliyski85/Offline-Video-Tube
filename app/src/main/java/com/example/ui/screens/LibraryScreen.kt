@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.CreateNewFolder
@@ -53,6 +55,9 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,6 +91,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.media.CleanupCandidate
+import com.example.data.media.CleanupCandidateKind
 import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.formatSavedLocationSummary
 import com.example.data.media.isValidLocalMediaFile
@@ -105,6 +112,13 @@ import com.example.ui.theme.LocalExtendedColors
 import com.example.ui.util.formatBytes
 import kotlinx.coroutines.launch
 import java.io.File
+
+private enum class LibrarySortOrder(val label: String) {
+    RECENT("Recent"),
+    TITLE_AZ("A–Z"),
+    SIZE_DESC("Largest"),
+    DURATION_DESC("Longest")
+}
 
 @Composable
 fun LibraryScreen(
@@ -156,8 +170,12 @@ fun LibraryScreen(
     onPlayNext: (MediaItemEntity) -> Unit = {},
     onAddToQueue: (MediaItemEntity) -> Unit = {},
     onRepeatDownload: (MediaItemEntity) -> Unit = {},
+    onAudioOnlyFallback: (MediaItemEntity) -> Unit = {},
     onScanDeviceFolders: () -> Unit = {},
     isScanningFolders: Boolean = false,
+    cleanupCandidates: List<CleanupCandidate> = emptyList(),
+    onCleanupItems: (Set<String>) -> Unit = {},
+    onBatchConvertMissingAudio: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val uiScope = rememberCoroutineScope()
@@ -170,6 +188,8 @@ fun LibraryScreen(
     var editingPlaylist by remember { mutableStateOf<PlaylistWithItems?>(null) }
     var movingPlaylist by remember { mutableStateOf<PlaylistWithItems?>(null) }
     var showAddClipsToFolderId by remember { mutableStateOf<Long?>(null) }
+    var showCleanupDialog by remember { mutableStateOf(false) }
+    var sortOrder by remember { mutableStateOf(LibrarySortOrder.RECENT) }
 
     val folderEntities = remember(folders) { folders.map { it.folder } }
 
@@ -226,16 +246,38 @@ fun LibraryScreen(
             }
         }
 
-        val visibleItems = remember(allMedia, offlineVideos, offlineAudio, filter, searchQuery) {
+        val visibleItems = remember(allMedia, offlineVideos, offlineAudio, filter, searchQuery, sortOrder) {
             val base = when (filter) {
                 LibraryFilter.ALL -> allMedia
                 LibraryFilter.VIDEOS -> offlineVideos
                 LibraryFilter.AUDIO -> offlineAudio
                 LibraryFilter.PLAYLISTS -> emptyList()
             }
-            if (searchQuery.isBlank()) base
+            val q = searchQuery.trim()
+            val searched = if (q.isBlank()) base
             else base.filter {
-                it.title.contains(searchQuery, true) || it.channelName.contains(searchQuery, true)
+                it.title.contains(q, true) || it.channelName.contains(q, true)
+            }
+            when (sortOrder) {
+                LibrarySortOrder.RECENT -> searched.sortedByDescending { maxOf(it.watchedAt, it.createdAt) }
+                LibrarySortOrder.TITLE_AZ -> searched.sortedBy { it.title.lowercase() }
+                LibrarySortOrder.SIZE_DESC -> searched.sortedByDescending { it.downloadedBytes }
+                LibrarySortOrder.DURATION_DESC -> searched.sortedByDescending { it.durationSeconds }
+            }
+        }
+
+        val visibleFolders = remember(folders, playlists, searchQuery) {
+            val q = searchQuery.trim()
+            if (q.isBlank()) folders
+            else folders.filter { entry ->
+                entry.folder.name.contains(q, true) ||
+                    entry.folder.description.contains(q, true) ||
+                    entry.items.any { it.title.contains(q, true) || it.channelName.contains(q, true) } ||
+                    playlists.any { pl ->
+                        pl.playlist.folderId == entry.folder.id &&
+                            (pl.playlist.name.contains(q, true) ||
+                                pl.items.any { it.title.contains(q, true) })
+                    }
             }
         }
 
@@ -253,18 +295,57 @@ fun LibraryScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
                 ) {
-                    Text(
-                        text = "${offlineVideos.size} videos • ${offlineAudio.size} audio • ${formatBytes(totalOfflineBytes)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                        Text(
+                            text = "${offlineVideos.size} videos • ${offlineAudio.size} audio • ${formatBytes(totalOfflineBytes)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { showCleanupDialog = true },
+                        modifier = Modifier.testTag("library_cleanup_button")
+                    ) {
+                        if (cleanupCandidates.isNotEmpty()) {
+                            BadgedBox(
+                                badge = {
+                                    Badge {
+                                        Text(
+                                            text = if (cleanupCandidates.size > 99) "99+" else cleanupCandidates.size.toString()
+                                        )
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CleaningServices,
+                                    contentDescription = "Clean up broken or duplicate items"
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.CleaningServices,
+                                contentDescription = "Clean up broken or duplicate items"
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onScanDeviceFolders,
                         enabled = !isScanningFolders,
@@ -342,6 +423,120 @@ fun LibraryScreen(
                 )
             }
 
+            // One-tap Batch MP3 Conversion banner
+            val missingMp3Videos = remember(offlineVideos) {
+                offlineVideos.filter {
+                    it.isOfflineVideoAvailable &&
+                        !it.isOfflineAudioAvailable &&
+                        it.audioExtractionStatus != ExtractionStatus.EXTRACTING
+                }
+            }
+            val activelyExtracting = remember(offlineVideos) {
+                offlineVideos.filter { it.audioExtractionStatus == ExtractionStatus.EXTRACTING }
+            }
+            AnimatedVisibility(
+                visible = filter != LibraryFilter.PLAYLISTS &&
+                    selectedBatchIds.isEmpty() &&
+                    (missingMp3Videos.isNotEmpty() || activelyExtracting.isNotEmpty())
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
+                            RoundedCornerShape(16.dp)
+                        )
+                        .testTag("library_batch_mp3_banner"),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (activelyExtracting.isNotEmpty()) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GraphicEq,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (activelyExtracting.isNotEmpty()) {
+                                        "Converting ${activelyExtracting.size} to MP3..."
+                                    } else {
+                                        "${missingMp3Videos.size} ${if (missingMp3Videos.size == 1) "video" else "videos"} ready for MP3"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (activelyExtracting.isNotEmpty() && missingMp3Videos.isNotEmpty()) {
+                                        "${missingMp3Videos.size} more queued without MP3 audio"
+                                    } else if (activelyExtracting.isNotEmpty()) {
+                                        val avgProgress = activelyExtracting.map { it.audioExtractionProgress }.average().toInt().coerceIn(0, 100)
+                                        "Extracting offline audio ($avgProgress%)"
+                                    } else {
+                                        "Extract MP3 audio from all in one tap"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = LocalExtendedColors.current.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (missingMp3Videos.isNotEmpty()) {
+                                FilledTonalButton(
+                                    onClick = onBatchConvertMissingAudio,
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    modifier = Modifier.testTag("library_batch_convert_mp3_btn")
+                                ) {
+                                    Text(
+                                        text = "Convert (${missingMp3Videos.size})",
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        if (activelyExtracting.isNotEmpty()) {
+                            val avgProgress = activelyExtracting.map { it.audioExtractionProgress }.average().toFloat() / 100f
+                            LinearProgressIndicator(
+                                progress = { avgProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp)),
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
+            }
+
             // Batch Selection Contextual Action Bar
             AnimatedVisibility(visible = selectedBatchIds.isNotEmpty()) {
                 Surface(
@@ -407,6 +602,28 @@ fun LibraryScreen(
             }
 
             if (filter == LibraryFilter.PLAYLISTS) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    placeholder = { Text("Search folders & contained clips...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onSearchChange("") },
+                                modifier = Modifier.testTag("clear_library_search_button")
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .testTag("library_folder_search_input")
+                )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -426,22 +643,26 @@ fun LibraryScreen(
                         }
                     }
 
-                    if (folders.isEmpty()) {
+                    if (visibleFolders.isEmpty()) {
                         item {
                             EmptyLibraryState(
-                                title = "Organize with custom folders",
-                                subtitle = "Create folders for travel, study, or music and group your saved offline videos, audio tracks, and playlists."
+                                title = if (searchQuery.isNotBlank()) "No matching folders" else "Organize with custom folders",
+                                subtitle = if (searchQuery.isNotBlank()) {
+                                    "Try clearing or changing your search filter."
+                                } else {
+                                    "Create folders for travel, study, or music and group your saved offline videos, audio tracks, and playlists."
+                                }
                             )
                         }
                     } else {
                         item {
                             Text(
-                                text = "Custom Folders (${folders.size})",
+                                text = "Custom Folders (${visibleFolders.size})",
                                 style = MaterialTheme.typography.titleMedium,
                                 modifier = Modifier.padding(top = 4.dp)
                             )
                         }
-                        items(folders, key = { "folder_${it.folder.id}" }) { folderEntry ->
+                        items(visibleFolders, key = { "folder_${it.folder.id}" }) { folderEntry ->
                             val nested = playlists.filter { it.playlist.folderId == folderEntry.folder.id }
                             val folderPlayable = remember(folderEntry.items, nested) {
                                 if (folderEntry.items.isNotEmpty()) folderEntry.items
@@ -472,13 +693,47 @@ fun LibraryScreen(
                     onValueChange = onSearchChange,
                     placeholder = { Text("Filter saved clips & audio...") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onSearchChange("") },
+                                modifier = Modifier.testTag("clear_library_search_button")
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                            }
+                        }
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
                         .testTag("library_search_input")
                 )
+
+                // Sort Chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sort:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LibrarySortOrder.entries.forEach { order ->
+                        FilterChip(
+                            selected = sortOrder == order,
+                            onClick = { sortOrder = order },
+                            label = { Text(order.label) },
+                            modifier = Modifier.testTag("lib_sort_${order.name.lowercase()}")
+                        )
+                    }
+                }
 
                 if (visibleItems.isEmpty()) {
                     Box(
@@ -488,8 +743,12 @@ fun LibraryScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         EmptyLibraryState(
-                            title = "Your offline library is empty",
-                            subtitle = "Watch a clip, paste a link, or import a local video to save videos and extract high-quality audio."
+                            title = if (searchQuery.isNotBlank()) "No matching clips" else "Your offline library is empty",
+                            subtitle = if (searchQuery.isNotBlank()) {
+                                "Try a different search term or clear your filter."
+                            } else {
+                                "Watch a clip, paste a link, or import a local video to save videos and extract high-quality audio."
+                            }
                         )
                     }
                 } else {
@@ -521,6 +780,7 @@ fun LibraryScreen(
                                 onPlayNext = { onPlayNext(item) },
                                 onAddToQueue = { onAddToQueue(item) },
                                 onRepeatDownload = { onRepeatDownload(item) },
+                                onAudioOnlyFallback = { onAudioOnlyFallback(item) },
                                 onDelete = { onDeleteItem(item.id) }
                             )
                         }
@@ -529,6 +789,17 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    if (showCleanupDialog) {
+        LibraryCleanupDialog(
+            candidates = cleanupCandidates,
+            onConfirmClean = { ids ->
+                showCleanupDialog = false
+                onCleanupItems(ids)
+            },
+            onDismiss = { showCleanupDialog = false }
+        )
     }
 
     if (showCreateFolderDialog) {
@@ -664,6 +935,7 @@ private fun LibraryMediaCard(
     onPlayNext: () -> Unit = {},
     onAddToQueue: () -> Unit = {},
     onRepeatDownload: () -> Unit = {},
+    onAudioOnlyFallback: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -1003,7 +1275,17 @@ private fun LibraryMediaCard(
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Repeat Download")
+                            Text("Repeat")
+                        }
+                        FilledTonalButton(
+                            onClick = onAudioOnlyFallback,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("lib_audio_fallback_${item.id}")
+                        ) {
+                            Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Audio Only")
                         }
                     }
                     if (item.isOfflineVideoAvailable && isVideoFileHealthy && needsMp3) {
@@ -1015,8 +1297,18 @@ private fun LibraryMediaCard(
                         ) {
                             Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (item.isOfflineAudioAvailable) "Upgrade to MP3" else "Convert to MP3 (HQ)")
+                            Text(if (item.isOfflineAudioAvailable) "Upgrade MP3" else "MP3")
                         }
+                    }
+                    FilledTonalButton(
+                        onClick = onAddToPlaylist,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("lib_quick_playlist_${item.id}")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Playlist")
                     }
                     if (isVideoFileHealthy || item.isOfflineAudioAvailable) {
                         FilledTonalButton(
@@ -1035,15 +1327,40 @@ private fun LibraryMediaCard(
                 }
             } else if (canRepeatDownload) {
                 Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onRepeatDownload,
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("lib_repeat_download_button_${item.id}")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Repeat Download")
+                    OutlinedButton(
+                        onClick = onRepeatDownload,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("lib_repeat_download_button_${item.id}")
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Download")
+                    }
+                    FilledTonalButton(
+                        onClick = onAudioOnlyFallback,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("lib_audio_fallback_${item.id}")
+                    ) {
+                        Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Audio Only")
+                    }
+                    FilledTonalButton(
+                        onClick = onAddToPlaylist,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("lib_quick_playlist_${item.id}")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Playlist")
+                    }
                 }
             }
         }
@@ -1614,7 +1931,7 @@ private fun EmptyLibraryState(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Image(
-            painter = painterResource(id = R.drawable.img_empty_library_1795626991286),
+            painter = painterResource(id = R.drawable.img_empty_retro_shelf_1797978439417),
             contentDescription = title,
             modifier = Modifier
                 .fillMaxWidth(0.75f)
@@ -1638,3 +1955,172 @@ private fun EmptyLibraryState(
         )
     }
 }
+
+@Composable
+private fun LibraryCleanupDialog(
+    candidates: List<CleanupCandidate>,
+    onConfirmClean: (Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    var selectedIds by remember(candidates) {
+        mutableStateOf(candidates.map { it.mediaId }.toSet())
+    }
+    val brokenCount = remember(candidates) {
+        candidates.count { it.kind == CleanupCandidateKind.BROKEN_FILE }
+    }
+    val duplicateCount = remember(candidates) {
+        candidates.count { it.kind == CleanupCandidateKind.DUPLICATE_ENTRY }
+    }
+    val selectedBytes = remember(candidates, selectedIds) {
+        candidates.filter { it.mediaId in selectedIds }.sumOf { it.sizeBytes }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Library Cleanup") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (candidates.isEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = extendedColors.offlineReady
+                        )
+                        Text(
+                            text = "Your library looks clean! No missing, corrupted, or duplicate clips were found.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                } else {
+                    Text(
+                        text = buildString {
+                            append("Found ${candidates.size} item${if (candidates.size == 1) "" else "s"} ")
+                            append("($brokenCount broken, $duplicateCount duplicate")
+                            if (duplicateCount != 1) append("s")
+                            append("). The healthiest copy of each clip is kept.")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                selectedIds = if (selectedIds.size == candidates.size) {
+                                    emptySet()
+                                } else {
+                                    candidates.map { it.mediaId }.toSet()
+                                }
+                            },
+                            modifier = Modifier.testTag("library_cleanup_select_toggle")
+                        ) {
+                            Text(if (selectedIds.size == candidates.size) "Select None" else "Select All")
+                        }
+                        Text(
+                            text = "Reclaim ~${formatBytes(selectedBytes)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(280.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(candidates, key = { it.mediaId }) { candidate ->
+                            val isChecked = candidate.mediaId in selectedIds
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("library_cleanup_row_${candidate.mediaId}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedIds = if (checked) {
+                                                selectedIds + candidate.mediaId
+                                            } else {
+                                                selectedIds - candidate.mediaId
+                                            }
+                                        }
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = candidate.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = candidate.reason,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (candidate.kind == CleanupCandidateKind.BROKEN_FILE) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                extendedColors.mutedText
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (candidate.sizeBytes > 0L) {
+                                            Text(
+                                                text = formatBytes(candidate.sizeBytes),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = extendedColors.mutedText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (candidates.isNotEmpty()) {
+                Button(
+                    onClick = { onConfirmClean(selectedIds) },
+                    enabled = selectedIds.isNotEmpty(),
+                    modifier = Modifier.testTag("library_cleanup_confirm_button")
+                ) {
+                    Text("Clean (${selectedIds.size})")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Done")
+                }
+            }
+        },
+        dismissButton = {
+            if (candidates.isNotEmpty()) {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        }
+    )
+}
+

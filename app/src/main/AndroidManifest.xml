@@ -49,6 +49,21 @@
             </intent-filter>
         </service>
 
+        <receiver
+            android:name=".widget.MiniPlayerWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_mini_player_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.widget.ACTION_MINI_PLAY_PAUSE" />
+                <action android:name="com.example.widget.ACTION_MINI_PREVIOUS" />
+                <action android:name="com.example.widget.ACTION_MINI_NEXT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/mini_player_widget_info" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -23,28 +23,35 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -73,6 +80,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -81,6 +89,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.media.SmartPlaylist
+import com.example.data.media.SmartPlaylistKind
+import com.example.data.media.buildSmartPlaylists
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
@@ -94,6 +105,27 @@ private enum class AddTrackSourceTab {
     OFFLINE_VIDEOS,
     OFFLINE_AUDIO,
     STREAM_CACHE
+}
+
+private enum class PlaylistOverviewFilter(val label: String) {
+    ALL("All"),
+    OFFLINE_READY("Offline Ready"),
+    HAS_AUDIO("Audio"),
+    HAS_VIDEO("Video")
+}
+
+private enum class PlaylistSortOrder(val label: String) {
+    RECENT("Recent"),
+    NAME_AZ("A–Z"),
+    MOST_TRACKS("Most Tracks"),
+    LONGEST("Longest")
+}
+
+private enum class PlaylistTrackFilter(val label: String) {
+    ALL("All"),
+    OFFLINE("Offline"),
+    AUDIO("MP3"),
+    VIDEO("MP4")
 }
 
 @Composable
@@ -155,6 +187,7 @@ fun PlaylistsScreen(
     } else {
         PlaylistsOverviewContent(
             playlists = playlists,
+            allMedia = allMedia,
             searchQuery = searchQuery,
             onSearchQueryChange = { searchQuery = it },
             onOpenPlaylist = onOpenPlaylist,
@@ -165,6 +198,11 @@ fun PlaylistsScreen(
                 val plTracks = pl.items
                 if (plTracks.isNotEmpty()) {
                     onPlayItemsQueue(plTracks, audioOnly, 0, pl.playlist.name)
+                }
+            },
+            onPlaySmartPlaylist = { smart ->
+                if (smart.items.isNotEmpty()) {
+                    onPlayItemsQueue(smart.items, smart.preferAudioOnly, 0, smart.title)
                 }
             },
             modifier = modifier
@@ -219,6 +257,7 @@ fun PlaylistsScreen(
 @Composable
 private fun PlaylistsOverviewContent(
     playlists: List<PlaylistWithItems>,
+    allMedia: List<MediaItemEntity>,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onOpenPlaylist: (Long) -> Unit,
@@ -226,15 +265,42 @@ private fun PlaylistsOverviewContent(
     onRenamePlaylist: (PlaylistWithItems) -> Unit,
     onDeletePlaylist: (PlaylistWithItems) -> Unit,
     onPlayPlaylist: (PlaylistWithItems, Boolean) -> Unit,
+    onPlaySmartPlaylist: (SmartPlaylist) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
-    val filteredPlaylists = remember(playlists, searchQuery) {
+    var overviewFilter by remember { mutableStateOf(PlaylistOverviewFilter.ALL) }
+    var sortOrder by remember { mutableStateOf(PlaylistSortOrder.RECENT) }
+    val smartPlaylists = remember(allMedia) { buildSmartPlaylists(allMedia) }
+
+    val filteredPlaylists = remember(playlists, searchQuery, overviewFilter, sortOrder) {
         val q = searchQuery.trim()
-        if (q.isBlank()) playlists
-        else playlists.filter {
-            it.playlist.name.contains(q, ignoreCase = true) ||
-                it.playlist.description.contains(q, ignoreCase = true)
+        val searched = if (q.isBlank()) playlists
+        else playlists.filter { pl ->
+            pl.playlist.name.contains(q, ignoreCase = true) ||
+                pl.playlist.description.contains(q, ignoreCase = true) ||
+                pl.items.any {
+                    it.title.contains(q, ignoreCase = true) ||
+                        it.channelName.contains(q, ignoreCase = true)
+                }
+        }
+        val filtered = when (overviewFilter) {
+            PlaylistOverviewFilter.ALL -> searched
+            PlaylistOverviewFilter.OFFLINE_READY -> searched.filter { pl ->
+                pl.items.any { it.isOfflineVideoAvailable || it.isOfflineAudioAvailable }
+            }
+            PlaylistOverviewFilter.HAS_AUDIO -> searched.filter { pl ->
+                pl.items.any { it.isOfflineAudioAvailable }
+            }
+            PlaylistOverviewFilter.HAS_VIDEO -> searched.filter { pl ->
+                pl.items.any { it.isOfflineVideoAvailable }
+            }
+        }
+        when (sortOrder) {
+            PlaylistSortOrder.RECENT -> filtered.sortedByDescending { it.playlist.createdAt }
+            PlaylistSortOrder.NAME_AZ -> filtered.sortedBy { it.playlist.name.lowercase() }
+            PlaylistSortOrder.MOST_TRACKS -> filtered.sortedByDescending { it.items.size }
+            PlaylistSortOrder.LONGEST -> filtered.sortedByDescending { pl -> pl.items.sumOf { it.durationSeconds } }
         }
     }
 
@@ -274,28 +340,81 @@ private fun PlaylistsOverviewContent(
             }
         }
 
+        if (smartPlaylists.isNotEmpty()) {
+            item(key = "smart_playlists_shelf") {
+                SmartPlaylistsShelf(
+                    smartPlaylists = smartPlaylists,
+                    onPlaySmartPlaylist = onPlaySmartPlaylist
+                )
+            }
+        }
+
         if (playlists.isNotEmpty()) {
             item {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = onSearchQueryChange,
-                    placeholder = { Text("Filter playlists...") },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Search, contentDescription = null)
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotBlank()) {
-                            IconButton(onClick = { onSearchQueryChange("") }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        placeholder = { Text("Search playlists or tracks...") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Search, contentDescription = null)
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotBlank()) {
+                                IconButton(
+                                    onClick = { onSearchQueryChange("") },
+                                    modifier = Modifier.testTag("clear_playlists_search_button")
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear")
+                                }
                             }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("playlists_search_input")
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PlaylistOverviewFilter.entries.forEach { f ->
+                            FilterChip(
+                                selected = overviewFilter == f,
+                                onClick = { overviewFilter = f },
+                                label = { Text(f.label) },
+                                modifier = Modifier.testTag("playlists_filter_${f.name.lowercase()}")
+                            )
                         }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("playlists_search_input")
-                )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Sort:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extendedColors.mutedText
+                        )
+                        PlaylistSortOrder.entries.forEach { order ->
+                            FilterChip(
+                                selected = sortOrder == order,
+                                onClick = { sortOrder = order },
+                                label = { Text(order.label) },
+                                modifier = Modifier.testTag("playlists_sort_${order.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -575,6 +694,26 @@ private fun PlaylistDetailContent(
     val extendedColors = LocalExtendedColors.current
     var showMenu by remember { mutableStateOf(false) }
     var reorderTarget by remember { mutableStateOf<Pair<MediaItemEntity, Int>?>(null) }
+    var trackSearchQuery by remember { mutableStateOf("") }
+    var trackFilter by remember { mutableStateOf(PlaylistTrackFilter.ALL) }
+    val isFilteredView = trackSearchQuery.isNotBlank() || trackFilter != PlaylistTrackFilter.ALL
+
+    val indexedVisibleTracks = remember(tracks, trackSearchQuery, trackFilter) {
+        val q = trackSearchQuery.trim()
+        tracks.mapIndexed { idx, track -> idx to track }
+            .filter { (_, track) ->
+                val matchesQuery = q.isBlank() ||
+                    track.title.contains(q, ignoreCase = true) ||
+                    track.channelName.contains(q, ignoreCase = true)
+                val matchesFilter = when (trackFilter) {
+                    PlaylistTrackFilter.ALL -> true
+                    PlaylistTrackFilter.OFFLINE -> track.isOfflineVideoAvailable || track.isOfflineAudioAvailable
+                    PlaylistTrackFilter.AUDIO -> track.isOfflineAudioAvailable
+                    PlaylistTrackFilter.VIDEO -> track.isOfflineVideoAvailable
+                }
+                matchesQuery && matchesFilter
+            }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -707,6 +846,49 @@ private fun PlaylistDetailContent(
             }
         }
 
+        if (tracks.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = trackSearchQuery,
+                        onValueChange = { trackSearchQuery = it },
+                        placeholder = { Text("Search tracks in this playlist...") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (trackSearchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { trackSearchQuery = "" },
+                                    modifier = Modifier.testTag("clear_playlist_detail_search_button")
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("playlist_detail_search_input")
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PlaylistTrackFilter.entries.forEach { f ->
+                            FilterChip(
+                                selected = trackFilter == f,
+                                onClick = { trackFilter = f },
+                                label = { Text(f.label) },
+                                modifier = Modifier.testTag("playlist_track_filter_${f.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (tracks.isEmpty()) {
             item {
                 Surface(
@@ -752,18 +934,45 @@ private fun PlaylistDetailContent(
                     }
                 }
             }
+        } else if (indexedVisibleTracks.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("No matching tracks", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Try clearing your search or track filter.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extendedColors.mutedText
+                        )
+                    }
+                }
+            }
         } else {
-            itemsIndexed(tracks, key = { _, track -> "track_${track.id}" }) { idx, track ->
+            items(indexedVisibleTracks, key = { (_, track) -> "track_${track.id}" }) { (originalIdx, track) ->
                 PlaylistItemRow(
-                    index = idx + 1,
+                    index = originalIdx + 1,
                     totalCount = tracks.size,
                     track = track,
-                    isFirst = idx == 0,
-                    isLast = idx == tracks.lastIndex,
-                    onPlay = { onPlayTrack(idx, false) },
+                    isFirst = originalIdx == 0,
+                    isLast = originalIdx == tracks.lastIndex,
+                    showReorderControls = !isFilteredView,
+                    onPlay = { onPlayTrack(originalIdx, false) },
+                    onPlayAudio = { onPlayTrack(originalIdx, true) },
                     onMoveUp = { onMoveTrack(track.id, true) },
                     onMoveDown = { onMoveTrack(track.id, false) },
-                    onMoveToPositionClick = { reorderTarget = track to (idx + 1) },
+                    onMoveToPositionClick = { reorderTarget = track to (originalIdx + 1) },
                     onRemove = { onRemoveTrack(track.id) }
                 )
             }
@@ -791,7 +1000,9 @@ private fun PlaylistItemRow(
     track: MediaItemEntity,
     isFirst: Boolean,
     isLast: Boolean,
+    showReorderControls: Boolean = true,
     onPlay: () -> Unit,
+    onPlayAudio: () -> Unit = {},
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onMoveToPositionClick: () -> Unit,
@@ -818,7 +1029,7 @@ private fun PlaylistItemRow(
         ) {
             Surface(
                 onClick = onMoveToPositionClick,
-                enabled = totalCount > 1,
+                enabled = totalCount > 1 && showReorderControls,
                 shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                 modifier = Modifier.testTag("playlist_pos_badge_${track.id}")
@@ -906,29 +1117,44 @@ private fun PlaylistItemRow(
                 }
             }
 
-            // Ordering & Removal Controls
+            // Quick Audio Play, Ordering & Removal Controls
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = onMoveUp,
-                    enabled = !isFirst,
-                    modifier = Modifier.testTag("move_up_${track.id}")
-                ) {
-                    Icon(
-                        Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = "Move up",
-                        modifier = Modifier.size(20.dp)
-                    )
+                if (track.isOfflineAudioAvailable || track.isOfflineVideoAvailable) {
+                    IconButton(
+                        onClick = onPlayAudio,
+                        modifier = Modifier.testTag("playlist_track_audio_${track.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Headphones,
+                            contentDescription = "Play audio only",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-                IconButton(
-                    onClick = onMoveDown,
-                    enabled = !isLast,
-                    modifier = Modifier.testTag("move_down_${track.id}")
-                ) {
-                    Icon(
-                        Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "Move down",
-                        modifier = Modifier.size(20.dp)
-                    )
+                if (showReorderControls) {
+                    IconButton(
+                        onClick = onMoveUp,
+                        enabled = !isFirst,
+                        modifier = Modifier.testTag("move_up_${track.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "Move up",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onMoveDown,
+                        enabled = !isLast,
+                        modifier = Modifier.testTag("move_down_${track.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Move down",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
                 IconButton(
                     onClick = onRemove,
@@ -1275,3 +1501,164 @@ fun PlaylistFormDialog(
         }
     )
 }
+
+@Composable
+private fun SmartPlaylistsShelf(
+    smartPlaylists: List<SmartPlaylist>,
+    onPlaySmartPlaylist: (SmartPlaylist) -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("smart_playlists_shelf"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "Smart Playlists",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = "Auto-updated",
+                style = MaterialTheme.typography.labelSmall,
+                color = extendedColors.mutedText
+            )
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(end = 4.dp)
+        ) {
+            items(smartPlaylists, key = { it.id }) { sp ->
+                SmartPlaylistCard(
+                    smartPlaylist = sp,
+                    onClick = { onPlaySmartPlaylist(sp) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartPlaylistCard(
+    smartPlaylist: SmartPlaylist,
+    onClick: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val icon = when (smartPlaylist.kind) {
+        SmartPlaylistKind.RECENTLY_ADDED -> Icons.Rounded.Schedule
+        SmartPlaylistKind.RECENTLY_PLAYED -> Icons.Rounded.History
+        SmartPlaylistKind.AUDIO_ONLY -> Icons.Rounded.Headphones
+        SmartPlaylistKind.OFFLINE_VIDEOS -> Icons.Rounded.VideoLibrary
+        SmartPlaylistKind.LONG_PLAYS -> Icons.Rounded.Timer
+        SmartPlaylistKind.QUICK_CLIPS -> Icons.Rounded.Bolt
+    }
+    val gradientStart = when (smartPlaylist.kind) {
+        SmartPlaylistKind.AUDIO_ONLY, SmartPlaylistKind.LONG_PLAYS -> MaterialTheme.colorScheme.secondaryContainer
+        SmartPlaylistKind.OFFLINE_VIDEOS, SmartPlaylistKind.QUICK_CLIPS -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val accentColor = when (smartPlaylist.kind) {
+        SmartPlaylistKind.AUDIO_ONLY, SmartPlaylistKind.LONG_PLAYS -> MaterialTheme.colorScheme.secondary
+        SmartPlaylistKind.OFFLINE_VIDEOS, SmartPlaylistKind.QUICK_CLIPS -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val totalMinutes = (smartPlaylist.totalDurationSeconds / 60L).coerceAtLeast(0L)
+    val metaText = if (totalMinutes > 0L) {
+        "${smartPlaylist.items.size} items • ${totalMinutes}m"
+    } else {
+        "${smartPlaylist.items.size} ${if (smartPlaylist.items.size == 1) "item" else "items"}"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .width(172.dp)
+            .border(0.5.dp, extendedColors.subtleBorder, RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .testTag("smart_playlist_${smartPlaylist.id}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(gradientStart),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(accentColor),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Play ${smartPlaylist.title}",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = smartPlaylist.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = smartPlaylist.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extendedColors.mutedText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = metaText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accentColor,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+

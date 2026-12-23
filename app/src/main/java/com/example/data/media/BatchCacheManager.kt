@@ -65,6 +65,7 @@ data class ClipCacheJob(
     val totalBytes: Long = -1L,
     val autoSaveToStorage: Boolean = true,
     val autoExtractAudio: Boolean = false,
+    val preferAudioOnly: Boolean = false,
     val errorMessage: String? = null
 ) {
     val isActive: Boolean
@@ -102,7 +103,16 @@ class BatchCacheManager(
     private val getMaxCacheSizeGb: () -> Int = { 10 },
     private val getRemoveFromCacheAfterDownload: () -> Boolean = { true },
     private val getDefaultStorageDestination: () -> StorageDestination = { StorageDestination.APP_STORAGE },
+    private val getPreferredDownloadQuality: () -> com.example.data.local.DownloadQuality = { com.example.data.local.DownloadQuality.AUTO },
     private val onCacheLimitReached: (clipTitle: String, usedBytes: Long, limitBytes: Long) -> Unit = { _, _, _ -> },
+    private val onClipSucceeded: (clipId: String) -> Unit = {},
+    private val onClipFailed: (
+        clip: YouTubeFeedClip,
+        autoSaveToStorage: Boolean,
+        autoExtractAudio: Boolean,
+        preferAudioOnly: Boolean,
+        errorMessage: String
+    ) -> Unit = { _, _, _, _, _ -> },
     private val maxConcurrent: Int = 3
 ) {
     private val semaphore = Semaphore(permits = maxConcurrent)
@@ -150,8 +160,11 @@ class BatchCacheManager(
         clips: List<YouTubeFeedClip>,
         autoSaveToStorage: Boolean,
         autoExtractAudio: Boolean,
-        forceRedownload: Boolean = false
+        forceRedownload: Boolean = false,
+        preferAudioOnly: Boolean = false
     ): Int {
+        val effectivePreferAudio = preferAudioOnly ||
+            getPreferredDownloadQuality() == com.example.data.local.DownloadQuality.AUDIO_ONLY
         val uniqueClips = clips.distinctBy { it.id }
         var scheduledCount = 0
         for (clip in uniqueClips) {
@@ -167,8 +180,9 @@ class BatchCacheManager(
                     title = clip.title,
                     state = CacheJobState.QUEUED,
                     progressPercent = 0,
-                    autoSaveToStorage = autoSaveToStorage || autoExtractAudio,
-                    autoExtractAudio = autoExtractAudio
+                    autoSaveToStorage = autoSaveToStorage || autoExtractAudio || effectivePreferAudio,
+                    autoExtractAudio = autoExtractAudio,
+                    preferAudioOnly = effectivePreferAudio
                 )
             )
             val job = scope.launch(Dispatchers.IO) {
@@ -176,9 +190,10 @@ class BatchCacheManager(
                     semaphore.withPermit {
                         runSingleClipPipeline(
                             clip = clip,
-                            autoSaveToStorage = autoSaveToStorage || autoExtractAudio,
-                            autoExtractAudio = autoExtractAudio,
-                            forceRedownload = forceRedownload
+                            autoSaveToStorage = autoSaveToStorage || autoExtractAudio || effectivePreferAudio,
+                            autoExtractAudio = autoExtractAudio && !effectivePreferAudio,
+                            forceRedownload = forceRedownload,
+                            preferAudioOnly = effectivePreferAudio
                         )
                     }
                 } finally {
@@ -223,7 +238,8 @@ class BatchCacheManager(
         clip: YouTubeFeedClip,
         autoSaveToStorage: Boolean,
         autoExtractAudio: Boolean,
-        forceRedownload: Boolean = false
+        forceRedownload: Boolean = false,
+        preferAudioOnly: Boolean = false
     ) {
         val appContext = context.applicationContext
         var lastSourceLabel: String? = null
@@ -256,14 +272,15 @@ class BatchCacheManager(
         try {
             val existing = repository.getMediaById(clip.id)
             val existingOfflineVideo = existing?.localVideoPath?.let(::File)
-            val hasHealthyOfflineVideo = existing?.isOfflineVideoAvailable == true &&
+            val hasHealthyOfflineVideo = !preferAudioOnly &&
+                existing?.isOfflineVideoAvailable == true &&
                 isValidLocalMediaFile(
                     file = existingOfflineVideo,
                     expectedDurationSeconds = clip.durationSeconds,
                     isAudioOnly = false
                 )
 
-            if (forceRedownload || (existingOfflineVideo != null && existingOfflineVideo.exists() && !hasHealthyOfflineVideo)) {
+            if (!preferAudioOnly && (forceRedownload || (existingOfflineVideo != null && existingOfflineVideo.exists() && !hasHealthyOfflineVideo))) {
                 if (existingOfflineVideo != null && existingOfflineVideo.exists()) {
                     runCatching { existingOfflineVideo.delete() }
                 }
@@ -315,6 +332,7 @@ class BatchCacheManager(
                     )
                 )
                 repository.reconcileRestoredLinksForMediaId(clip.id)
+                onClipSucceeded(clip.id)
                 AppCache.notifyCacheChanged()
                 return
             }
@@ -335,7 +353,7 @@ class BatchCacheManager(
                 )
             }
 
-            var resolvedAudioFallback = false
+            var resolvedAudioFallback = preferAudioOnly
             if (initialCacheStatus.isFullyCached) {
                 val cachedExt = resolveStreamMediaExtension(
                     streamUrl = streamHint,
@@ -421,7 +439,8 @@ class BatchCacheManager(
                             forceFresh = !canTryCapturedAdaptiveFallback,
                             skipRegisteredWebCapture = skipWebCaptureThisAttempt,
                             allowBackgroundWebCapture = true,
-                            excludeSourceLabels = failedSources
+                            excludeSourceLabels = failedSources,
+                            preferAudioOnly = preferAudioOnly
                         )
                     } else {
                         resolvedStream = resolvePlayableStream(
@@ -431,7 +450,8 @@ class BatchCacheManager(
                             forceFresh = forceRedownload,
                             skipRegisteredWebCapture = false,
                             allowBackgroundWebCapture = true,
-                            excludeSourceLabels = emptySet()
+                            excludeSourceLabels = emptySet(),
+                            preferAudioOnly = preferAudioOnly
                         )
                     }
 
@@ -443,7 +463,7 @@ class BatchCacheManager(
                         accumulatedTrace.addAll(activeStream.attemptTrace)
                     }
                     streamHint = activeStream.url
-                    resolvedAudioFallback = activeStream.isAudioOnly
+                    resolvedAudioFallback = preferAudioOnly || activeStream.isAudioOnly
 
                     repository.saveOrMarkWatched(
                         clip.copy(
@@ -645,6 +665,7 @@ class BatchCacheManager(
                     )
                 )
             }
+            onClipSucceeded(clip.id)
             AppCache.notifyCacheChanged()
         } catch (ce: CancellationException) {
             _jobs.update { it - clip.id }
@@ -708,6 +729,7 @@ class BatchCacheManager(
                     streamDebugSummary = buildCurrentDebugSummary()
                 )
             )
+            onClipFailed(clip, autoSaveToStorage, autoExtractAudio, preferAudioOnly, message)
             AppCache.notifyCacheChanged()
             onNotify("\"${clip.title}\": $message")
         }
@@ -774,7 +796,8 @@ class BatchCacheManager(
         forceFresh: Boolean,
         skipRegisteredWebCapture: Boolean = false,
         allowBackgroundWebCapture: Boolean = true,
-        excludeSourceLabels: Set<String> = emptySet()
+        excludeSourceLabels: Set<String> = emptySet(),
+        preferAudioOnly: Boolean = false
     ): ResolvedCacheStream {
         val videoId = clip.youtubeVideoId
         if (!videoId.isNullOrBlank()) {
@@ -807,7 +830,7 @@ class BatchCacheManager(
                     when (
                         val webRes = feedService.resolveFromWebViewCapture(
                             capture = webCapture,
-                            preferAudioOnly = false,
+                            preferAudioOnly = preferAudioOnly,
                             excludeSourceLabels = excludeSourceLabels
                         )
                     ) {
@@ -850,7 +873,7 @@ class BatchCacheManager(
 
                 val res = feedService.resolveProgressiveStreamForCache(
                     videoId = videoId,
-                    preferAudioOnly = false,
+                    preferAudioOnly = preferAudioOnly,
                     excludeSourceLabels = excludeSourceLabels,
                     poTokenOverride = effectiveClipPot,
                     playerJsPathOverride = effectiveClipJs
@@ -955,6 +978,32 @@ class BatchCacheManager(
                                 combined += "Silent WebView capture did not produce stream metadata"
                             }
                         }
+
+                        combined += "--- Public Mirror Proxy Fallback (Invidious / Piped / Cobalt) ---"
+                        val mirrorRes = runCatching {
+                            feedService.fetchPublicMirrorStream(
+                                videoId = videoId,
+                                preferAudioOnly = false,
+                                allowHls = false,
+                                timeoutMs = 9000L
+                            )
+                        }.getOrNull()
+                        if (mirrorRes != null && !mirrorRes.isHls && mirrorRes.url.isNotBlank()) {
+                            combined += "Public mirror resolved successfully via ${mirrorRes.sourceLabel ?: "Mirror"}"
+                            return@withPermit ResolvedCacheStream(
+                                url = mirrorRes.url,
+                                userAgent = mirrorRes.userAgent,
+                                cookieHeader = null,
+                                refererUrl = null,
+                                fromRegisteredCache = true,
+                                isAudioOnly = mirrorRes.url.contains("mime=audio", ignoreCase = true),
+                                sourceLabel = "Public Mirror (${mirrorRes.sourceLabel ?: "Proxy"})",
+                                attemptTrace = combined
+                            )
+                        } else {
+                            combined += "Public mirror proxy fallback did not yield a direct media stream"
+                        }
+
                         val details = combined.takeIf { it.isNotEmpty() }?.joinToString("\n")
                         throw CacheResolutionException(
                             message = res.reason,

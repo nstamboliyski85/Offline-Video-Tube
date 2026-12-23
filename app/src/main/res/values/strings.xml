@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">Offline Video Tube</string>
+    <string name="widget_mini_player_label">Mini Player</string>
+    <string name="widget_mini_player_description">Quick playback controls with Previous, Play/Pause, and Next for offline videos and audio.</string>
+    <string name="widget_empty_title">Nothing playing</string>
+    <string name="widget_empty_subtitle">Tap to open Offline Video Tube</string>
+    <string name="widget_artwork_desc">Track artwork</string>
+    <string name="widget_prev_desc">Previous track</string>
+    <string name="widget_play_pause_desc">Play or pause</string>
+    <string name="widget_next_desc">Next track</string>
 </resources>

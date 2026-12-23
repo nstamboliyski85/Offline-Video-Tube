@@ -96,48 +96,48 @@ enum class VinylTurntableTheme(
 ) {
     CLASSIC_OBSIDIAN(
         id = "classic_obsidian",
-        displayName = "Classic Obsidian",
-        outerRimColors = listOf(Color(0xFF888888), Color(0xFFDCDCDC), Color(0xFF333333), Color(0xFFB0B0B0), Color(0xFF888888)),
-        discBaseColor = Color(0xFF141418),
-        grooveColor = Color(0xFFFFFFFF).copy(alpha = 0.14f),
-        sheenColor = Color(0xFFFFFFFF).copy(alpha = 0.28f),
-        accentGlow = Color(0xFF90A4AE)
+        displayName = "Obsidian",
+        outerRimColors = listOf(Color(0xFF7D828C), Color(0xFFD0D4DC), Color(0xFF3E424A), Color(0xFF9EA4B0), Color(0xFF7D828C)),
+        discBaseColor = Color(0xFF1B1D22),
+        grooveColor = Color(0xFFF1F2F4).copy(alpha = 0.14f),
+        sheenColor = Color(0xFFF1F2F4).copy(alpha = 0.18f),
+        accentGlow = Color(0xFFEC7B58)
     ),
     RETRO_GOLD(
         id = "retro_gold",
-        displayName = "Retro Gold",
-        outerRimColors = listOf(Color(0xFFFFD700), Color(0xFFFFA000), Color(0xFFFFECB3), Color(0xFFFF8F00), Color(0xFFFFD700)),
-        discBaseColor = Color(0xFF241B04),
-        grooveColor = Color(0xFFFFD54F).copy(alpha = 0.22f),
-        sheenColor = Color(0xFFFFE082).copy(alpha = 0.35f),
-        accentGlow = Color(0xFFFFC107)
+        displayName = "Warm Gold",
+        outerRimColors = listOf(Color(0xFFC48E24), Color(0xFFE5BA52), Color(0xFF8C6414), Color(0xFFD9A638), Color(0xFFC48E24)),
+        discBaseColor = Color(0xFF221E17),
+        grooveColor = Color(0xFFE5BA52).copy(alpha = 0.22f),
+        sheenColor = Color(0xFFF5DB8A).copy(alpha = 0.20f),
+        accentGlow = Color(0xFFD49D2A)
     ),
     CYBERPUNK_NEON(
         id = "cyberpunk_neon",
-        displayName = "Cyberpunk Neon",
-        outerRimColors = listOf(Color(0xFF00E5FF), Color(0xFFFF007F), Color(0xFF76FF03), Color(0xFFD500F9), Color(0xFF00E5FF)),
-        discBaseColor = Color(0xFF0C091A),
-        grooveColor = Color(0xFF00E5FF).copy(alpha = 0.24f),
-        sheenColor = Color(0xFFFF4081).copy(alpha = 0.32f),
-        accentGlow = Color(0xFF00E5FF)
+        displayName = "Slate Blue",
+        outerRimColors = listOf(Color(0xFF2D6E82), Color(0xFF68B2C9), Color(0xFF1E4957), Color(0xFF539AB0), Color(0xFF2D6E82)),
+        discBaseColor = Color(0xFF161F26),
+        grooveColor = Color(0xFF80C1D4).copy(alpha = 0.22f),
+        sheenColor = Color(0xFFA0D1DF).copy(alpha = 0.20f),
+        accentGlow = Color(0xFF68B2C9)
     ),
     RUBY_CHERRY(
         id = "ruby_cherry",
-        displayName = "Ruby Cherry",
-        outerRimColors = listOf(Color(0xFFFF1744), Color(0xFFD50000), Color(0xFFFF8A80), Color(0xFFB71C1C), Color(0xFFFF1744)),
-        discBaseColor = Color(0xFF28070D),
-        grooveColor = Color(0xFFFF5252).copy(alpha = 0.22f),
-        sheenColor = Color(0xFFFF8A80).copy(alpha = 0.32f),
-        accentGlow = Color(0xFFFF1744)
+        displayName = "Coral",
+        outerRimColors = listOf(Color(0xFFD65D3B), Color(0xFFEC7B58), Color(0xFF8F3B22), Color(0xFFE06E4C), Color(0xFFD65D3B)),
+        discBaseColor = Color(0xFF261A17),
+        grooveColor = Color(0xFFF29C80).copy(alpha = 0.22f),
+        sheenColor = Color(0xFFF5BAA6).copy(alpha = 0.20f),
+        accentGlow = Color(0xFFD65D3B)
     ),
     PASTEL_AURORA(
         id = "pastel_aurora",
-        displayName = "Pastel Aurora",
-        outerRimColors = listOf(Color(0xFFB388FF), Color(0xFF80DEEA), Color(0xFFF48FB1), Color(0xFFB388FF)),
-        discBaseColor = Color(0xFF130E22),
-        grooveColor = Color(0xFF80CBC4).copy(alpha = 0.20f),
-        sheenColor = Color(0xFFCE93D8).copy(alpha = 0.30f),
-        accentGlow = Color(0xFFB388FF)
+        displayName = "Sage",
+        outerRimColors = listOf(Color(0xFF3E8062), Color(0xFF6EB894), Color(0xFF27523E), Color(0xFF57A17E), Color(0xFF3E8062)),
+        discBaseColor = Color(0xFF18221D),
+        grooveColor = Color(0xFF92CCB0).copy(alpha = 0.20f),
+        sheenColor = Color(0xFFB3DBC8).copy(alpha = 0.18f),
+        accentGlow = Color(0xFF62BA90)
     );
 
     companion object {
@@ -259,25 +259,19 @@ fun FullAudioVisualizerStage(
             .fillMaxWidth(0.88f)
             .aspectRatio(1f)
             .border(
-                width = 1.2.dp,
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        primary.copy(alpha = 0.55f * energy + 0.2f),
-                        audioIndigo.copy(alpha = 0.55f * energy + 0.2f),
-                        tertiary.copy(alpha = 0.4f * energy + 0.15f)
-                    )
-                ),
-                shape = MaterialTheme.shapes.extraLarge
+                width = 0.5.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(18.dp)
             )
             .testTag("audio_visualizer_stage"),
-        shape = MaterialTheme.shapes.extraLarge,
+        shape = RoundedCornerShape(18.dp),
         color = surfaceVariant,
-        tonalElevation = 6.dp
+        tonalElevation = 1.dp
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(MaterialTheme.shapes.extraLarge)
+                .clip(RoundedCornerShape(18.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -332,58 +326,24 @@ fun FullAudioVisualizerStage(
                     )
                 }
 
-                // Ambient gradient wash + drifting aurora glows + reactive Canvas
+                // Soft subtle radial tint backdrop (clean, understated, no scanlines or rainbow stripes)
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
                 val center = Offset(w / 2f, h / 2f)
                 val minDim = minOf(w, h)
 
-                // Deep atmospheric gradient overlay
+                drawRect(color = surfaceColor.copy(alpha = 0.76f))
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            surfaceColor.copy(alpha = 0.45f),
-                            surfaceVariant.copy(alpha = 0.78f),
-                            surfaceColor.copy(alpha = 0.92f)
+                            primary.copy(alpha = 0.14f * energy + 0.04f),
+                            audioIndigo.copy(alpha = 0.06f),
+                            Color.Transparent
                         ),
                         center = center,
-                        radius = minDim * 0.78f
+                        radius = minDim * 0.62f
                     )
-                )
-
-                // Drifting aurora glow orbs
-                val orb1Center = Offset(
-                    x = center.x + cos(phase * 0.55f) * w * 0.22f,
-                    y = center.y + sin(phase * 0.70f) * h * 0.20f
-                )
-                val orb2Center = Offset(
-                    x = center.x + sin(phase * 0.48f + 1.7f) * w * 0.24f,
-                    y = center.y + cos(phase * 0.62f + 1.1f) * h * 0.22f
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primary.copy(alpha = 0.30f * energy),
-                            Color.Transparent
-                        ),
-                        center = orb1Center,
-                        radius = minDim * 0.46f
-                    ),
-                    center = orb1Center,
-                    radius = minDim * 0.46f
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            audioIndigo.copy(alpha = 0.28f * energy),
-                            Color.Transparent
-                        ),
-                        center = orb2Center,
-                        radius = minDim * 0.44f
-                    ),
-                    center = orb2Center,
-                    radius = minDim * 0.44f
                 )
 
                 if (isVinylMode) {
@@ -581,15 +541,11 @@ fun FullAudioVisualizerStage(
                                     style = Stroke(width = 1.dp.toPx())
                                 )
                             }
-                            // Light sheen reflex across the rotating vinyl disc
+                            // Simple matte diagonal sheen wedge
                             drawArc(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(currentTheme.sheenColor, Color.Transparent),
-                                    center = Offset(r * 1.35f, r * 0.55f),
-                                    radius = r * 0.75f
-                                ),
+                                color = currentTheme.sheenColor,
                                 startAngle = 35f,
-                                sweepAngle = 55f,
+                                sweepAngle = 38f,
                                 useCenter = true
                             )
                         }

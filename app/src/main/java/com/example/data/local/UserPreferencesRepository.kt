@@ -63,6 +63,93 @@ enum class StorageDestination(val id: String, val label: String, val subtitle: S
     }
 }
 
+enum class DownloadQuality(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val maxHeight: Int
+) {
+    AUTO("auto", "Auto (Best)", "Auto", 0),
+    Q_720P("720p", "720p HD", "720p", 720),
+    Q_480P("480p", "480p SD", "480p", 480),
+    Q_360P("360p", "360p Data Saver", "360p", 360),
+    AUDIO_ONLY("audio", "Audio Only", "Audio", -1);
+
+    companion object {
+        fun fromId(id: String?): DownloadQuality =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO
+    }
+}
+
+val SUPPORTED_MIRROR_KINDS = listOf("Invidious", "Piped", "Cobalt")
+
+@kotlinx.serialization.Serializable
+data class CustomMirrorEntry(
+    val origin: String,
+    val kind: String = "Invidious"
+)
+
+fun normalizeCustomMirrorKind(rawKind: String?): String = when (rawKind?.trim()?.lowercase()) {
+    "piped" -> "Piped"
+    "cobalt" -> "Cobalt"
+    else -> "Invidious"
+}
+
+fun normalizeCustomMirrorUrl(rawInput: String): String? {
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
+
+    val schemeSep = trimmed.indexOf("://")
+    val withScheme = if (schemeSep >= 0) {
+        val scheme = trimmed.substring(0, schemeSep).lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        trimmed
+    } else {
+        if (trimmed.contains(":") && !trimmed.contains("/") && !trimmed.matches(Regex("^[A-Za-z0-9.\\-]+:\\d+$"))) {
+            return null
+        }
+        "https://$trimmed"
+    }
+
+    val uri = runCatching { java.net.URI(withScheme) }.getOrNull() ?: return null
+    if (uri.rawUserInfo != null) return null
+
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+
+    val rawHost = uri.host?.lowercase()?.trimEnd('.') ?: return null
+    if (rawHost.isEmpty()) return null
+
+    val isIpv6 = rawHost.startsWith("[") && rawHost.endsWith("]")
+    val isLocalhost = rawHost == "localhost"
+    val hasValidLabels = !isIpv6 && rawHost.split('.').all { label ->
+        label.isNotEmpty() &&
+            !label.startsWith('-') &&
+            !label.endsWith('-') &&
+            label.all { it.isLetterOrDigit() || it == '-' }
+    }
+    if (!isIpv6 && (!hasValidLabels || (!isLocalhost && !rawHost.contains('.')))) return null
+
+    val port = uri.port
+    if (port != -1 && port !in 1..65535) return null
+    val includePort = port > 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+    val portPart = if (includePort) ":$port" else ""
+
+    return "$scheme://$rawHost$portPart"
+}
+
+internal fun mergeCustomMirror(
+    existing: List<CustomMirrorEntry>,
+    rawUrl: String,
+    kind: String
+): List<CustomMirrorEntry>? {
+    val normalizedOrigin = normalizeCustomMirrorUrl(rawUrl) ?: return null
+    val normalizedKind = normalizeCustomMirrorKind(kind)
+    val entry = CustomMirrorEntry(origin = normalizedOrigin, kind = normalizedKind)
+    val remaining = existing.filterNot { it.origin.equals(normalizedOrigin, ignoreCase = true) }
+    return listOf(entry) + remaining
+}
+
 data class UserSettings(
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val audioQualityKbps: Int = 320,
@@ -86,6 +173,9 @@ data class UserSettings(
     val cacheAutoCleanupDays: Int = 0,
     val removeFromCacheAfterDownload: Boolean = true,
     val smartStoragePolicyEnabled: Boolean = true,
+    val preferredDownloadQuality: DownloadQuality = DownloadQuality.AUTO,
+    val preferredMirrorOrigin: String? = null,
+    val customMirrors: List<CustomMirrorEntry> = emptyList(),
     val recentSearches: List<String> = emptyList(),
     val lastSearchedClip: YouTubeFeedClip? = null
 )
@@ -115,6 +205,9 @@ class UserPreferencesRepository(private val context: Context) {
         val CACHE_AUTO_CLEANUP_DAYS = intPreferencesKey("cache_auto_cleanup_days")
         val REMOVE_FROM_CACHE_AFTER_DOWNLOAD = booleanPreferencesKey("remove_from_cache_after_download")
         val SMART_STORAGE_POLICY = booleanPreferencesKey("smart_storage_policy_enabled")
+        val PREFERRED_DOWNLOAD_QUALITY = stringPreferencesKey("preferred_download_quality")
+        val PREFERRED_MIRROR_ORIGIN = stringPreferencesKey("preferred_mirror_origin")
+        val CUSTOM_MIRRORS = stringPreferencesKey("custom_mirrors_json")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches_json")
         val LAST_SEARCHED_CLIP = stringPreferencesKey("last_searched_clip_json")
     }
@@ -135,6 +228,13 @@ class UserPreferencesRepository(private val context: Context) {
         val eqBands = prefs[Keys.EQUALIZER_BANDS]?.let { raw ->
             runCatching { prefsJson.decodeFromString<List<Int>>(raw) }.getOrNull()
         } ?: listOf(0, 0, 0, 0, 0)
+        val customMirrors = prefs[Keys.CUSTOM_MIRRORS]?.let { raw ->
+            runCatching { prefsJson.decodeFromString<List<CustomMirrorEntry>>(raw) }.getOrNull()
+        }?.mapNotNull { entry ->
+            normalizeCustomMirrorUrl(entry.origin)?.let { origin ->
+                CustomMirrorEntry(origin = origin, kind = normalizeCustomMirrorKind(entry.kind))
+            }
+        }?.distinctBy { it.origin.lowercase() } ?: emptyList()
         val recentSearches = prefs[Keys.RECENT_SEARCHES]?.let { raw ->
             runCatching { prefsJson.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
@@ -165,6 +265,9 @@ class UserPreferencesRepository(private val context: Context) {
             cacheAutoCleanupDays = (prefs[Keys.CACHE_AUTO_CLEANUP_DAYS] ?: 0).coerceAtLeast(0),
             removeFromCacheAfterDownload = prefs[Keys.REMOVE_FROM_CACHE_AFTER_DOWNLOAD] ?: true,
             smartStoragePolicyEnabled = prefs[Keys.SMART_STORAGE_POLICY] ?: true,
+            preferredDownloadQuality = DownloadQuality.fromId(prefs[Keys.PREFERRED_DOWNLOAD_QUALITY]),
+            preferredMirrorOrigin = prefs[Keys.PREFERRED_MIRROR_ORIGIN]?.takeIf { it.isNotBlank() },
+            customMirrors = customMirrors,
             recentSearches = recentSearches,
             lastSearchedClip = lastSearchedClip
         )
@@ -256,6 +359,69 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setSmartStoragePolicyEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SMART_STORAGE_POLICY] = enabled }
+    }
+
+    suspend fun setPreferredDownloadQuality(quality: DownloadQuality) {
+        context.dataStore.edit { it[Keys.PREFERRED_DOWNLOAD_QUALITY] = quality.id }
+    }
+
+    suspend fun setPreferredMirrorOrigin(origin: String?) {
+        context.dataStore.edit { prefs ->
+            val cleaned = origin?.trim()?.takeIf { it.isNotBlank() }
+            if (cleaned == null) {
+                prefs.remove(Keys.PREFERRED_MIRROR_ORIGIN)
+            } else {
+                prefs[Keys.PREFERRED_MIRROR_ORIGIN] = cleaned
+            }
+        }
+    }
+
+    suspend fun addCustomMirror(entry: CustomMirrorEntry) {
+        val normalizedOrigin = normalizeCustomMirrorUrl(entry.origin) ?: return
+        val normalizedKind = normalizeCustomMirrorKind(entry.kind)
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_MIRRORS]?.let { raw ->
+                runCatching { prefsJson.decodeFromString<List<CustomMirrorEntry>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = mergeCustomMirror(current, normalizedOrigin, normalizedKind) ?: return@edit
+            prefs[Keys.CUSTOM_MIRRORS] = prefsJson.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeCustomMirror(origin: String) {
+        val target = origin.trim().trimEnd('/')
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_MIRRORS]?.let { raw ->
+                runCatching { prefsJson.decodeFromString<List<CustomMirrorEntry>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = current.filterNot {
+                it.origin.trimEnd('/').equals(target, ignoreCase = true)
+            }
+            if (updated.isEmpty()) {
+                prefs.remove(Keys.CUSTOM_MIRRORS)
+            } else {
+                prefs[Keys.CUSTOM_MIRRORS] = prefsJson.encodeToString(updated)
+            }
+            val currentPreferred = prefs[Keys.PREFERRED_MIRROR_ORIGIN]?.trimEnd('/')
+            if (currentPreferred != null && currentPreferred.equals(target, ignoreCase = true)) {
+                prefs.remove(Keys.PREFERRED_MIRROR_ORIGIN)
+            }
+        }
+    }
+
+    suspend fun setCustomMirrors(entries: List<CustomMirrorEntry>) {
+        val normalized = entries.mapNotNull { entry ->
+            normalizeCustomMirrorUrl(entry.origin)?.let { origin ->
+                CustomMirrorEntry(origin = origin, kind = normalizeCustomMirrorKind(entry.kind))
+            }
+        }.distinctBy { it.origin.lowercase() }
+        context.dataStore.edit { prefs ->
+            if (normalized.isEmpty()) {
+                prefs.remove(Keys.CUSTOM_MIRRORS)
+            } else {
+                prefs[Keys.CUSTOM_MIRRORS] = prefsJson.encodeToString(normalized)
+            }
+        }
     }
 
     suspend fun addRecentSearch(query: String) {

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_bg">#FFFFFFFF</color>
+    <color name="widget_stroke">#FFDDDAD2</color>
+    <color name="widget_title">#FF1C1D20</color>
+    <color name="widget_subtitle">#FF5E626A</color>
+    <color name="widget_icon_tint">#FF1C1D20</color>
+    <color name="widget_play_bg">#FFD65D3B</color>
+    <color name="widget_play_icon">#FFFFFFFF</color>
+    <color name="widget_art_bg">#FFECEAE4</color>
+    <color name="widget_art_icon">#FFD65D3B</color>
+</resources>

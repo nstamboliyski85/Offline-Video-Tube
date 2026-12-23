@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.AudioAnimationMode
 import com.example.data.local.ContainerTrackTarget
+import com.example.data.local.CustomMirrorEntry
+import com.example.data.local.DownloadQuality
 import com.example.data.local.MediaRepository
 import com.example.data.local.RestoredFolderRestoreSpec
 import com.example.data.local.RestoredPlaylistRestoreSpec
@@ -15,6 +17,9 @@ import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.UserSettings
 import com.example.data.local.extractCanonicalYouTubeId
 import com.example.data.local.hasValidLocalMedia
+import com.example.data.local.mergeCustomMirror
+import com.example.data.local.normalizeCustomMirrorKind
+import com.example.data.local.normalizeCustomMirrorUrl
 import com.example.data.local.normalizeLooseSongTitleKey
 import com.example.data.media.AppCache
 import com.example.data.media.AppErrorCategory
@@ -28,7 +33,9 @@ import com.example.data.media.CacheDownloadStage
 import com.example.data.media.CacheJobState
 import com.example.data.media.CachedClipStatus
 import com.example.data.media.ClipCacheJob
+import com.example.data.media.CleanupCandidate
 import com.example.data.media.EqualizerPresets
+import com.example.data.media.findLibraryCleanupCandidates
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.Mp3CutResult
 import com.example.data.media.Mp3CutterEngine
@@ -37,6 +44,8 @@ import com.example.data.media.Mp3Id3Tags
 import com.example.data.media.OfflineCacheTarget
 import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
+import com.example.data.media.RetryQueueEntry
+import com.example.data.media.RetryQueueManager
 import com.example.data.media.StorageHeavyItem
 import com.example.data.media.StorageItemCategory
 import com.example.data.media.StorageUsageBreakdown
@@ -59,6 +68,7 @@ import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.MirrorHealthResult
 import com.example.data.remote.WebViewStreamExtractor
 import com.example.data.remote.YouTubeFeedService
 import com.example.data.remote.isProgressiveVideoPlaybackUrl
@@ -81,6 +91,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -143,8 +154,10 @@ data class WatchUiState(
     val searchCurrentPage: Int = 1,
     val searchPageSize: Int = 10,
     val searchContinuationToken: String? = null,
+    val searchContinuationIsYtMusic: Boolean = false,
     val isLoadingMoreSearch: Boolean = false,
     val searchError: String? = null,
+    val searchYouTubeAudioOnly: Boolean = false,
     val recentSearches: List<String> = emptyList(),
     val activeClip: YouTubeFeedClip? = null,
     val feedError: String? = null
@@ -222,7 +235,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val audioExtractor = AudioExtractor(application)
     private val mp3CutterEngine = Mp3CutterEngine(application)
 
-    private val batchCacheManager = BatchCacheManager(
+    private val retryQueueManager: RetryQueueManager = RetryQueueManager(
+        context = application,
+        onAutoResume = { eligibleEntries ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val maxGb = userSettings.value.maxCacheSizeGb
+                if (AppCache.isCacheLimitReached(application, maxGb)) return@launch
+                var resumed = 0
+                eligibleEntries.forEach { entry ->
+                    val clip = entry.toFeedClip()
+                    val started = batchCacheManager.enqueueClips(
+                        clips = listOf(clip),
+                        autoSaveToStorage = entry.autoSaveToStorage,
+                        autoExtractAudio = entry.autoExtractAudio,
+                        forceRedownload = false,
+                        preferAudioOnly = entry.preferAudioOnly
+                    )
+                    resumed += started
+                }
+                if (resumed > 0) {
+                    _snackbarEvents.tryEmit("Network restored — auto-retrying $resumed queued download${if (resumed == 1) "" else "s"}...")
+                }
+            }
+        }
+    )
+
+    val retryQueueEntries: StateFlow<List<RetryQueueEntry>> = retryQueueManager.entries
+    val retryAutoResumeEnabled: StateFlow<Boolean> = retryQueueManager.autoResumeEnabled
+
+    private val batchCacheManager: BatchCacheManager = BatchCacheManager(
         context = application,
         repository = repository,
         mediaDao = database.mediaDao(),
@@ -232,11 +273,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         onNotify = { message -> _snackbarEvents.tryEmit(message) },
         getAudioQualityKbps = { userSettings.value.audioQualityKbps },
+        getPreferredDownloadQuality = { userSettings.value.preferredDownloadQuality },
         getMaxCacheSizeGb = { userSettings.value.maxCacheSizeGb },
         getRemoveFromCacheAfterDownload = { userSettings.value.removeFromCacheAfterDownload },
         getDefaultStorageDestination = { userSettings.value.defaultStorageDestination },
         onCacheLimitReached = { title, usedBytes, limitBytes ->
             triggerCacheLimitAlert(title, usedBytes, limitBytes)
+        },
+        onClipSucceeded = { clipId ->
+            retryQueueManager.removeEntry(clipId)
+            _ytMusicProposals.update { it - clipId }
+        },
+        onClipFailed = { clip, autoSave, autoExtract, preferAudio, errorMessage ->
+            retryQueueManager.recordFailure(
+                clip = clip,
+                autoSaveToStorage = autoSave,
+                autoExtractAudio = autoExtract,
+                preferAudioOnly = preferAudio,
+                errorMessage = errorMessage
+            )
+            if (!clip.id.startsWith("local_") && !clip.id.startsWith("cut_")) {
+                viewModelScope.launch {
+                    val alt = feedService.findYouTubeMusicAlternative(
+                        title = clip.title,
+                        channelName = clip.channelName,
+                        excludeVideoId = clip.youtubeVideoId
+                    )
+                    if (alt != null) {
+                        _ytMusicProposals.update { current -> current + (clip.id to alt) }
+                        _snackbarEvents.tryEmit(
+                            "Cache failed for \"${clip.title}\" — YouTube Music alternative ready"
+                        )
+                    }
+                }
+            }
         },
         maxConcurrent = 3
     )
@@ -277,11 +347,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _watchState = MutableStateFlow(WatchUiState())
     val watchState: StateFlow<WatchUiState> = _watchState.asStateFlow()
 
+    private val _ytMusicProposals = MutableStateFlow<Map<String, YouTubeFeedClip>>(emptyMap())
+    val ytMusicProposals: StateFlow<Map<String, YouTubeFeedClip>> = _ytMusicProposals.asStateFlow()
+
     private val _externalUrlSheetState = MutableStateFlow(ExternalUrlSheetState())
     val externalUrlSheetState: StateFlow<ExternalUrlSheetState> = _externalUrlSheetState.asStateFlow()
 
     private val _cachedSearchQuery = MutableStateFlow("")
     val cachedSearchQuery: StateFlow<String> = _cachedSearchQuery.asStateFlow()
+
+    private val _mirrorHealthResults = MutableStateFlow<List<MirrorHealthResult>>(emptyList())
+    val mirrorHealthResults: StateFlow<List<MirrorHealthResult>> = _mirrorHealthResults.asStateFlow()
+
+    private val _isProbingMirrors = MutableStateFlow(false)
+    val isProbingMirrors: StateFlow<Boolean> = _isProbingMirrors.asStateFlow()
+
+    val cleanupCandidates: StateFlow<List<CleanupCandidate>> = allMedia
+        .map { list -> findLibraryCleanupCandidates(list) }
+        .flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val cachedClips: StateFlow<List<CachedClipUiItem>> = combine(
         AppCache.cacheUpdates,
@@ -657,6 +741,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             userSettings.collect { settings ->
                 playbackController.setCrossfadeSeconds(settings.crossfadeSeconds)
+                feedService.setPreferredMaxVideoHeight(settings.preferredDownloadQuality.maxHeight)
+                feedService.setCustomMirrors(settings.customMirrors)
+                feedService.setCustomMirrorUrl(settings.preferredMirrorOrigin)
                 _watchState.update { it.copy(recentSearches = settings.recentSearches) }
                 if (settings.cacheAutoCleanupDays > 0) {
                     viewModelScope.launch(Dispatchers.IO) {
@@ -852,7 +939,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun searchYouTube(query: String = _watchState.value.searchOrUrlInput.trim()) {
+    fun setSearchYouTubeAudioOnly(audioOnly: Boolean) {
+        _watchState.update { it.copy(searchYouTubeAudioOnly = audioOnly) }
+        val state = _watchState.value
+        val candidate = state.activeSearchQuery.ifBlank { state.searchOrUrlInput }.trim()
+        val looksLikeUrlOrId = candidate.startsWith("http://", ignoreCase = true) ||
+            candidate.startsWith("https://", ignoreCase = true) ||
+            candidate.startsWith("www.", ignoreCase = true) ||
+            candidate.contains("youtu.be/", ignoreCase = true) ||
+            candidate.contains("youtube.com/", ignoreCase = true) ||
+            candidate.contains("music.youtube.com/", ignoreCase = true) ||
+            Regex("^[A-Za-z0-9_-]{11}$").matches(candidate)
+        if (candidate.isNotBlank() && !looksLikeUrlOrId) {
+            searchYouTube(candidate, audioOnly = audioOnly)
+        }
+    }
+
+    fun searchYouTube(
+        query: String = _watchState.value.searchOrUrlInput.trim(),
+        audioOnly: Boolean = _watchState.value.searchYouTubeAudioOnly
+    ) {
         val cleaned = query.trim()
         if (cleaned.isBlank()) return
         searchJob?.cancel()
@@ -864,29 +970,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     searchOrUrlInput = cleaned,
                     activeSearchQuery = cleaned,
+                    searchYouTubeAudioOnly = audioOnly,
                     isSearchingYouTube = true,
                     searchCurrentPage = 1,
                     searchContinuationToken = null,
+                    searchContinuationIsYtMusic = audioOnly,
                     isLoadingMoreSearch = false,
                     searchError = null
                 )
             }
-            val result = feedService.searchYouTubeExtended(cleaned)
-            result.clips.firstOrNull()?.let { firstResult ->
+            val result = if (audioOnly) {
+                feedService.searchYouTubeMusicSongsExtended(cleaned)
+            } else {
+                feedService.searchYouTubeExtended(cleaned)
+            }
+            val finalClips = result.clips
+
+            finalClips.firstOrNull()?.let { firstResult ->
                 prefsRepository.setLastSearchedClip(firstResult)
             }
             _watchState.update {
                 it.copy(
                     isSearchingYouTube = false,
-                    searchResults = result.clips,
+                    searchResults = finalClips,
                     searchCurrentPage = 1,
                     searchContinuationToken = result.continuationToken,
-                    searchError = if (result.clips.isEmpty()) {
-                        "No YouTube results found for \"$cleaned\". Check your internet connection or try different keywords."
+                    searchContinuationIsYtMusic = result.isYtMusic,
+                    searchError = if (finalClips.isEmpty()) {
+                        if (audioOnly) {
+                            "No YouTube Music audio tracks found for \"$cleaned\". Try another title or artist."
+                        } else {
+                            "Song not available from YouTube. Try proposing a YouTube Music audio alternative for \"$cleaned\"."
+                        }
                     } else null
                 )
             }
         }
+    }
+
+    fun searchYouTubeMusicAlternative(query: String = _watchState.value.activeSearchQuery) {
+        val base = query.ifBlank { _watchState.value.searchOrUrlInput }.trim()
+        if (base.isBlank()) {
+            _snackbarEvents.tryEmit("Enter a search term first")
+            return
+        }
+        _snackbarEvents.tryEmit("Searching YouTube Music audio for \"$base\"...")
+        searchYouTube(base, audioOnly = true)
+    }
+
+    fun proposeAndSearchYouTubeMusic(clip: YouTubeFeedClip) {
+        val cleanedTitle = YouTubeFeedService.cleanTitleForAudioLookup(clip.title)
+        val cleanedArtist = clip.channelName.trim()
+            .removeSuffix(" - Topic")
+            .removeSuffix(" VEVO")
+            .removeSuffix("VEVO")
+            .trim()
+            .takeIf {
+                it.isNotBlank() &&
+                    !it.equals("YouTube", ignoreCase = true) &&
+                    !it.equals("YouTube Music", ignoreCase = true) &&
+                    !it.equals("Imported Device Media", ignoreCase = true) &&
+                    !cleanedTitle.contains(it, ignoreCase = true)
+            }
+        val query = listOfNotNull(cleanedTitle, cleanedArtist).joinToString(" ").trim()
+        if (query.isBlank()) return
+        _snackbarEvents.tryEmit("Finding YouTube Music audio for \"$cleanedTitle\"...")
+        searchYouTube(query, audioOnly = true)
+    }
+
+    fun cacheProposedYouTubeMusicTrack(failedClipId: String, proposal: YouTubeFeedClip) {
+        _ytMusicProposals.update { it - failedClipId }
+        cacheClip(
+            clip = proposal,
+            autoSaveToStorage = false,
+            autoExtractAudio = true,
+            preferAudioOnly = true
+        )
     }
 
     fun removeRecentSearch(query: String) {
@@ -933,14 +1092,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadSearchContinuation(token: String, advancePage: Boolean = false) {
-        if (_watchState.value.isLoadingMoreSearch) return
+        val snapshot = _watchState.value
+        if (snapshot.isLoadingMoreSearch) return
         viewModelScope.launch {
             _watchState.update { it.copy(isLoadingMoreSearch = true) }
-            val continuationRes = feedService.fetchSearchContinuation(token)
+            val continuationRes = if (snapshot.searchContinuationIsYtMusic) {
+                feedService.fetchYouTubeMusicContinuation(token)
+            } else {
+                feedService.fetchSearchContinuation(token)
+            }
             _watchState.update { state ->
-                val combined = (state.searchResults + continuationRes.clips).distinctBy { it.id }
+                val rawCombined = (state.searchResults + continuationRes.clips).distinctBy { it.id }
+                val finalCombined = if (state.searchYouTubeAudioOnly && !state.searchContinuationIsYtMusic) {
+                    YouTubeFeedService.rankYouTubeAudioResults(rawCombined, state.activeSearchQuery)
+                } else {
+                    rawCombined
+                }
                 state.copy(
-                    searchResults = combined,
+                    searchResults = finalCombined,
                     searchContinuationToken = continuationRes.continuationToken,
                     isLoadingMoreSearch = false,
                     searchCurrentPage = if (advancePage) state.searchCurrentPage + 1 else state.searchCurrentPage
@@ -1069,6 +1238,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.saveOrMarkWatched(clip)
             dismissPasteExternalUrlSheet()
             cacheClip(clip, autoSaveToStorage = false, autoExtractAudio = false)
+        }
+    }
+
+    fun cacheAudioOnlyResolvedExternalClip() {
+        val currentClip = _externalUrlSheetState.value.resolvedClip
+        val raw = _externalUrlSheetState.value.urlInput.trim()
+        viewModelScope.launch {
+            val clip = currentClip ?: run {
+                _externalUrlSheetState.update { it.copy(isResolving = true, errorMessage = null) }
+                feedService.resolveInputUrl(raw)
+            }
+            if (clip == null) {
+                _externalUrlSheetState.update {
+                    it.copy(isResolving = false, errorMessage = "Enter a valid clip or YouTube Music URL to cache audio.")
+                }
+                return@launch
+            }
+            repository.saveOrMarkWatched(clip)
+            dismissPasteExternalUrlSheet()
+            cacheClip(clip, autoSaveToStorage = false, autoExtractAudio = true, preferAudioOnly = true)
         }
     }
 
@@ -1527,14 +1716,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cacheClip(
         clip: YouTubeFeedClip,
         autoSaveToStorage: Boolean = true,
-        autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload
+        autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload,
+        preferAudioOnly: Boolean = false
     ) {
         val appContext = getApplication<Application>()
         if (isClipAlreadyOffline(clip)) {
             viewModelScope.launch {
                 repository.reconcileRestoredLinksForMediaId(clip.id)
             }
-            if (autoExtractAudio) {
+            if (autoExtractAudio || preferAudioOnly) {
                 val saved = allMedia.value.firstOrNull { it.id == clip.id }
                 if (saved != null && !saved.isOfflineAudioAvailable) {
                     extractAudioFromItem(saved)
@@ -1560,10 +1750,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val started = batchCacheManager.enqueueClips(
             clips = listOf(clip),
             autoSaveToStorage = autoSaveToStorage,
-            autoExtractAudio = autoExtractAudio
+            autoExtractAudio = autoExtractAudio || preferAudioOnly,
+            preferAudioOnly = preferAudioOnly
         )
         if (started > 0) {
-            _snackbarEvents.tryEmit("Caching \"${clip.title}\" in background...")
+            val label = if (preferAudioOnly) "audio-only (no video clip)" else "in background"
+            _snackbarEvents.tryEmit("Caching \"${clip.title}\" $label...")
         }
     }
 
@@ -1625,6 +1817,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelAllCacheJobs() {
         batchCacheManager.cancelAllActive()
         _snackbarEvents.tryEmit("Cancelled active cache jobs")
+    }
+
+    fun downloadAudioOnlyFallback(clip: YouTubeFeedClip) {
+        if (clip.id.startsWith("local_") || clip.id.startsWith("cut_")) {
+            _snackbarEvents.tryEmit("Local/trimmed files cannot be downloaded as audio-only.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val appContext = getApplication<Application>()
+            batchCacheManager.cancelClip(clip.id)
+            retryQueueManager.removeEntry(clip.id)
+            AppCache.clearBufferedCacheOnly(
+                context = appContext,
+                clipId = clip.id,
+                directStreamUrl = clip.directStreamUrl,
+                youtubeVideoId = clip.youtubeVideoId
+            )
+            val maxGb = userSettings.value.maxCacheSizeGb
+            if (AppCache.isCacheLimitReached(appContext, maxGb)) {
+                triggerCacheLimitAlert(clip.title)
+                return@launch
+            }
+            val started = batchCacheManager.enqueueClips(
+                clips = listOf(clip.copy(directStreamUrl = if (!clip.youtubeVideoId.isNullOrBlank()) null else clip.directStreamUrl)),
+                autoSaveToStorage = true,
+                autoExtractAudio = false,
+                forceRedownload = true,
+                preferAudioOnly = true
+            )
+            if (started > 0) {
+                _snackbarEvents.tryEmit("Downloading audio-only fallback for \"${clip.title}\"...")
+            }
+        }
+    }
+
+    fun downloadAudioOnlyFallbackMediaItem(item: MediaItemEntity) {
+        downloadAudioOnlyFallback(item.toFeedClip())
+    }
+
+    fun retryQueuedEntry(clipId: String) {
+        val entry = retryQueueEntries.value.firstOrNull { it.clipId == clipId } ?: return
+        val maxGb = userSettings.value.maxCacheSizeGb
+        if (AppCache.isCacheLimitReached(getApplication(), maxGb)) {
+            triggerCacheLimitAlert(entry.title)
+            return
+        }
+        val started = batchCacheManager.enqueueClips(
+            clips = listOf(entry.toFeedClip()),
+            autoSaveToStorage = entry.autoSaveToStorage,
+            autoExtractAudio = entry.autoExtractAudio,
+            forceRedownload = false,
+            preferAudioOnly = entry.preferAudioOnly
+        )
+        if (started > 0) {
+            _snackbarEvents.tryEmit("Retrying \"${entry.title}\"...")
+        }
+    }
+
+    fun retryAllQueuedDownloads() {
+        val pending = retryQueueEntries.value
+        if (pending.isEmpty()) return
+        val maxGb = userSettings.value.maxCacheSizeGb
+        if (AppCache.isCacheLimitReached(getApplication(), maxGb)) {
+            triggerCacheLimitAlert(pending.first().title)
+            return
+        }
+        var startedTotal = 0
+        pending.forEach { entry ->
+            startedTotal += batchCacheManager.enqueueClips(
+                clips = listOf(entry.toFeedClip()),
+                autoSaveToStorage = entry.autoSaveToStorage,
+                autoExtractAudio = entry.autoExtractAudio,
+                forceRedownload = false,
+                preferAudioOnly = entry.preferAudioOnly
+            )
+        }
+        if (startedTotal > 0) {
+            _snackbarEvents.tryEmit("Retrying $startedTotal queued download${if (startedTotal == 1) "" else "s"}...")
+        } else {
+            _snackbarEvents.tryEmit("Queued downloads are already active")
+        }
+    }
+
+    fun removeQueuedRetry(clipId: String) {
+        retryQueueManager.removeEntry(clipId)
+    }
+
+    fun clearRetryQueue() {
+        retryQueueManager.clearAll()
+        _snackbarEvents.tryEmit("Cleared retry queue")
+    }
+
+    fun setRetryAutoResumeEnabled(enabled: Boolean) {
+        retryQueueManager.setAutoResumeEnabled(enabled)
+        _snackbarEvents.tryEmit(
+            if (enabled) "Auto-resume on better network enabled" else "Auto-resume paused"
+        )
     }
 
     fun requestSaveClipFromCache(clip: YouTubeFeedClip, extractAudioAfter: Boolean = false) {
@@ -1986,6 +2275,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 videoFileOk && existing != null -> {
                     extractAudioFromItem(existing)
+                }
+                clip.platformName.equals("YouTube Music", ignoreCase = true) -> {
+                    cacheClip(
+                        clip = clip,
+                        autoSaveToStorage = false,
+                        autoExtractAudio = true,
+                        preferAudioOnly = true
+                    )
                 }
                 else -> {
                     saveClipFromCache(clip, extractAudioAfter = true)
@@ -2393,6 +2690,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun batchExtractAudioMissingFromVideos() {
+        viewModelScope.launch {
+            val missing = offlineVideos.value.filter {
+                it.isOfflineVideoAvailable &&
+                    !it.isOfflineAudioAvailable &&
+                    it.audioExtractionStatus != ExtractionStatus.EXTRACTING
+            }
+            if (missing.isEmpty()) {
+                _snackbarEvents.tryEmit("All offline videos already have MP3 audio")
+                return@launch
+            }
+            _snackbarEvents.tryEmit("Converting ${missing.size} ${if (missing.size == 1) "video" else "videos"} to MP3...")
+            missing.forEach { item ->
+                extractAudioFromItem(item)
+            }
+        }
+    }
+
     fun batchDeleteSelected() {
         val ids = _selectedBatchIds.value.toList()
         if (ids.isEmpty()) return
@@ -2410,6 +2725,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.deleteOfflineMedia(id)
             _snackbarEvents.tryEmit("Deleted from offline storage")
+        }
+    }
+
+    fun openFullPlayerFromWidget(autoPlayLastIfIdle: Boolean) {
+        val current = playerState.value.currentItem
+        if (current != null) {
+            playbackController.setFullPlayerOpen(true)
+            if (autoPlayLastIfIdle && !playerState.value.isPlaying) {
+                playbackController.togglePlayPause()
+            }
+            return
+        }
+        if (autoPlayLastIfIdle) {
+            viewModelScope.launch {
+                val candidate = allMedia.value
+                    .filter { it.isOfflineAudioAvailable || it.isOfflineVideoAvailable }
+                    .maxByOrNull { maxOf(it.watchedAt, it.createdAt) }
+                    ?: repository.getAllMediaSnapshot()
+                        .filter { it.isOfflineAudioAvailable || it.isOfflineVideoAvailable }
+                        .maxByOrNull { maxOf(it.watchedAt, it.createdAt) }
+                if (candidate != null) {
+                    playbackController.playItem(
+                        item = candidate,
+                        audioOnly = !candidate.isOfflineVideoAvailable,
+                        openFullPlayer = true
+                    )
+                }
+            }
+        }
+    }
+
+    fun cleanupLibraryItems(mediaIds: Set<String>) {
+        if (mediaIds.isEmpty()) return
+        viewModelScope.launch {
+            val currentId = playerState.value.currentItem?.id
+            if (currentId != null && currentId in mediaIds) {
+                playbackController.stopAndClear()
+            }
+            mediaIds.forEach { id ->
+                repository.deleteOfflineMedia(id)
+            }
+            clearBatchSelection()
+            _snackbarEvents.tryEmit("Cleaned up ${mediaIds.size} item${if (mediaIds.size == 1) "" else "s"} from library")
         }
     }
 
@@ -3133,6 +3491,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepository.setAudioQualityKbps(kbps) }
     }
 
+    fun setPreferredDownloadQuality(quality: DownloadQuality) {
+        feedService.setPreferredMaxVideoHeight(quality.maxHeight)
+        viewModelScope.launch {
+            prefsRepository.setPreferredDownloadQuality(quality)
+            _snackbarEvents.tryEmit("Download quality set to ${quality.label}")
+        }
+    }
+
+    fun setPreferredMirrorOrigin(origin: String?) {
+        val cleaned = origin?.trim()?.ifBlank { null }
+        feedService.setCustomMirrorUrl(cleaned)
+        viewModelScope.launch {
+            prefsRepository.setPreferredMirrorOrigin(cleaned)
+            val label = cleaned?.removePrefix("https://")?.removePrefix("http://") ?: "Auto (Fastest)"
+            _snackbarEvents.tryEmit("Preferred mirror: $label")
+        }
+    }
+
+    fun addCustomMirror(rawUrl: String, kind: String): String? {
+        val normalizedOrigin = normalizeCustomMirrorUrl(rawUrl)
+            ?: return "Enter a valid http:// or https:// URL (e.g. https://invidious.example.com)"
+        val normalizedKind = normalizeCustomMirrorKind(kind)
+        val entry = CustomMirrorEntry(origin = normalizedOrigin, kind = normalizedKind)
+        val updated = mergeCustomMirror(userSettings.value.customMirrors, normalizedOrigin, normalizedKind)
+            ?: return "Enter a valid mirror URL"
+        feedService.setCustomMirrors(updated)
+        viewModelScope.launch {
+            prefsRepository.addCustomMirror(entry)
+            val hostLabel = runCatching { java.net.URI(normalizedOrigin).host ?: normalizedOrigin }
+                .getOrDefault(normalizedOrigin)
+            _snackbarEvents.tryEmit("Added $normalizedKind mirror: $hostLabel")
+        }
+        return null
+    }
+
+    fun removeCustomMirror(origin: String) {
+        val target = origin.trim().trimEnd('/')
+        val updated = userSettings.value.customMirrors.filterNot {
+            it.origin.trimEnd('/').equals(target, ignoreCase = true)
+        }
+        feedService.setCustomMirrors(updated)
+        if (userSettings.value.preferredMirrorOrigin?.trimEnd('/')?.equals(target, ignoreCase = true) == true) {
+            feedService.setCustomMirrorUrl(null)
+        }
+        _mirrorHealthResults.update { list ->
+            list.filterNot { it.origin.trimEnd('/').equals(target, ignoreCase = true) }
+        }
+        viewModelScope.launch {
+            prefsRepository.removeCustomMirror(target)
+            _snackbarEvents.tryEmit("Removed custom mirror")
+        }
+    }
+
+    fun runMirrorHealthCheck() {
+        if (_isProbingMirrors.value) return
+        viewModelScope.launch {
+            _isProbingMirrors.value = true
+            try {
+                val results = feedService.probeMirrorHealth()
+                _mirrorHealthResults.value = results
+                val onlineCount = results.count { it.isOnline }
+                _snackbarEvents.tryEmit("Mirror check done: $onlineCount/${results.size} online")
+            } catch (e: Exception) {
+                _snackbarEvents.tryEmit("Mirror check failed: ${e.message ?: "unknown error"}")
+            } finally {
+                _isProbingMirrors.value = false
+            }
+        }
+    }
+
     fun setAutoExtractAudio(enabled: Boolean) {
         viewModelScope.launch { prefsRepository.setAutoExtractAudio(enabled) }
     }
@@ -3417,6 +3845,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cacheAutoCleanupDays = settings.cacheAutoCleanupDays,
             removeFromCacheAfterDownload = settings.removeFromCacheAfterDownload,
             smartStoragePolicyEnabled = settings.smartStoragePolicyEnabled,
+            customMirrors = settings.customMirrors,
             recentSearches = settings.recentSearches,
             youtubeCookieHeader = cookieHeader,
             clips = clips,
@@ -3512,6 +3941,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefsRepository.setCacheAutoCleanupDays(backup.cacheAutoCleanupDays)
                 prefsRepository.setRemoveFromCacheAfterDownload(backup.removeFromCacheAfterDownload)
                 prefsRepository.setSmartStoragePolicyEnabled(backup.smartStoragePolicyEnabled)
+                if (backup.customMirrors.isNotEmpty()) {
+                    var mergedMirrors = userSettings.value.customMirrors
+                    backup.customMirrors.forEach { mirror ->
+                        mergeCustomMirror(mergedMirrors, mirror.origin, mirror.kind)?.let {
+                            mergedMirrors = it
+                        }
+                    }
+                    feedService.setCustomMirrors(mergedMirrors)
+                    prefsRepository.setCustomMirrors(mergedMirrors)
+                }
                 backup.recentSearches.reversed().forEach { prefsRepository.addRecentSearch(it) }
 
                 if (!backup.youtubeCookieHeader.isNullOrBlank()) {
@@ -3706,6 +4145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        retryQueueManager.unregister()
         sleepTimerJob?.cancel()
         playbackController.release()
     }
@@ -3837,6 +4277,7 @@ data class AppSettingsBackup(
     val cacheAutoCleanupDays: Int = 0,
     val removeFromCacheAfterDownload: Boolean = true,
     val smartStoragePolicyEnabled: Boolean = true,
+    val customMirrors: List<CustomMirrorEntry> = emptyList(),
     val recentSearches: List<String>,
     val youtubeCookieHeader: String?,
     val clips: List<MediaClipBackup> = emptyList(),

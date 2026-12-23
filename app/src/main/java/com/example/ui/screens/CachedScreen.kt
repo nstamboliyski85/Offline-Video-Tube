@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -37,23 +38,27 @@ import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -78,6 +84,7 @@ import com.example.ui.CachedClipUiItem
 import com.example.ui.theme.LocalExtendedColors
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.PushPin
+import com.example.data.media.RetryQueueEntry
 import com.example.data.media.StorageHeavyItem
 import com.example.data.media.StorageUsageBreakdown
 import com.example.data.media.isValidLocalMediaFile
@@ -111,6 +118,18 @@ fun CachedScreen(
     onOpenCacheInfo: (String?) -> Unit = {},
     onHeavyItemClick: (StorageHeavyItem) -> Unit = {},
     smartStoragePolicyEnabled: Boolean = true,
+    onAudioOnlyFallback: (YouTubeFeedClip) -> Unit = {},
+    onAddToPlaylist: (YouTubeFeedClip) -> Unit = {},
+    retryQueueEntries: List<RetryQueueEntry> = emptyList(),
+    retryAutoResumeEnabled: Boolean = true,
+    onToggleRetryAutoResume: (Boolean) -> Unit = {},
+    onRetryAllQueued: () -> Unit = {},
+    onRetryQueuedEntry: (String) -> Unit = {},
+    onRemoveQueuedRetry: (String) -> Unit = {},
+    onClearRetryQueue: () -> Unit = {},
+    ytMusicProposals: Map<String, YouTubeFeedClip> = emptyMap(),
+    onFindYtMusicForClip: (YouTubeFeedClip) -> Unit = {},
+    onCacheYtMusicProposal: (String, YouTubeFeedClip) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val extendedColors = LocalExtendedColors.current
@@ -149,7 +168,10 @@ fun CachedScreen(
             .fillMaxSize()
             .testTag("cached_screen")
     ) {
-        TabRow(selectedTabIndex = selectedTab) {
+        TabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = Color.Transparent
+        ) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
@@ -205,11 +227,31 @@ fun CachedScreen(
                 },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = extendedColors.subtleBorder
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
                     .testTag("cached_search_input")
             )
+
+            if (retryQueueEntries.isNotEmpty()) {
+                RetryQueueBanner(
+                    entries = retryQueueEntries,
+                    autoResumeEnabled = retryAutoResumeEnabled,
+                    onToggleAutoResume = onToggleRetryAutoResume,
+                    onRetryAll = onRetryAllQueued,
+                    onRetrySingle = onRetryQueuedEntry,
+                    onAudioOnlyFallback = { entry -> onAudioOnlyFallback(entry.toFeedClip()) },
+                    onRemoveSingle = onRemoveQueuedRetry,
+                    onClearAll = onClearRetryQueue,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
 
             if (filteredClips.isEmpty()) {
                 Box(
@@ -282,9 +324,18 @@ fun CachedScreen(
                             onRepeatDownload = {
                                 onRepeatDownload(item.clip)
                             },
+                            onAudioOnlyFallback = {
+                                onAudioOnlyFallback(item.clip)
+                            },
+                            onAddToPlaylist = {
+                                onAddToPlaylist(item.clip)
+                            },
                             onShowInfo = {
                                 onOpenCacheInfo(item.clip.id)
-                            }
+                            },
+                            ytMusicProposal = ytMusicProposals[item.clip.id],
+                            onFindYtMusic = { onFindYtMusicForClip(item.clip) },
+                            onCacheYtMusicProposal = { proposal -> onCacheYtMusicProposal(item.clip.id, proposal) }
                         )
                     }
                     item { Spacer(Modifier.height(72.dp)) }
@@ -339,7 +390,12 @@ private fun CachedClipCard(
     onAddToQueue: () -> Unit = {},
     onTogglePin: () -> Unit = {},
     onRepeatDownload: () -> Unit = {},
-    onShowInfo: () -> Unit = {}
+    onAudioOnlyFallback: () -> Unit = {},
+    onAddToPlaylist: () -> Unit = {},
+    onShowInfo: () -> Unit = {},
+    ytMusicProposal: YouTubeFeedClip? = null,
+    onFindYtMusic: () -> Unit = {},
+    onCacheYtMusicProposal: (YouTubeFeedClip) -> Unit = {}
 ) {
     val extendedColors = LocalExtendedColors.current
     var queueMenuExpanded by remember { mutableStateOf(false) }
@@ -646,26 +702,45 @@ private fun CachedClipCard(
                         }
                     }
                     isDownloadedBroken -> {
-                        Button(
-                            onClick = onRepeatDownload,
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("cached_repeat_download_${clip.id}")
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Repeat Download")
-                        }
-                        OutlinedButton(
-                            onClick = onWatchClip,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("cached_resume_watch_${clip.id}")
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Watch")
+                            Button(
+                                onClick = onRepeatDownload,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("cached_repeat_download_${clip.id}")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Repeat")
+                            }
+                            if (canRepeatDownload) {
+                                FilledTonalButton(
+                                    onClick = onAudioOnlyFallback,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("cached_audio_fallback_${clip.id}")
+                                ) {
+                                    Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Audio Only")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onWatchClip,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("cached_resume_watch_${clip.id}")
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Watch")
+                            }
                         }
                     }
                     isDownloadedFromCache -> {
@@ -699,6 +774,16 @@ private fun CachedClipCard(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(if (isAudioAvailable) "Audio" else "MP3")
+                        }
+                        IconButton(
+                            onClick = onAddToPlaylist,
+                            modifier = Modifier.testTag("cached_add_playlist_${clip.id}")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                contentDescription = "Add to playlist",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
                         }
                         IconButton(
                             onClick = { onShareOffline(false) },
@@ -799,26 +884,104 @@ private fun CachedClipCard(
                         }
                     }
                     else -> {
-                        Button(
-                            onClick = onRetryCache,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("cached_retry_${clip.id}")
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (isJobFailed) "Retry Cache" else "Cache Now")
-                        }
-                        OutlinedButton(
-                            onClick = onWatchClip,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("cached_resume_watch_${clip.id}")
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Watch")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isJobFailed && canRepeatDownload && ytMusicProposal != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = extendedColors.audioIndigo.copy(alpha = 0.1f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, extendedColors.audioIndigo.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Headphones,
+                                            contentDescription = null,
+                                            tint = extendedColors.audioIndigo,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "YT Music alternative",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = extendedColors.audioIndigo,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "${ytMusicProposal.title} • ${ytMusicProposal.channelName}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { onCacheYtMusicProposal(ytMusicProposal) },
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("cached_cache_ytm_proposal_${clip.id}")
+                                        ) {
+                                            Text("Cache Audio")
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = onRetryCache,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("cached_retry_${clip.id}")
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (isJobFailed) "Retry" else "Cache Now")
+                                }
+                                if (isJobFailed && canRepeatDownload) {
+                                    FilledTonalButton(
+                                        onClick = onAudioOnlyFallback,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("cached_audio_fallback_${clip.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Audio Only")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onFindYtMusic,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("cached_find_ytm_${clip.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Find YT Music")
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onWatchClip,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("cached_resume_watch_${clip.id}")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Watch")
+                                }
+                            }
                         }
                     }
                 }
@@ -826,3 +989,184 @@ private fun CachedClipCard(
         }
     }
 }
+
+@Composable
+private fun RetryQueueBanner(
+    entries: List<RetryQueueEntry>,
+    autoResumeEnabled: Boolean,
+    onToggleAutoResume: (Boolean) -> Unit,
+    onRetryAll: () -> Unit,
+    onRetrySingle: (String) -> Unit,
+    onAudioOnlyFallback: (RetryQueueEntry) -> Unit,
+    onRemoveSingle: (String) -> Unit,
+    onClearAll: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val extendedColors = LocalExtendedColors.current
+    var expanded by remember { mutableStateOf(false) }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.3f),
+                RoundedCornerShape(14.dp)
+            )
+            .testTag("retry_queue_banner")
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Wifi,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Retry Queue (${entries.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (autoResumeEnabled) {
+                                "Auto-resumes when network improves or switches"
+                            } else {
+                                "Auto-resume paused — tap Retry All anytime"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extendedColors.mutedText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.testTag("retry_queue_expand_btn")
+                ) {
+                    Text(if (expanded) "Hide" else "View")
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = onRetryAll,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("retry_queue_retry_all_btn")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Retry All")
+                }
+                FilterChip(
+                    selected = autoResumeEnabled,
+                    onClick = { onToggleAutoResume(!autoResumeEnabled) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text(if (autoResumeEnabled) "Auto On" else "Auto Off") },
+                    modifier = Modifier.testTag("retry_queue_auto_toggle")
+                )
+                TextButton(
+                    onClick = onClearAll,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("retry_queue_clear_btn")
+                ) {
+                    Text("Clear")
+                }
+            }
+
+            if (expanded) {
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    entries.forEach { entry ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Attempts: ${entry.retryCount}${if (entry.preferAudioOnly) " • Audio-only" else ""} • ${entry.lastError}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = extendedColors.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onAudioOnlyFallback(entry) },
+                                    modifier = Modifier.testTag("retry_entry_audio_${entry.clipId}")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Headphones,
+                                        contentDescription = "Try audio-only fallback",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onRetrySingle(entry.clipId) },
+                                    modifier = Modifier.testTag("retry_entry_run_${entry.clipId}")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Refresh,
+                                        contentDescription = "Retry clip",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onRemoveSingle(entry.clipId) },
+                                    modifier = Modifier.testTag("retry_entry_remove_${entry.clipId}")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Remove from retry queue",
+                                        tint = extendedColors.mutedText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -82,6 +82,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -97,6 +98,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -177,22 +179,29 @@ fun MiniPlayerBar(
         0f
     }
 
+    val activeBorderColor = if (playerState.isPlaying) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+    } else {
+        extendedColors.subtleBorder.copy(alpha = 0.8f)
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .border(1.dp, extendedColors.subtleBorder, MaterialTheme.shapes.medium)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .border(0.5.dp, activeBorderColor, RoundedCornerShape(14.dp))
             .clickable(onClick = onExpand)
             .testTag("mini_player_bar"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 4.dp
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 2.dp,
+        shadowElevation = 2.dp
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(start = 8.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -242,13 +251,17 @@ fun MiniPlayerBar(
                     )
                     Text(
                         text = buildString {
-                            append(if (playerState.isAudioOnlyMode) "Audio • " else "Offline Video • ")
+                            append(if (playerState.isAudioOnlyMode) "AUDIO • " else "VIDEO • ")
                             append(item.channelName)
                         },
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = extendedColors.mutedText
+                        color = if (playerState.isPlaying) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            extendedColors.mutedText
+                        }
                     )
                 }
 
@@ -256,10 +269,20 @@ fun MiniPlayerBar(
                     onClick = onTogglePlayPause,
                     modifier = Modifier.testTag("mini_player_play_pause")
                 ) {
-                    Icon(
-                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (playerState.isPlaying) "Pause" else "Play"
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (playerState.isPlaying) "Pause" else "Play",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
                 }
 
                 if (playerState.queue.size > 1) {
@@ -267,7 +290,11 @@ fun MiniPlayerBar(
                         onClick = onNext,
                         modifier = Modifier.testTag("mini_player_next")
                     ) {
-                        Icon(Icons.Rounded.SkipNext, contentDescription = "Next track")
+                        Icon(
+                            Icons.Rounded.SkipNext,
+                            contentDescription = "Next track",
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
 
@@ -275,7 +302,12 @@ fun MiniPlayerBar(
                     onClick = onClose,
                     modifier = Modifier.testTag("mini_player_close")
                 ) {
-                    Icon(Icons.Rounded.Stop, contentDescription = "Stop playback")
+                    Icon(
+                        Icons.Rounded.Stop,
+                        contentDescription = "Stop playback",
+                        tint = extendedColors.mutedText,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
 
@@ -283,7 +315,10 @@ fun MiniPlayerBar(
                 progress = { progress },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.dp),
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 4.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(999.dp)),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
@@ -362,6 +397,14 @@ fun FullOfflinePlayerScreen(
     var isExpandedVideoFullscreen by remember(liveItem.id) { mutableStateOf(false) }
 
     if (isDriveMode) {
+        val driveView = LocalView.current
+        DisposableEffect(driveView) {
+            val previousKeepScreenOn = driveView.keepScreenOn
+            driveView.keepScreenOn = true
+            onDispose {
+                driveView.keepScreenOn = previousKeepScreenOn
+            }
+        }
         BackHandler(enabled = true) { /* Only the X button exits Drive & Workout Mode */ }
         Surface(
             modifier = Modifier
@@ -378,14 +421,14 @@ fun FullOfflinePlayerScreen(
                 val driveArtworkSize = if (isLandscapeDrive) {
                     minOf(240.dp, maxHeight * 0.34f).coerceAtLeast(110.dp)
                 } else {
-                    minOf(120.dp, maxHeight * 0.18f).coerceAtLeast(64.dp)
+                    minOf(190.dp, maxHeight * 0.24f).coerceAtLeast(96.dp)
                 }
-                val playPauseBtnSize = if (isLandscapeDrive) 96.dp else 60.dp
-                val playPauseIconSize = if (isLandscapeDrive) 52.dp else 30.dp
-                val skipBtnSize = if (isLandscapeDrive) 72.dp else 46.dp
-                val skipIconSize = if (isLandscapeDrive) 38.dp else 22.dp
-                val seekBtnSize = if (isLandscapeDrive) 64.dp else 40.dp
-                val seekIconSize = if (isLandscapeDrive) 32.dp else 18.dp
+                val playPauseBtnSize = if (isLandscapeDrive) 96.dp else 84.dp
+                val playPauseIconSize = if (isLandscapeDrive) 52.dp else 44.dp
+                val skipBtnSize = if (isLandscapeDrive) 72.dp else 62.dp
+                val skipIconSize = if (isLandscapeDrive) 38.dp else 32.dp
+                val seekBtnSize = if (isLandscapeDrive) 64.dp else 52.dp
+                val seekIconSize = if (isLandscapeDrive) 32.dp else 26.dp
 
                 Column(
                     modifier = Modifier
@@ -401,25 +444,48 @@ fun FullOfflinePlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(12.dp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(12.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DirectionsCar,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = "DRIVE & WORKOUT MODE",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DirectionsCar,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "DRIVE MODE",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                        if (hasMp4Video && hasMp3Audio) {
+                            FilterChip(
+                                selected = playerState.isAudioOnlyMode,
+                                onClick = { onToggleMode(!playerState.isAudioOnlyMode) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (playerState.isAudioOnlyMode) Icons.Rounded.Headphones else Icons.Rounded.Videocam,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(if (playerState.isAudioOnlyMode) "Audio" else "Video")
+                                },
+                                modifier = Modifier.testTag("drive_mode_audio_video_toggle")
                             )
                         }
                     }
@@ -441,7 +507,7 @@ fun FullOfflinePlayerScreen(
                     Box(
                         modifier = Modifier
                             .size(driveArtworkSize)
-                            .clip(RoundedCornerShape(24.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center
                     ) {
@@ -504,13 +570,24 @@ fun FullOfflinePlayerScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilledIconButton(
-                            onClick = { onSeekBy(-15_000L) },
-                            modifier = Modifier
-                                .size(seekBtnSize)
-                                .testTag("drive_mode_rewind_15s")
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 15s", modifier = Modifier.size(seekIconSize))
+                            FilledIconButton(
+                                onClick = { onSeekBy(-15_000L) },
+                                modifier = Modifier
+                                    .size(seekBtnSize)
+                                    .testTag("drive_mode_rewind_15s")
+                            ) {
+                                Icon(Icons.Rounded.Replay10, contentDescription = "Rewind 15s", modifier = Modifier.size(seekIconSize))
+                            }
+                            Text(
+                                text = "-15s",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = extendedColors.mutedText
+                            )
                         }
                         FilledIconButton(
                             onClick = onPrevious,
@@ -540,13 +617,24 @@ fun FullOfflinePlayerScreen(
                         ) {
                             Icon(Icons.Rounded.SkipNext, contentDescription = "Next", modifier = Modifier.size(skipIconSize))
                         }
-                        FilledIconButton(
-                            onClick = { onSeekBy(15_000L) },
-                            modifier = Modifier
-                                .size(seekBtnSize)
-                                .testTag("drive_mode_forward_15s")
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 15s", modifier = Modifier.size(seekIconSize))
+                            FilledIconButton(
+                                onClick = { onSeekBy(15_000L) },
+                                modifier = Modifier
+                                    .size(seekBtnSize)
+                                    .testTag("drive_mode_forward_15s")
+                            ) {
+                                Icon(Icons.Rounded.Forward10, contentDescription = "Forward 15s", modifier = Modifier.size(seekIconSize))
+                            }
+                            Text(
+                                text = "+15s",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = extendedColors.mutedText
+                            )
                         }
                     }
                 }

@@ -21,6 +21,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -34,37 +37,50 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.remote.BackgroundWebCaptureEngine
 import com.example.data.remote.JsCipherEngine
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Cached
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.PlayCircle
-import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.outlined.OfflinePin
 import androidx.compose.material.icons.rounded.BrightnessAuto
-import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
@@ -72,6 +88,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -96,6 +113,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.MainViewModel
+import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.EqualizerSheet
 import com.example.ui.components.FullOfflinePlayerScreen
 import com.example.ui.components.MiniPlayerBar
@@ -109,11 +127,13 @@ import com.example.data.media.StorageItemCategory
 import com.example.data.media.sanitizeMediaFileName
 import com.example.ui.Mp3CutDestination
 import com.example.ui.components.CacheDownloadDiagnosticsDialog
+import com.example.ui.components.MirrorHealthSheet
 import com.example.ui.components.QueueSheet
 import com.example.ui.components.SettingsSheet
 import com.example.ui.components.SleepTimerSheet
 import com.example.ui.components.StorageLocationSheet
 import com.example.ui.components.YouTubeSignInDialog
+import com.example.widget.MiniPlayerWidgetProvider
 import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import com.example.ui.screens.PlaylistsScreen
@@ -232,7 +252,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent == null) return
+        if (intent.getBooleanExtra(MiniPlayerWidgetProvider.EXTRA_OPEN_FULL_PLAYER, false) ||
+            intent.getBooleanExtra(MiniPlayerWidgetProvider.EXTRA_WIDGET_PLAY_LAST, false)
+        ) {
+            val playLast = intent.getBooleanExtra(MiniPlayerWidgetProvider.EXTRA_WIDGET_PLAY_LAST, false)
+            viewModel.openFullPlayerFromWidget(autoPlayLastIfIdle = playLast)
+            intent.removeExtra(MiniPlayerWidgetProvider.EXTRA_OPEN_FULL_PLAYER)
+            intent.removeExtra(MiniPlayerWidgetProvider.EXTRA_WIDGET_PLAY_LAST)
+            return
+        }
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
             if (!sharedText.isNullOrBlank()) {
                 viewModel.updateSearchOrUrlInput(sharedText)
@@ -268,11 +298,13 @@ fun OfflineYouTubeApp(
     var showQueueSheet by remember { mutableStateOf(false) }
     var showYouTubeSignInDialog by remember { mutableStateOf(false) }
     var showCacheDiagnosticsDialog by remember { mutableStateOf(false) }
+    var showMirrorHealthSheet by remember { mutableStateOf(false) }
     var focusedDiagnosticClipId by remember { mutableStateOf<String?>(null) }
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val watchState by viewModel.watchState.collectAsStateWithLifecycle()
+    val ytMusicProposals by viewModel.ytMusicProposals.collectAsStateWithLifecycle()
     val externalUrlSheetState by viewModel.externalUrlSheetState.collectAsStateWithLifecycle()
     val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
     val watchedClips by viewModel.watchedClips.collectAsStateWithLifecycle()
@@ -281,6 +313,8 @@ fun OfflineYouTubeApp(
     val cachedClips by viewModel.cachedClips.collectAsStateWithLifecycle()
     val cachedSearchQuery by viewModel.cachedSearchQuery.collectAsStateWithLifecycle()
     val cacheJobs by viewModel.cacheJobs.collectAsStateWithLifecycle()
+    val retryQueueEntries by viewModel.retryQueueEntries.collectAsStateWithLifecycle()
+    val retryAutoResumeEnabled by viewModel.retryAutoResumeEnabled.collectAsStateWithLifecycle()
     val watchBatchMode by viewModel.watchBatchMode.collectAsStateWithLifecycle()
     val selectedWatchBatchIds by viewModel.selectedWatchBatchIds.collectAsStateWithLifecycle()
     val folders by viewModel.foldersWithContent.collectAsStateWithLifecycle()
@@ -303,6 +337,9 @@ fun OfflineYouTubeApp(
     val cacheLimitAlert by viewModel.cacheLimitAlert.collectAsStateWithLifecycle()
     val cacheDiagnostics by viewModel.cacheDownloadDiagnostics.collectAsStateWithLifecycle()
     val appErrorLogs by viewModel.appErrorLogs.collectAsStateWithLifecycle()
+    val mirrorHealthResults by viewModel.mirrorHealthResults.collectAsStateWithLifecycle()
+    val isProbingMirrors by viewModel.isProbingMirrors.collectAsStateWithLifecycle()
+    val cleanupCandidates by viewModel.cleanupCandidates.collectAsStateWithLifecycle()
     val failedDiagnosticCount = remember(cacheDiagnostics) {
         cacheDiagnostics.count { it.stage == CacheDownloadStage.FAILED }
     }
@@ -464,20 +501,56 @@ fun OfflineYouTubeApp(
             )
         }
 
+        val isDarkVisual = when (settings.themePreference) {
+            ThemePreference.SYSTEM -> isSystemInDarkTheme()
+            else -> settings.themePreference.isDark
+        }
+        AtmosphericBackground(isDark = isDarkVisual) {
         Scaffold(
+            containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
+                Column {
                 TopAppBar(
                     title = {
-                        Text(
-                            text = "Offline Video Tube",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 2
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_vinyl_offline_fg_1797983264784),
+                                    contentDescription = "App icon",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "Offline Video Tube",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "Local Player • ${settings.themePreference.displayName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        scrolledContainerColor = MaterialTheme.colorScheme.surface,
                         titleContentColor = MaterialTheme.colorScheme.onBackground
                     ),
                     actions = {
@@ -505,8 +578,9 @@ fun OfflineYouTubeApp(
                                     tint = if (totalDiagnosticAlertCount > 0) {
                                         MaterialTheme.colorScheme.error
                                     } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    }
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
                         }
@@ -514,7 +588,12 @@ fun OfflineYouTubeApp(
                             onClick = { viewModel.openPasteExternalUrlSheet() },
                             modifier = Modifier.testTag("top_paste_url_button")
                         ) {
-                            Icon(Icons.Rounded.Link, contentDescription = "Paste clip URL")
+                            Icon(
+                                Icons.Rounded.Link,
+                                contentDescription = "Paste clip URL",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                         IconButton(
                             onClick = { viewModel.cycleThemePreference() },
@@ -526,20 +605,39 @@ fun OfflineYouTubeApp(
                                     settings.themePreference.isDark -> Icons.Rounded.DarkMode
                                     else -> Icons.Rounded.LightMode
                                 },
-                                contentDescription = "Toggle theme mode (${settings.themePreference.displayName})"
+                                contentDescription = "Toggle theme mode (${settings.themePreference.displayName})",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(21.dp)
                             )
                         }
                         IconButton(
                             onClick = { showSettingsSheet = true },
                             modifier = Modifier.testTag("top_settings_button")
                         ) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+                            Icon(
+                                Icons.Rounded.Settings,
+                                contentDescription = "Settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                     }
                 )
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+                )
+                }
             },
             bottomBar = {
                 if (!isWideScreen) {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Column {
                         if (playerState.currentItem != null && !playerState.isFullPlayerOpen) {
                             MiniPlayerBar(
@@ -551,83 +649,108 @@ fun OfflineYouTubeApp(
                                 audioAnimationMode = settings.audioAnimationMode
                             )
                         }
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp
                         ) {
-                            val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
-                            val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
-                            val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
-                            val isCutter = currentDestination?.hasRoute<Mp3CutterRoute>() == true
-                            val isCached = currentDestination?.hasRoute<CachedRoute>() == true
+                            Column {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+                                )
+                                NavigationBar(
+                                    containerColor = Color.Transparent,
+                                    tonalElevation = 0.dp,
+                                    windowInsets = WindowInsets(0, 0, 0, 0)
+                                ) {
+                                    val isWatch = currentDestination?.hasRoute<WatchRoute>() == true
+                                    val isPlaylists = currentDestination?.hasRoute<PlaylistsRoute>() == true
+                                    val isLibrary = currentDestination?.hasRoute<LibraryRoute>() == true
+                                    val isCutter = currentDestination?.hasRoute<Mp3CutterRoute>() == true
+                                    val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
-                            NavigationBarItem(
-                                selected = isWatch,
-                                onClick = { navigateTab(WatchRoute) },
-                                icon = {
-                                    Icon(
-                                        if (isWatch) Icons.Rounded.PlayCircle else Icons.Outlined.PlayCircle,
-                                        contentDescription = "Watch"
+                                    NavigationBarItem(
+                                        selected = isWatch,
+                                        onClick = { navigateTab(WatchRoute) },
+                                        colors = navItemColors,
+                                        icon = {
+                                            Icon(
+                                                if (isWatch) Icons.Rounded.Explore else Icons.Outlined.Explore,
+                                                contentDescription = "Watch"
+                                            )
+                                        },
+                                        label = { Text("Watch", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("nav_watch")
                                     )
-                                },
-                                label = { Text("Watch") },
-                                modifier = Modifier.testTag("nav_watch")
-                            )
-                            NavigationBarItem(
-                                selected = isPlaylists,
-                                onClick = { navigateTab(PlaylistsRoute) },
-                                icon = {
-                                    Icon(
-                                        if (isPlaylists) Icons.AutoMirrored.Rounded.PlaylistPlay else Icons.AutoMirrored.Outlined.PlaylistPlay,
-                                        contentDescription = "Playlists"
+                                    NavigationBarItem(
+                                        selected = isPlaylists,
+                                        onClick = { navigateTab(PlaylistsRoute) },
+                                        colors = navItemColors,
+                                        icon = {
+                                            Icon(
+                                                if (isPlaylists) Icons.AutoMirrored.Rounded.PlaylistPlay else Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                                contentDescription = "Playlists"
+                                            )
+                                        },
+                                        label = { Text("Playlists", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("nav_playlists")
                                     )
-                                },
-                                label = { Text("Playlists") },
-                                modifier = Modifier.testTag("nav_playlists")
-                            )
-                            NavigationBarItem(
-                                selected = isLibrary,
-                                onClick = { navigateTab(LibraryRoute) },
-                                icon = {
-                                    Icon(
-                                        if (isLibrary) Icons.Rounded.VideoLibrary else Icons.Outlined.VideoLibrary,
-                                        contentDescription = "Library"
+                                    NavigationBarItem(
+                                        selected = isLibrary,
+                                        onClick = { navigateTab(LibraryRoute) },
+                                        colors = navItemColors,
+                                        icon = {
+                                            Icon(
+                                                if (isLibrary) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
+                                                contentDescription = "Library"
+                                            )
+                                        },
+                                        label = { Text("Library", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("nav_library")
                                     )
-                                },
-                                label = { Text("Library") },
-                                modifier = Modifier.testTag("nav_library")
-                            )
-                            NavigationBarItem(
-                                selected = isCutter,
-                                onClick = { navigateTab(Mp3CutterRoute) },
-                                icon = {
-                                    Icon(
-                                        if (isCutter) Icons.Rounded.ContentCut else Icons.Outlined.ContentCut,
-                                        contentDescription = "MP3 Cutter"
+                                    NavigationBarItem(
+                                        selected = isCutter,
+                                        onClick = { navigateTab(Mp3CutterRoute) },
+                                        colors = navItemColors,
+                                        icon = {
+                                            Icon(
+                                                if (isCutter) Icons.Rounded.ContentCut else Icons.Outlined.ContentCut,
+                                                contentDescription = "MP3 Cutter"
+                                            )
+                                        },
+                                        label = { Text("Cutter", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("nav_cutter")
                                     )
-                                },
-                                label = { Text("Cutter") },
-                                modifier = Modifier.testTag("nav_cutter")
-                            )
-                            NavigationBarItem(
-                                selected = isCached,
-                                onClick = { navigateTab(CachedRoute) },
-                                icon = {
-                                    BadgedBox(
-                                        badge = {
-                                            if (cachedBadgeCount > 0) {
-                                                Badge { Text("$cachedBadgeCount") }
+                                    NavigationBarItem(
+                                        selected = isCached,
+                                        onClick = { navigateTab(CachedRoute) },
+                                        colors = navItemColors,
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (cachedBadgeCount > 0) {
+                                                        Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                                                            Text(
+                                                                "$cachedBadgeCount",
+                                                                color = MaterialTheme.colorScheme.onPrimary
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    if (isCached) Icons.Rounded.OfflinePin else Icons.Outlined.OfflinePin,
+                                                    contentDescription = "Cached"
+                                                )
                                             }
-                                        }
-                                    ) {
-                                        Icon(
-                                            if (isCached) Icons.Rounded.Cached else Icons.Outlined.Cached,
-                                            contentDescription = "Cached"
-                                        )
-                                    }
-                                },
-                                label = { Text("Cached") },
-                                modifier = Modifier.testTag("nav_cached")
-                            )
+                                        },
+                                        label = { Text("Cached", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("nav_cached")
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -645,16 +768,24 @@ fun OfflineYouTubeApp(
                     val isCutter = currentDestination?.hasRoute<Mp3CutterRoute>() == true
                     val isCached = currentDestination?.hasRoute<CachedRoute>() == true
 
+                    val railColors = NavigationRailItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight(),
-                        containerColor = MaterialTheme.colorScheme.surface
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f)
                     ) {
                         NavigationRailItem(
                             selected = isWatch,
                             onClick = { navigateTab(WatchRoute) },
+                            colors = railColors,
                             icon = {
                                 Icon(
-                                    if (isWatch) Icons.Rounded.PlayCircle else Icons.Outlined.PlayCircle,
+                                    if (isWatch) Icons.Rounded.Explore else Icons.Outlined.Explore,
                                     contentDescription = "Watch"
                                 )
                             },
@@ -663,6 +794,7 @@ fun OfflineYouTubeApp(
                         NavigationRailItem(
                             selected = isPlaylists,
                             onClick = { navigateTab(PlaylistsRoute) },
+                            colors = railColors,
                             icon = {
                                 Icon(
                                     if (isPlaylists) Icons.AutoMirrored.Rounded.PlaylistPlay else Icons.AutoMirrored.Outlined.PlaylistPlay,
@@ -674,9 +806,10 @@ fun OfflineYouTubeApp(
                         NavigationRailItem(
                             selected = isLibrary,
                             onClick = { navigateTab(LibraryRoute) },
+                            colors = railColors,
                             icon = {
                                 Icon(
-                                    if (isLibrary) Icons.Rounded.VideoLibrary else Icons.Outlined.VideoLibrary,
+                                    if (isLibrary) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
                                     contentDescription = "Library"
                                 )
                             },
@@ -685,6 +818,7 @@ fun OfflineYouTubeApp(
                         NavigationRailItem(
                             selected = isCutter,
                             onClick = { navigateTab(Mp3CutterRoute) },
+                            colors = railColors,
                             icon = {
                                 Icon(
                                     if (isCutter) Icons.Rounded.ContentCut else Icons.Outlined.ContentCut,
@@ -696,16 +830,22 @@ fun OfflineYouTubeApp(
                         NavigationRailItem(
                             selected = isCached,
                             onClick = { navigateTab(CachedRoute) },
+                            colors = railColors,
                             icon = {
                                 BadgedBox(
                                     badge = {
                                         if (cachedBadgeCount > 0) {
-                                            Badge { Text("$cachedBadgeCount") }
+                                            Badge(containerColor = MaterialTheme.colorScheme.tertiary) {
+                                                Text(
+                                                    "$cachedBadgeCount",
+                                                    color = MaterialTheme.colorScheme.onTertiary
+                                                )
+                                            }
                                         }
                                     }
                                 ) {
                                     Icon(
-                                        if (isCached) Icons.Rounded.Cached else Icons.Outlined.Cached,
+                                        if (isCached) Icons.Rounded.OfflinePin else Icons.Outlined.OfflinePin,
                                         contentDescription = "Cached"
                                     )
                                 }
@@ -732,6 +872,11 @@ fun OfflineYouTubeApp(
                             composable<WatchRoute> {
                                 WatchScreen(
                                     onSaveFromCache = viewModel::saveClipFromCache,
+                                    onToggleSearchAudioOnly = viewModel::setSearchYouTubeAudioOnly,
+                                    onSearchYouTubeMusicAlternative = { viewModel.searchYouTubeMusicAlternative() },
+                                    ytMusicProposals = ytMusicProposals,
+                                    onFindYtMusicForClip = viewModel::proposeAndSearchYouTubeMusic,
+                                    onCacheYtMusicProposal = viewModel::cacheProposedYouTubeMusicTrack,
                                     watchState = watchState,
                                     allMediaMap = allMediaMap,
                                     watchedClips = watchedClips,
@@ -788,7 +933,16 @@ fun OfflineYouTubeApp(
                                         showCacheDiagnosticsDialog = true
                                     },
                                     playlists = playlists,
-                                    keepScreenAwake = settings.keepScreenAwakeDuringPlayback
+                                    keepScreenAwake = settings.keepScreenAwakeDuringPlayback,
+                                    preferredDownloadQuality = settings.preferredDownloadQuality,
+                                    onDownloadQualityChange = viewModel::setPreferredDownloadQuality,
+                                    preferredMirrorOrigin = settings.preferredMirrorOrigin,
+                                    onOpenMirrorHealthSheet = {
+                                        showMirrorHealthSheet = true
+                                        if (mirrorHealthResults.isEmpty() && !isProbingMirrors) {
+                                            viewModel.runMirrorHealthCheck()
+                                        }
+                                    }
                                 )
                             }
 
@@ -917,7 +1071,11 @@ fun OfflineYouTubeApp(
                                         viewModel.scanDeviceFoldersForOfflineMedia(treeUri = null)
                                     },
                                     isScanningFolders = isScanningFolders,
-                                    onRepeatDownload = viewModel::repeatDownloadMediaItem
+                                    onRepeatDownload = viewModel::repeatDownloadMediaItem,
+                                    onAudioOnlyFallback = viewModel::downloadAudioOnlyFallbackMediaItem,
+                                    cleanupCandidates = cleanupCandidates,
+                                    onCleanupItems = viewModel::cleanupLibraryItems,
+                                    onBatchConvertMissingAudio = viewModel::batchExtractAudioMissingFromVideos
                                 )
                             }
 
@@ -1003,6 +1161,23 @@ fun OfflineYouTubeApp(
                                     onTogglePin = viewModel::togglePinCachedClip,
                                     onCleanOfflineDuplicates = viewModel::removeAlreadyOfflineFromCache,
                                     onRepeatDownload = viewModel::repeatDownloadClip,
+                                    onAudioOnlyFallback = viewModel::downloadAudioOnlyFallback,
+                                    ytMusicProposals = ytMusicProposals,
+                                    onFindYtMusicForClip = { clip ->
+                                        viewModel.proposeAndSearchYouTubeMusic(clip)
+                                        navigateTab(WatchRoute)
+                                    },
+                                    onCacheYtMusicProposal = viewModel::cacheProposedYouTubeMusicTrack,
+                                    onAddToPlaylist = { clip ->
+                                        viewModel.showPlaylistPickerForIds(listOf(clip.id))
+                                    },
+                                    retryQueueEntries = retryQueueEntries,
+                                    retryAutoResumeEnabled = retryAutoResumeEnabled,
+                                    onToggleRetryAutoResume = viewModel::setRetryAutoResumeEnabled,
+                                    onRetryAllQueued = viewModel::retryAllQueuedDownloads,
+                                    onRetryQueuedEntry = viewModel::retryQueuedEntry,
+                                    onRemoveQueuedRetry = viewModel::removeQueuedRetry,
+                                    onClearRetryQueue = viewModel::clearRetryQueue,
                                     onOpenCacheInfo = { clipId ->
                                         focusedDiagnosticClipId = clipId
                                         showCacheDiagnosticsDialog = true
@@ -1047,6 +1222,7 @@ fun OfflineYouTubeApp(
                     }
                 }
             }
+        }
         }
 
         // Fullscreen Offline Video / Audio Player Overlay
@@ -1244,6 +1420,20 @@ fun OfflineYouTubeApp(
         )
     }
 
+    if (showMirrorHealthSheet) {
+        MirrorHealthSheet(
+            results = mirrorHealthResults,
+            isProbing = isProbingMirrors,
+            preferredMirrorOrigin = settings.preferredMirrorOrigin,
+            customMirrors = settings.customMirrors,
+            onRunCheck = viewModel::runMirrorHealthCheck,
+            onSelectMirror = viewModel::setPreferredMirrorOrigin,
+            onAddCustomMirror = viewModel::addCustomMirror,
+            onRemoveCustomMirror = viewModel::removeCustomMirror,
+            onDismiss = { showMirrorHealthSheet = false }
+        )
+    }
+
     if (pendingRestoredClips.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = viewModel::dismissPendingRestoredClips,
@@ -1302,6 +1492,7 @@ fun OfflineYouTubeApp(
                 navigateTab(WatchRoute)
             },
             onCache = { viewModel.cacheResolvedExternalClip() },
+            onCacheAudioOnly = { viewModel.cacheAudioOnlyResolvedExternalClip() },
             onDownload = { viewModel.downloadResolvedExternalClip() },
             onDismiss = viewModel::dismissPasteExternalUrlSheet
         )

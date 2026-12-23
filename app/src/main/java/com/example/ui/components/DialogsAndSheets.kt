@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -120,6 +122,8 @@ import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import com.example.data.local.AudioAnimationMode
+import com.example.data.local.CustomMirrorEntry
+import com.example.data.local.SUPPORTED_MIRROR_KINDS
 import com.example.data.local.StorageDestination
 import com.example.data.local.UserSettings
 import com.example.data.media.AppErrorCategory
@@ -143,6 +147,7 @@ import com.example.data.model.FolderWithContent
 import com.example.data.model.MediaItemEntity
 import com.example.data.model.PlaylistWithItems
 import com.example.data.model.YouTubeFeedClip
+import com.example.data.remote.MirrorHealthResult
 import com.example.ui.ExternalUrlSheetState
 import com.example.ui.SleepTimerState
 import com.example.ui.theme.LocalExtendedColors
@@ -718,13 +723,13 @@ fun SettingsSheet(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Theme", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    text = "${ThemePreference.entries.size} vibrant dark & light palettes",
+                                    text = "${ThemePreference.entries.size} curated dark & light palettes",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = extendedColors.mutedText
                                 )
                             }
                             Surface(
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(999.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer
                             ) {
                                 Text(
@@ -2140,6 +2145,7 @@ fun PasteExternalUrlSheet(
     onLoadPreview: () -> Unit,
     onWatch: () -> Unit,
     onCache: () -> Unit,
+    onCacheAudioOnly: () -> Unit,
     onDownload: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2178,7 +2184,7 @@ fun PasteExternalUrlSheet(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Paste a Vimeo, Dailymotion, Streamable, Archive.org, direct MP4/WebM/MP3, or web video link",
+                        text = "Paste a YouTube Music, YouTube, Vimeo, Dailymotion, Streamable, Archive.org, or direct audio/video link",
                         style = MaterialTheme.typography.bodySmall,
                         color = extendedColors.mutedText
                     )
@@ -2188,8 +2194,8 @@ fun PasteExternalUrlSheet(
             OutlinedTextField(
                 value = state.urlInput,
                 onValueChange = onUrlChange,
-                label = { Text("Clip URL") },
-                placeholder = { Text("https://vimeo.com/... or https://.../video.mp4") },
+                label = { Text("Clip or YouTube Music URL") },
+                placeholder = { Text("https://music.youtube.com/watch?v=... or https://...") },
                 leadingIcon = {
                     Icon(Icons.Rounded.Link, contentDescription = null)
                 },
@@ -2331,7 +2337,7 @@ fun PasteExternalUrlSheet(
                                         if (!clip.directStreamUrl.isNullOrBlank()) {
                                             "Direct stream ready"
                                         } else {
-                                            "Web player + auto-capture"
+                                            "Web player + audio cache ready"
                                         }
                                     )
                                 },
@@ -2346,47 +2352,70 @@ fun PasteExternalUrlSheet(
             }
 
             val actionsEnabled = state.urlInput.isNotBlank() && !state.isResolving
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(
-                    onClick = onWatch,
-                    enabled = actionsEnabled,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("external_url_watch_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Watch", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        onClick = onWatch,
+                        enabled = actionsEnabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("external_url_watch_button")
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Watch", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    OutlinedButton(
+                        onClick = onCacheAudioOnly,
+                        enabled = actionsEnabled,
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .height(48.dp)
+                            .testTag("external_url_cache_audio_button")
+                    ) {
+                        Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cache Audio", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
 
-                OutlinedButton(
-                    onClick = onCache,
-                    enabled = actionsEnabled,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("external_url_cache_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.Cached, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Cache", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                    OutlinedButton(
+                        onClick = onCache,
+                        enabled = actionsEnabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("external_url_cache_button")
+                    ) {
+                        Icon(Icons.Rounded.Cached, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cache Full", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
 
-                Button(
-                    onClick = onDownload,
-                    enabled = actionsEnabled,
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .height(48.dp)
-                        .testTag("external_url_download_button")
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Download", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Button(
+                        onClick = onDownload,
+                        enabled = actionsEnabled,
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .height(48.dp)
+                            .testTag("external_url_download_button")
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Download", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
 
@@ -3582,6 +3611,598 @@ private fun AppErrorLogCard(
                 Spacer(Modifier.width(6.dp))
                 Text(if (copied) "Copied!" else "Copy Error")
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MirrorHealthSheet(
+    results: List<MirrorHealthResult>,
+    isProbing: Boolean,
+    preferredMirrorOrigin: String?,
+    customMirrors: List<CustomMirrorEntry> = emptyList(),
+    onRunCheck: () -> Unit,
+    onSelectMirror: (String?) -> Unit,
+    onAddCustomMirror: (rawUrl: String, kind: String) -> String? = { _, _ -> null },
+    onRemoveCustomMirror: (String) -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val extendedColors = LocalExtendedColors.current
+    val onlineCount = remember(results) { results.count { it.isOnline } }
+    val activeLabel = remember(preferredMirrorOrigin) {
+        preferredMirrorOrigin
+            ?.removePrefix("https://")
+            ?.removePrefix("http://")
+            ?.trimEnd('/')
+            ?: "Auto (Fastest)"
+    }
+    var showAddForm by remember { mutableStateOf(false) }
+    var customUrlInput by remember { mutableStateOf("") }
+    var selectedKind by remember { mutableStateOf("Invidious") }
+    var urlError by remember { mutableStateOf<String?>(null) }
+
+    val probedOrigins = remember(results) {
+        results.map { it.origin.trimEnd('/').lowercase() }.toHashSet()
+    }
+    val uncheckedCustomMirrors = remember(customMirrors, probedOrigins) {
+        customMirrors.filter { it.origin.trimEnd('/').lowercase() !in probedOrigins }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .testTag("mirror_health_sheet")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Mirror Health & Picker",
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        text = "Active: $activeLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extendedColors.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onRunCheck,
+                    enabled = !isProbing,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("mirror_health_run_check_button")
+                ) {
+                    if (isProbing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Checking...")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Check")
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item(key = "auto_option") {
+                    val isAutoSelected = preferredMirrorOrigin.isNullOrBlank()
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isAutoSelected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isAutoSelected) 1.5.dp else 1.dp,
+                                color = if (isAutoSelected) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .clickable { onSelectMirror(null) }
+                            .testTag("mirror_option_auto")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                RadioButton(
+                                    selected = isAutoSelected,
+                                    onClick = { onSelectMirror(null) }
+                                )
+                                Column {
+                                    Text(
+                                        text = "Auto (Fastest Healthy)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isAutoSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    Text(
+                                        text = "Automatically rotates across live mirrors",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText
+                                    )
+                                }
+                            }
+                            if (results.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (onlineCount > 0) {
+                                        extendedColors.offlineReady.copy(alpha = 0.16f)
+                                    } else {
+                                        MaterialTheme.colorScheme.errorContainer
+                                    }
+                                ) {
+                                    Text(
+                                        text = "$onlineCount/${results.size} online",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (onlineCount > 0) {
+                                            extendedColors.offlineReady
+                                        } else {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "add_custom_mirror_card") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = 1.dp,
+                                color = extendedColors.subtleBorder,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        showAddForm = !showAddForm
+                                        if (!showAddForm) urlError = null
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("custom_mirror_toggle_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Add Custom Mirror",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = if (customMirrors.isEmpty()) {
+                                                "Add your own Invidious, Piped, or Cobalt URL"
+                                            } else {
+                                                "${customMirrors.size} custom mirror${if (customMirrors.size == 1) "" else "s"} configured"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = extendedColors.mutedText
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = if (showAddForm) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = if (showAddForm) "Hide add mirror form" else "Show add mirror form",
+                                    tint = extendedColors.mutedText
+                                )
+                            }
+
+                            if (showAddForm) {
+                                HorizontalDivider(color = extendedColors.subtleBorder)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = customUrlInput,
+                                        onValueChange = {
+                                            customUrlInput = it
+                                            if (urlError != null) urlError = null
+                                        },
+                                        label = { Text("Mirror URL") },
+                                        placeholder = { Text("https://invidious.example.com") },
+                                        singleLine = true,
+                                        isError = urlError != null,
+                                        supportingText = urlError?.let { msg ->
+                                            {
+                                                Text(
+                                                    text = msg,
+                                                    modifier = Modifier.testTag("custom_mirror_error_text")
+                                                )
+                                            }
+                                        },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("custom_mirror_url_input")
+                                    )
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        SUPPORTED_MIRROR_KINDS.forEach { kind ->
+                                            FilterChip(
+                                                selected = selectedKind == kind,
+                                                onClick = { selectedKind = kind },
+                                                label = { Text(kind) },
+                                                modifier = Modifier.testTag("custom_mirror_kind_${kind.lowercase()}")
+                                            )
+                                        }
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            val err = onAddCustomMirror(customUrlInput, selectedKind)
+                                            if (err == null) {
+                                                customUrlInput = ""
+                                                urlError = null
+                                            } else {
+                                                urlError = err
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("custom_mirror_add_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Save Mirror")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (uncheckedCustomMirrors.isNotEmpty()) {
+                    item(key = "saved_custom_header") {
+                        Text(
+                            text = "Saved Custom Mirrors",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = extendedColors.mutedText,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    items(uncheckedCustomMirrors, key = { "custom_${it.origin.lowercase()}" }) { custom ->
+                        val hostLabel = remember(custom.origin) {
+                            runCatching { java.net.URI(custom.origin).host ?: custom.origin }
+                                .getOrDefault(custom.origin)
+                        }
+                        val isSelected = !preferredMirrorOrigin.isNullOrBlank() &&
+                            preferredMirrorOrigin.trimEnd('/').equals(custom.origin.trimEnd('/'), ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { onSelectMirror(custom.origin) }
+                                .testTag("mirror_option_$hostLabel")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(extendedColors.mutedText.copy(alpha = 0.55f))
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = hostLabel,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.tertiaryContainer
+                                        ) {
+                                            Text(
+                                                text = "Custom",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest
+                                        ) {
+                                            Text(
+                                                text = custom.kind,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "Not checked yet • Tap Check to test",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = extendedColors.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Selected mirror",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onRemoveCustomMirror(custom.origin) },
+                                    modifier = Modifier.testTag("remove_custom_mirror_$hostLabel")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Remove custom mirror $hostLabel",
+                                        tint = extendedColors.mutedText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isProbing && results.isEmpty()) {
+                    item(key = "probing_loader") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator()
+                                Text(
+                                    text = "Probing Piped, Invidious & Cobalt mirrors...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = extendedColors.mutedText
+                                )
+                            }
+                        }
+                    }
+                } else if (results.isEmpty() && uncheckedCustomMirrors.isEmpty()) {
+                    item(key = "empty_prompt") {
+                        Text(
+                            text = "Tap Check to test mirror latency and availability.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = extendedColors.mutedText,
+                            modifier = Modifier.padding(vertical = 18.dp)
+                        )
+                    }
+                } else if (results.isNotEmpty()) {
+                    item(key = "probe_results_header") {
+                        Text(
+                            text = "Checked Mirrors",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = extendedColors.mutedText,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    items(results, key = { "${it.kind}_${it.origin}" }) { entry ->
+                        val isSelected = !preferredMirrorOrigin.isNullOrBlank() &&
+                            preferredMirrorOrigin.trimEnd('/').equals(entry.origin.trimEnd('/'), ignoreCase = true)
+                        val isSavedCustom = entry.isCustom && customMirrors.any {
+                            it.origin.trimEnd('/').equals(entry.origin.trimEnd('/'), ignoreCase = true)
+                        }
+                        val statusColor = if (entry.isOnline) {
+                            extendedColors.offlineReady
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else extendedColors.subtleBorder,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { onSelectMirror(entry.origin) }
+                                .testTag("mirror_option_${entry.hostLabel}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        start = 12.dp,
+                                        top = if (isSavedCustom) 6.dp else 12.dp,
+                                        bottom = if (isSavedCustom) 6.dp else 12.dp,
+                                        end = if (isSavedCustom) 4.dp else 12.dp
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(statusColor)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = entry.hostLabel,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (entry.isCustom) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.tertiaryContainer
+                                            ) {
+                                                Text(
+                                                    text = "Custom",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest
+                                        ) {
+                                            Text(
+                                                text = entry.kind,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = if (entry.isOnline) {
+                                            "Online • ${entry.latencyMs} ms" + if (entry.httpCode > 0) " • HTTP ${entry.httpCode}" else ""
+                                        } else {
+                                            val err = entry.error?.ifBlank { null } ?: "Offline"
+                                            "Offline • $err" + if (entry.httpCode > 0) " (HTTP ${entry.httpCode})" else ""
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (entry.isOnline) extendedColors.mutedText else MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Selected mirror",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                if (isSavedCustom) {
+                                    IconButton(
+                                        onClick = { onRemoveCustomMirror(entry.origin) },
+                                        modifier = Modifier.testTag("remove_custom_mirror_${entry.hostLabel}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove custom mirror ${entry.hostLabel}",
+                                            tint = extendedColors.mutedText
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
