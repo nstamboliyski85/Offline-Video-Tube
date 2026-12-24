@@ -631,6 +631,8 @@ fun SettingsSheet(
     onAudioVisualizerStyleSelect: (String) -> Unit = {},
     onVinylTurntableThemeSelect: (String) -> Unit = {},
     onDefaultStorageDestinationSelect: (StorageDestination) -> Unit = {},
+    onPickCustomStorageFolder: () -> Unit = {},
+    onClearCustomStorageFolder: () -> Unit = {},
     onAskStorageLocationBeforeDownloadChange: (Boolean) -> Unit = {},
     onOpenSleepTimer: () -> Unit = {},
     onOpenEqualizer: () -> Unit = {},
@@ -1073,6 +1075,106 @@ fun SettingsSheet(
                                     label = { Text(dest.label) },
                                     modifier = Modifier.testTag("settings_storage_${dest.id}")
                                 )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        val hasCustomFolder = !settings.customStorageTreeUri.isNullOrBlank()
+                        val isCustomActive = settings.defaultStorageDestination == StorageDestination.CUSTOM_PICKER
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (isCustomActive && hasCustomFolder) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (isCustomActive && hasCustomFolder) 1.5.dp else 1.dp,
+                                    color = if (isCustomActive && hasCustomFolder) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        extendedColors.subtleBorder
+                                    },
+                                    shape = MaterialTheme.shapes.medium
+                                )
+                                .testTag("settings_custom_storage_folder_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        tint = if (isCustomActive && hasCustomFolder) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            extendedColors.mutedText
+                                        },
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Default Custom Folder",
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                        Text(
+                                            text = if (hasCustomFolder) {
+                                                val name = settings.customStorageFolderLabel ?: "Selected folder"
+                                                "$name (saves into /videos & /audio)"
+                                            } else {
+                                                "No custom folder selected yet"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (hasCustomFolder) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                extendedColors.mutedText
+                                            },
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = onPickCustomStorageFolder,
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("settings_pick_custom_storage_folder")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Folder,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = if (hasCustomFolder) "Change Folder" else "Choose Folder",
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                    if (hasCustomFolder) {
+                                        TextButton(
+                                            onClick = onClearCustomStorageFolder,
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("settings_clear_custom_storage_folder")
+                                        ) {
+                                            Text("Clear", maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
                             }
                         }
                         Spacer(Modifier.height(8.dp))
@@ -2103,6 +2205,7 @@ fun EqualizerSheet(
 fun StorageLocationSheet(
     clip: YouTubeFeedClip,
     defaultDestination: StorageDestination,
+    customFolderLabel: String? = null,
     onDismiss: () -> Unit,
     onConfirm: (destination: StorageDestination, rememberChoice: Boolean) -> Unit
 ) {
@@ -2193,7 +2296,11 @@ fun StorageLocationSheet(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = destination.subtitle,
+                                text = if (destination == StorageDestination.CUSTOM_PICKER && !customFolderLabel.isNullOrBlank()) {
+                                    "Save directly to $customFolderLabel (videos/ & audio/)"
+                                } else {
+                                    destination.subtitle
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = extendedColors.mutedText
                             )

@@ -287,98 +287,144 @@ fun LibraryScreen(
                 .testTag("library_screen")
         ) {
             // Storage & Action Summary Bar
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                        modifier = Modifier.weight(1f, fill = false)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                        )
-                        Text(
-                            text = "${offlineVideos.size} videos • ${offlineAudio.size} audio • ${formatBytes(totalOfflineBytes)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                            Text(
+                                text = "${offlineVideos.size} videos • ${offlineAudio.size} audio • ${formatBytes(totalOfflineBytes)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { showCleanupDialog = true },
-                        modifier = Modifier.testTag("library_cleanup_button")
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (cleanupCandidates.isNotEmpty()) {
-                            BadgedBox(
-                                badge = {
-                                    Badge {
-                                        Text(
-                                            text = if (cleanupCandidates.size > 99) "99+" else cleanupCandidates.size.toString()
-                                        )
+                        IconButton(
+                            onClick = { showCleanupDialog = true },
+                            modifier = Modifier.testTag("library_cleanup_button")
+                        ) {
+                            if (cleanupCandidates.isNotEmpty()) {
+                                BadgedBox(
+                                    badge = {
+                                        Badge {
+                                            Text(
+                                                text = if (cleanupCandidates.size > 99) "99+" else cleanupCandidates.size.toString()
+                                            )
+                                        }
                                     }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CleaningServices,
+                                        contentDescription = "Clean up broken or duplicate items"
+                                    )
                                 }
-                            ) {
+                            } else {
                                 Icon(
                                     imageVector = Icons.Rounded.CleaningServices,
                                     contentDescription = "Clean up broken or duplicate items"
                                 )
                             }
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CleaningServices,
-                                contentDescription = "Clean up broken or duplicate items"
-                            )
+                        }
+                        if (filter != LibraryFilter.PLAYLISTS && visibleItems.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    if (selectedBatchIds.isNotEmpty()) onClearBatch()
+                                    else onSelectAllBatch(visibleItems.map { it.id })
+                                },
+                                modifier = Modifier.testTag("library_batch_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (selectedBatchIds.isNotEmpty()) Icons.Rounded.Close else Icons.Rounded.SelectAll,
+                                    contentDescription = "Batch select"
+                                )
+                            }
                         }
                     }
-                    IconButton(
-                        onClick = onScanDeviceFolders,
-                        enabled = !isScanningFolders,
-                        modifier = Modifier.testTag("library_scan_folders_button")
-                    ) {
-                        if (isScanningFolders) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Scan OfflineVideoTube folders")
-                        }
-                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     FilledTonalButton(
                         onClick = onImportLocalMedia,
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                        modifier = Modifier.testTag("library_import_button")
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("library_import_button")
                     ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import")
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Import",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    if (filter != LibraryFilter.PLAYLISTS && visibleItems.isNotEmpty()) {
-                        IconButton(
-                            onClick = {
-                                if (selectedBatchIds.isNotEmpty()) onClearBatch()
-                                else onSelectAllBatch(visibleItems.map { it.id })
-                            },
-                            modifier = Modifier.testTag("library_batch_toggle")
-                        ) {
+                    OutlinedButton(
+                        onClick = onScanDeviceFolders,
+                        enabled = !isScanningFolders,
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("library_scan_folders_button")
+                    ) {
+                        if (isScanningFolders) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
                             Icon(
-                                imageVector = if (selectedBatchIds.isNotEmpty()) Icons.Rounded.Close else Icons.Rounded.SelectAll,
-                                contentDescription = "Batch select"
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isScanningFolders) "Scanning..." else "Scan Folders",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -1063,6 +1109,21 @@ private fun LibraryMediaCard(
                                 color = extendedColors.audioIndigo
                             )
                         }
+                        val sourceTagText = remember(item.platformName, item.id) {
+                            when {
+                                item.id.startsWith("cut_") -> "MP3 CUT"
+                                item.platformName.contains("Music", ignoreCase = true) -> "YT MUSIC"
+                                item.platformName.contains("Restored", ignoreCase = true) -> "RESTORED"
+                                item.platformName.contains("YouTube", ignoreCase = true) -> "YOUTUBE"
+                                item.platformName.contains("Device", ignoreCase = true) -> "DEVICE"
+                                item.platformName.isNotBlank() -> item.platformName.uppercase().take(14)
+                                else -> "SAVED"
+                            }
+                        }
+                        StatusBadge(
+                            text = sourceTagText,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
                     }
                     if (item.isOfflineVideoAvailable || item.isOfflineAudioAvailable) {
                         val locationSummary = remember(

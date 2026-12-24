@@ -161,6 +161,8 @@ data class UserSettings(
     val vinylTurntableTheme: String = "classic_obsidian",
     val sleepTimerFadeOut: Boolean = true,
     val defaultStorageDestination: StorageDestination = StorageDestination.APP_STORAGE,
+    val customStorageTreeUri: String? = null,
+    val customStorageFolderLabel: String? = null,
     val askStorageLocationBeforeDownload: Boolean = true,
     val equalizerEnabled: Boolean = false,
     val equalizerPreset: String = "Flat",
@@ -194,6 +196,8 @@ class UserPreferencesRepository(private val context: Context) {
         val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake_during_playback")
         val SLEEP_TIMER_FADE_OUT = booleanPreferencesKey("sleep_timer_fade_out")
         val DEFAULT_STORAGE_DESTINATION = stringPreferencesKey("default_storage_destination")
+        val CUSTOM_STORAGE_TREE_URI = stringPreferencesKey("custom_storage_tree_uri")
+        val CUSTOM_STORAGE_FOLDER_LABEL = stringPreferencesKey("custom_storage_folder_label")
         val ASK_STORAGE_LOCATION = booleanPreferencesKey("ask_storage_location_before_download")
         val EQUALIZER_ENABLED = booleanPreferencesKey("equalizer_enabled")
         val EQUALIZER_PRESET = stringPreferencesKey("equalizer_preset")
@@ -255,6 +259,8 @@ class UserPreferencesRepository(private val context: Context) {
             vinylTurntableTheme = turntableTheme,
             sleepTimerFadeOut = prefs[Keys.SLEEP_TIMER_FADE_OUT] ?: true,
             defaultStorageDestination = storageDestination,
+            customStorageTreeUri = prefs[Keys.CUSTOM_STORAGE_TREE_URI]?.takeIf { it.isNotBlank() },
+            customStorageFolderLabel = prefs[Keys.CUSTOM_STORAGE_FOLDER_LABEL]?.takeIf { it.isNotBlank() },
             askStorageLocationBeforeDownload = askStorage,
             equalizerEnabled = prefs[Keys.EQUALIZER_ENABLED] ?: false,
             equalizerPreset = prefs[Keys.EQUALIZER_PRESET] ?: "Flat",
@@ -314,6 +320,22 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setDefaultStorageDestination(destination: StorageDestination) {
         context.dataStore.edit { it[Keys.DEFAULT_STORAGE_DESTINATION] = destination.id }
+    }
+
+    suspend fun setCustomStorageFolder(treeUri: String?, folderLabel: String?) {
+        context.dataStore.edit { prefs ->
+            if (treeUri.isNullOrBlank()) {
+                prefs.remove(Keys.CUSTOM_STORAGE_TREE_URI)
+                prefs.remove(Keys.CUSTOM_STORAGE_FOLDER_LABEL)
+            } else {
+                prefs[Keys.CUSTOM_STORAGE_TREE_URI] = treeUri
+                if (folderLabel.isNullOrBlank()) {
+                    prefs.remove(Keys.CUSTOM_STORAGE_FOLDER_LABEL)
+                } else {
+                    prefs[Keys.CUSTOM_STORAGE_FOLDER_LABEL] = folderLabel
+                }
+            }
+        }
     }
 
     suspend fun setAskStorageLocationBeforeDownload(ask: Boolean) {

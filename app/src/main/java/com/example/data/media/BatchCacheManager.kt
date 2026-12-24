@@ -103,6 +103,8 @@ class BatchCacheManager(
     private val getMaxCacheSizeGb: () -> Int = { 10 },
     private val getRemoveFromCacheAfterDownload: () -> Boolean = { true },
     private val getDefaultStorageDestination: () -> StorageDestination = { StorageDestination.APP_STORAGE },
+    private val getCustomStorageTreeUri: () -> String? = { null },
+    private val getCustomStorageFolderLabel: () -> String? = { null },
     private val getPreferredDownloadQuality: () -> com.example.data.local.DownloadQuality = { com.example.data.local.DownloadQuality.AUTO },
     private val onCacheLimitReached: (clipTitle: String, usedBytes: Long, limitBytes: Long) -> Unit = { _, _, _ -> },
     private val onClipSucceeded: (clipId: String) -> Unit = {},
@@ -1871,7 +1873,13 @@ class BatchCacheManager(
             StorageDestination.APP_STORAGE -> Unit
             StorageDestination.DEVICE_MEDIA -> {
                 if (isAudioOnly) {
-                    MediaExportHelper.exportAudioToDeviceMusic(appContext, outFile.absolutePath, clip.title)
+                    MediaExportHelper.exportAudioToDeviceMusic(
+                        context = appContext,
+                        sourceAudioPath = outFile.absolutePath,
+                        displayTitle = clip.title,
+                        artist = clip.channelName,
+                        sourcePlatform = clip.platformName
+                    )
                         .onSuccess {
                             savedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                         }
@@ -1879,7 +1887,13 @@ class BatchCacheManager(
                             onNotify("Saved in app storage; Music export failed: ${err.localizedMessage}")
                         }
                 } else {
-                    MediaExportHelper.exportVideoToDeviceMovies(appContext, outFile.absolutePath, clip.title)
+                    MediaExportHelper.exportVideoToDeviceMovies(
+                        context = appContext,
+                        sourceVideoPath = outFile.absolutePath,
+                        displayTitle = clip.title,
+                        artist = clip.channelName,
+                        sourcePlatform = clip.platformName
+                    )
                         .onSuccess {
                             savedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                         }
@@ -1902,7 +1916,26 @@ class BatchCacheManager(
                         onNotify("Saved in app storage; Downloads export failed: ${err.localizedMessage}")
                     }
             }
-            StorageDestination.CUSTOM_PICKER -> Unit
+            StorageDestination.CUSTOM_PICKER -> {
+                val customTreeUriStr = getCustomStorageTreeUri()?.takeIf { it.isNotBlank() }
+                if (customTreeUriStr != null) {
+                    val treeUri = Uri.parse(customTreeUriStr)
+                    MediaExportHelper.copyPermanentMediaToTreeUri(
+                        context = appContext,
+                        treeUri = treeUri,
+                        sourcePath = outFile.absolutePath,
+                        targetFileName = outFile.name,
+                        isAudio = isAudioOnly
+                    )
+                        .onSuccess { ref ->
+                            savedLocationLabel = ref.relativePath
+                        }
+                        .onFailure { err ->
+                            val label = getCustomStorageFolderLabel().orEmpty().ifBlank { "custom folder" }
+                            onNotify("Saved in app storage; export to $label failed: ${err.localizedMessage}")
+                        }
+                }
+            }
         }
 
         repository.updateSavedLocationLabel(entity.id, savedLocationLabel)

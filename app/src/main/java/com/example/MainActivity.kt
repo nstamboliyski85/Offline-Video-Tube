@@ -336,6 +336,7 @@ fun OfflineYouTubeApp(
     val backupStatusText by viewModel.backupStatusText.collectAsStateWithLifecycle()
     val previouslyDownloadedBackupIds by viewModel.previouslyDownloadedBackupIds.collectAsStateWithLifecycle()
     val pendingRestoredClips by viewModel.pendingRestoredClipsToDownload.collectAsStateWithLifecycle()
+    val duplicateDownloadPrompt by viewModel.duplicateDownloadPrompt.collectAsStateWithLifecycle()
     val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
     val localApkUpdates by viewModel.localApkUpdates.collectAsStateWithLifecycle()
     val storageUsageBreakdown by viewModel.storageUsageBreakdown.collectAsStateWithLifecycle()
@@ -432,6 +433,12 @@ fun OfflineYouTubeApp(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         uri?.let(viewModel::saveFullBackupWithMediaToFolder)
+    }
+
+    val pickDefaultStorageFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        uri?.let(viewModel::setCustomDefaultStorageFolder)
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -1375,6 +1382,8 @@ fun OfflineYouTubeApp(
             onAudioVisualizerStyleSelect = viewModel::setAudioVisualizerStyle,
             onVinylTurntableThemeSelect = viewModel::setVinylTurntableTheme,
             onDefaultStorageDestinationSelect = viewModel::setDefaultStorageDestination,
+            onPickCustomStorageFolder = { pickDefaultStorageFolderLauncher.launch(null) },
+            onClearCustomStorageFolder = viewModel::clearCustomDefaultStorageFolder,
             onAskStorageLocationBeforeDownloadChange = viewModel::setAskStorageLocationBeforeDownload,
             onOpenSleepTimer = {
                 showSettingsSheet = false
@@ -1528,10 +1537,92 @@ fun OfflineYouTubeApp(
         )
     }
 
+    duplicateDownloadPrompt?.let { prompt ->
+        val existing = prompt.existingItem
+        val savedFormats = buildList {
+            if (existing.isOfflineVideoAvailable) add("Video")
+            if (existing.isOfflineAudioAvailable) add("Audio")
+        }.joinToString(" + ").ifBlank { "Saved" }
+        val sourceLabel = existing.platformName.ifBlank { "Offline Library" }
+        AlertDialog(
+            onDismissRequest = viewModel::dismissDuplicateDownloadPrompt,
+            title = { Text("Already Downloaded?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "This looks like a duplicate of a clip already saved in your library:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = existing.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2
+                            )
+                            Text(
+                                text = "${existing.channelName} • $sourceLabel • $savedFormats",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Do you want to open the existing copy, cancel, or download it anyway?",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { viewModel.openExistingDuplicateItem(existing) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("duplicate_open_existing_button")
+                    ) {
+                        Text("Open Existing")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = viewModel::dismissDuplicateDownloadPrompt,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("duplicate_cancel_button")
+                        ) {
+                            Text("Cancel", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = viewModel::confirmDownloadDuplicateClip,
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .height(48.dp)
+                                .testTag("duplicate_download_anyway_button")
+                        ) {
+                            Text("Download Anyway", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
     storageLocationPromptClip?.let { clip ->
         StorageLocationSheet(
             clip = clip,
             defaultDestination = settings.defaultStorageDestination,
+            customFolderLabel = settings.customStorageFolderLabel,
             onDismiss = viewModel::dismissStorageLocationPrompt,
             onConfirm = { destination, rememberChoice ->
                 viewModel.onStorageDestinationChosen(clip, destination, rememberChoice)

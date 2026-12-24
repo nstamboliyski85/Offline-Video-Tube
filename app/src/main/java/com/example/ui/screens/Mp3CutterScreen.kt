@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
@@ -1380,6 +1382,24 @@ fun Mp3CutterScreen(
     }
 
     if (showSourcePickerSheet) {
+        var sourceSearchQuery by remember { mutableStateOf("") }
+        var sourceFilterMode by remember { mutableStateOf(0) } // 0 = All, 1 = MP3 Ready, 2 = Needs Convert
+        val filteredSources = remember(eligibleSources, sourceSearchQuery, sourceFilterMode) {
+            val q = sourceSearchQuery.trim()
+            eligibleSources.filter { item ->
+                val hasMp3 = item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)
+                val matchesMode = when (sourceFilterMode) {
+                    1 -> hasMp3
+                    2 -> !hasMp3
+                    else -> true
+                }
+                val matchesQuery = q.isEmpty() ||
+                    item.title.contains(q, ignoreCase = true) ||
+                    item.channelName.contains(q, ignoreCase = true) ||
+                    item.platformName.contains(q, ignoreCase = true)
+                matchesMode && matchesQuery
+            }
+        }
         ModalBottomSheet(onDismissRequest = { showSourcePickerSheet = false }) {
             Column(
                 modifier = Modifier
@@ -1410,9 +1430,67 @@ fun Mp3CutterScreen(
                 )
                 Spacer(Modifier.height(10.dp))
 
+                if (eligibleSources.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = sourceSearchQuery,
+                        onValueChange = { sourceSearchQuery = it },
+                        placeholder = { Text("Search songs, artists, or source...") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (sourceSearchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { sourceSearchQuery = "" },
+                                    modifier = Modifier.testTag("clear_cutter_search_button")
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cutter_source_search_input")
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = sourceFilterMode == 0,
+                            onClick = { sourceFilterMode = 0 },
+                            label = { Text("All (${eligibleSources.size})") },
+                            modifier = Modifier.testTag("cutter_filter_all")
+                        )
+                        FilterChip(
+                            selected = sourceFilterMode == 1,
+                            onClick = { sourceFilterMode = 1 },
+                            label = { Text("MP3 Ready") },
+                            modifier = Modifier.testTag("cutter_filter_mp3")
+                        )
+                        FilterChip(
+                            selected = sourceFilterMode == 2,
+                            onClick = { sourceFilterMode = 2 },
+                            label = { Text("Needs Convert") },
+                            modifier = Modifier.testTag("cutter_filter_convert")
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
                 if (eligibleSources.isEmpty()) {
                     Text(
                         text = "No downloaded videos or audio files yet. Download a clip from cache or import a file from your device.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = extendedColors.mutedText,
+                        modifier = Modifier.padding(vertical = 24.dp)
+                    )
+                } else if (filteredSources.isEmpty()) {
+                    Text(
+                        text = "No songs match your search.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = extendedColors.mutedText,
                         modifier = Modifier.padding(vertical = 24.dp)
@@ -1425,7 +1503,7 @@ fun Mp3CutterScreen(
                         contentPadding = PaddingValues(bottom = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(eligibleSources, key = { it.id }) { item ->
+                        items(filteredSources, key = { it.id }) { item ->
                             val hasMp3 = item.localAudioPath.orEmpty().endsWith(".mp3", ignoreCase = true)
                             Surface(
                                 onClick = {
@@ -1459,6 +1537,10 @@ fun Mp3CutterScreen(
                                         Text(
                                             text = buildString {
                                                 append(item.channelName)
+                                                if (item.platformName.isNotBlank()) {
+                                                    append(" • ")
+                                                    append(item.platformName)
+                                                }
                                                 append(if (hasMp3) " • MP3 ready" else " • Will convert to MP3")
                                             },
                                             style = MaterialTheme.typography.bodySmall,

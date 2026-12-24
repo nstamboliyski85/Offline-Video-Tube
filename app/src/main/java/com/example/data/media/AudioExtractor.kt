@@ -357,7 +357,9 @@ class AudioExtractor(private val context: Context) {
 
     suspend fun exportAudioToDeviceMusic(
         sourceAudioPath: String,
-        displayTitle: String
+        displayTitle: String,
+        artist: String? = null,
+        sourcePlatform: String? = null
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
             val source = File(sourceAudioPath)
@@ -366,10 +368,15 @@ class AudioExtractor(private val context: Context) {
             val mimeType = if (isMp3) "audio/mpeg" else "audio/mp4"
             val ext = if (isMp3) "mp3" else "m4a"
             val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio")
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotBlank() }
+            val cleanSource = sourcePlatform?.trim()?.takeIf { it.isNotBlank() }
 
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                put(MediaStore.Audio.Media.TITLE, cleanTitle)
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                if (cleanArtist != null) put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                if (cleanSource != null) put(MediaStore.Audio.Media.ALBUM, "Offline Video Tube • $cleanSource")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube")
                     put(MediaStore.Audio.Media.IS_PENDING, 1)

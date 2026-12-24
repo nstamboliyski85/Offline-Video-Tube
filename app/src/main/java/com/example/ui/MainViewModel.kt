@@ -45,6 +45,7 @@ import com.example.data.media.ClipCacheJob
 import com.example.data.media.CleanupCandidate
 import com.example.data.media.DiscoveredOfflineMedia
 import com.example.data.media.EqualizerPresets
+import com.example.data.media.findExistingOfflineMatchForClip
 import com.example.data.media.findLibraryCleanupCandidates
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.PermanentMediaRef
@@ -219,6 +220,14 @@ data class Mp3CutterUiState(
     val lastCutEntity: MediaItemEntity? = null
 )
 
+data class DuplicateDownloadPromptState(
+    val clip: YouTubeFeedClip,
+    val existingItem: MediaItemEntity,
+    val autoSaveToStorage: Boolean = true,
+    val autoExtractAudio: Boolean = false,
+    val preferAudioOnly: Boolean = false
+)
+
 data class OfflineSuggestionsState(
     val sourceMediaId: String? = null,
     val sameArtistOnly: Boolean = false,
@@ -290,6 +299,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         getMaxCacheSizeGb = { userSettings.value.maxCacheSizeGb },
         getRemoveFromCacheAfterDownload = { userSettings.value.removeFromCacheAfterDownload },
         getDefaultStorageDestination = { userSettings.value.defaultStorageDestination },
+        getCustomStorageTreeUri = { userSettings.value.customStorageTreeUri },
+        getCustomStorageFolderLabel = { userSettings.value.customStorageFolderLabel },
         onCacheLimitReached = { title, usedBytes, limitBytes ->
             triggerCacheLimitAlert(title, usedBytes, limitBytes)
         },
@@ -714,6 +725,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingRestoredClipsToDownload = MutableStateFlow<List<YouTubeFeedClip>>(emptyList())
     val pendingRestoredClipsToDownload: StateFlow<List<YouTubeFeedClip>> = _pendingRestoredClipsToDownload.asStateFlow()
+
+    private val _duplicateDownloadPrompt = MutableStateFlow<DuplicateDownloadPromptState?>(null)
+    val duplicateDownloadPrompt: StateFlow<DuplicateDownloadPromptState?> = _duplicateDownloadPrompt.asStateFlow()
 
     private val _appUpdateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
@@ -1747,22 +1761,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clip: YouTubeFeedClip,
         autoSaveToStorage: Boolean = true,
         autoExtractAudio: Boolean = userSettings.value.autoExtractAudioOnDownload,
-        preferAudioOnly: Boolean = false
+        preferAudioOnly: Boolean = false,
+        bypassDuplicateCheck: Boolean = false
     ) {
         val appContext = getApplication<Application>()
-        if (isClipAlreadyOffline(clip)) {
-            viewModelScope.launch {
-                repository.reconcileRestoredLinksForMediaId(clip.id)
-            }
-            if (autoExtractAudio || preferAudioOnly) {
-                val saved = allMedia.value.firstOrNull { it.id == clip.id }
-                if (saved != null && !saved.isOfflineAudioAvailable) {
-                    extractAudioFromItem(saved)
+        if (!bypassDuplicateCheck) {
+            val existingMatch = findExistingOfflineMatchForClip(clip, allMedia.value)
+            if (existingMatch != null) {
+                viewModelScope.launch {
+                    repository.reconcileRestoredLinksForMediaId(existingMatch.id)
+                }
+                val needsOnlyAudioExtract = (autoExtractAudio || preferAudioOnly) &&
+                    existingMatch.id == clip.id &&
+                    existingMatch.isOfflineVideoAvailable &&
+                    !existingMatch.isOfflineAudioAvailable
+                if (needsOnlyAudioExtract) {
+                    extractAudioFromItem(existingMatch)
+                    return
+                }
+                val alreadyHasRequestedFormat = if (preferAudioOnly) {
+                    existingMatch.isOfflineAudioAvailable || existingMatch.isOfflineVideoAvailable
+                } else {
+                    existingMatch.isOfflineVideoAvailable || existingMatch.isOfflineAudioAvailable
+                }
+                if (alreadyHasRequestedFormat) {
+                    _duplicateDownloadPrompt.value = DuplicateDownloadPromptState(
+                        clip = clip,
+                        existingItem = existingMatch,
+                        autoSaveToStorage = autoSaveToStorage,
+                        autoExtractAudio = autoExtractAudio,
+                        preferAudioOnly = preferAudioOnly
+                    )
                     return
                 }
             }
-            _snackbarEvents.tryEmit("\"${clip.title}\" is already available offline — no need to cache or download again")
-            return
+        } else if (isClipAlreadyOffline(clip)) {
+            viewModelScope.launch {
+                repository.reconcileRestoredLinksForMediaId(clip.id)
+            }
         }
 
         val currentStatus = AppCache.getClipCacheStatus(
@@ -1781,12 +1817,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             clips = listOf(clip),
             autoSaveToStorage = autoSaveToStorage,
             autoExtractAudio = autoExtractAudio || preferAudioOnly,
+            forceRedownload = bypassDuplicateCheck,
             preferAudioOnly = preferAudioOnly
         )
         if (started > 0) {
             val label = if (preferAudioOnly) "audio-only (no video clip)" else "in background"
             _snackbarEvents.tryEmit("Caching \"${clip.title}\" $label...")
         }
+    }
+
+    fun confirmDownloadDuplicateClip() {
+        val prompt = _duplicateDownloadPrompt.value ?: return
+        _duplicateDownloadPrompt.value = null
+        cacheClip(
+            clip = prompt.clip,
+            autoSaveToStorage = prompt.autoSaveToStorage,
+            autoExtractAudio = prompt.autoExtractAudio,
+            preferAudioOnly = prompt.preferAudioOnly,
+            bypassDuplicateCheck = true
+        )
+    }
+
+    fun dismissDuplicateDownloadPrompt() {
+        _duplicateDownloadPrompt.value = null
+    }
+
+    fun openExistingDuplicateItem(item: MediaItemEntity) {
+        _duplicateDownloadPrompt.value = null
+        val playAudio = !item.isOfflineVideoAvailable && item.isOfflineAudioAvailable
+        playbackController.playItem(item, audioOnly = playAudio, openFullPlayer = true)
     }
 
     fun cacheClipsBatch(
@@ -1796,14 +1855,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (clips.isEmpty()) return
         val appContext = getApplication<Application>()
-        val alreadyOfflineClips = clips.filter { isClipAlreadyOffline(it) }
-        if (alreadyOfflineClips.isNotEmpty()) {
+        val snapshot = allMedia.value
+        val alreadyOfflineMatches = clips.mapNotNull { clip ->
+            findExistingOfflineMatchForClip(clip, snapshot)?.let { clip to it }
+        }
+        if (alreadyOfflineMatches.isNotEmpty()) {
             viewModelScope.launch {
-                alreadyOfflineClips.forEach { repository.reconcileRestoredLinksForMediaId(it.id) }
+                alreadyOfflineMatches.forEach { (_, match) ->
+                    repository.reconcileRestoredLinksForMediaId(match.id)
+                }
             }
         }
+        val matchByClipId = alreadyOfflineMatches.associate { it.first.id to it.second }
         val pendingClips = clips.filterNot { clip ->
-            isClipAlreadyOffline(clip) && (!autoExtractAudio || allMedia.value.firstOrNull { it.id == clip.id }?.isOfflineAudioAvailable == true)
+            val match = matchByClipId[clip.id] ?: return@filterNot false
+            match.hasValidLocalMedia() && (!autoExtractAudio || match.isOfflineAudioAvailable)
         }
         val skippedOfflineCount = clips.size - pendingClips.size
         if (pendingClips.isEmpty()) {
@@ -1979,7 +2045,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prefsRepository.setAskStorageLocationBeforeDownload(false)
             }
         }
-        if (destination == StorageDestination.CUSTOM_PICKER) {
+        if (destination == StorageDestination.CUSTOM_PICKER && userSettings.value.customStorageTreeUri.isNullOrBlank()) {
             _pendingCustomPickerClip.value = clip
         } else {
             saveClipFromCacheToDestination(
@@ -2186,14 +2252,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     StorageDestination.DEVICE_MEDIA -> {
                         if (isAudioOnly) {
-                            MediaExportHelper.exportAudioToDeviceMusic(context, outFile.absolutePath, clip.title)
+                            MediaExportHelper.exportAudioToDeviceMusic(
+                                context = context,
+                                sourceAudioPath = outFile.absolutePath,
+                                displayTitle = clip.title,
+                                artist = clip.channelName,
+                                sourcePlatform = clip.platformName
+                            )
                                 .onSuccess {
                                     resolvedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                                     _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube: \"${clip.title}\"")
                                 }
                                 .onFailure { _snackbarEvents.tryEmit("Export to Music folder failed: ${it.localizedMessage}") }
                         } else {
-                            MediaExportHelper.exportVideoToDeviceMovies(context, outFile.absolutePath, clip.title)
+                            MediaExportHelper.exportVideoToDeviceMovies(
+                                context = context,
+                                sourceVideoPath = outFile.absolutePath,
+                                displayTitle = clip.title,
+                                artist = clip.channelName,
+                                sourcePlatform = clip.platformName
+                            )
                                 .onSuccess {
                                     resolvedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                                     _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube: \"${clip.title}\"")
@@ -2215,6 +2293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             .onFailure { _snackbarEvents.tryEmit("Export to Downloads failed: ${it.localizedMessage}") }
                     }
                     StorageDestination.CUSTOM_PICKER -> {
+                        val savedTreeUriStr = userSettings.value.customStorageTreeUri?.takeIf { it.isNotBlank() }
                         if (customUri != null) {
                             MediaExportHelper.exportMediaToUri(context, outFile.absolutePath, customUri)
                                 .onSuccess {
@@ -2223,6 +2302,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     _snackbarEvents.tryEmit("Saved to selected custom location: \"${clip.title}\"")
                                 }
                                 .onFailure { _snackbarEvents.tryEmit("Saving to custom location failed: ${it.localizedMessage}") }
+                        } else if (savedTreeUriStr != null) {
+                            val treeUri = Uri.parse(savedTreeUriStr)
+                            val folderLabel = userSettings.value.customStorageFolderLabel?.takeIf { it.isNotBlank() }
+                                ?: "Custom Folder"
+                            MediaExportHelper.copyPermanentMediaToTreeUri(
+                                context = context,
+                                treeUri = treeUri,
+                                sourcePath = outFile.absolutePath,
+                                targetFileName = outFile.name,
+                                isAudio = isAudioOnly
+                            )
+                                .onSuccess { ref ->
+                                    resolvedLocationLabel = ref.relativePath
+                                    _snackbarEvents.tryEmit("Saved to $folderLabel: \"${clip.title}\"")
+                                }
+                                .onFailure {
+                                    _snackbarEvents.tryEmit("Saved in app storage; export to $folderLabel failed: ${it.localizedMessage}")
+                                }
                         } else {
                             _snackbarEvents.tryEmit("Downloaded to App Storage: \"${clip.title}\"")
                         }
@@ -2509,7 +2606,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportAudioToDeviceMusic(item: MediaItemEntity) {
         val audioPath = item.localAudioPath ?: return
         viewModelScope.launch {
-            audioExtractor.exportAudioToDeviceMusic(audioPath, item.title)
+            audioExtractor.exportAudioToDeviceMusic(
+                sourceAudioPath = audioPath,
+                displayTitle = item.title,
+                artist = item.channelName,
+                sourcePlatform = item.platformName
+            )
                 .onSuccess {
                     val name = File(audioPath).name
                     repository.updateSavedLocationLabel(item.id, "Music/OfflineVideoTube/$name")
@@ -2524,7 +2626,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportVideoToDeviceMovies(item: MediaItemEntity) {
         val videoPath = item.localVideoPath ?: return
         viewModelScope.launch {
-            MediaExportHelper.exportVideoToDeviceMovies(getApplication(), videoPath, item.title)
+            MediaExportHelper.exportVideoToDeviceMovies(
+                context = getApplication(),
+                sourceVideoPath = videoPath,
+                displayTitle = item.title,
+                artist = item.channelName,
+                sourcePlatform = item.platformName
+            )
                 .onSuccess {
                     val name = File(videoPath).name
                     repository.updateSavedLocationLabel(item.id, "Movies/OfflineVideoTube/$name")
@@ -2716,13 +2824,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clips = _pendingRestoredClipsToDownload.value
         _pendingRestoredClipsToDownload.value = emptyList()
         if (clips.isEmpty()) return
+        val existingSnapshot = allMedia.value
+        val trulyMissing = clips.filter { findExistingOfflineMatchForClip(it, existingSnapshot) == null }
+        val skipped = clips.size - trulyMissing.size
+        if (trulyMissing.isEmpty()) {
+            _snackbarEvents.tryEmit("All restored clips already exist offline — no duplicate downloads started")
+            return
+        }
         val started = batchCacheManager.enqueueClips(
-            clips = clips,
+            clips = trulyMissing,
             autoSaveToStorage = true,
             autoExtractAudio = userSettings.value.autoExtractAudioOnDownload
         )
         if (started > 0) {
-            _snackbarEvents.tryEmit("Started caching & downloading $started restored clips")
+            val extra = if (skipped > 0) " (skipped $skipped already offline)" else ""
+            _snackbarEvents.tryEmit("Started caching & downloading $started restored clips$extra")
         } else {
             _snackbarEvents.tryEmit("Restored clips are already queued")
         }
@@ -3681,6 +3797,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepository.setDefaultStorageDestination(destination) }
     }
 
+    fun setCustomDefaultStorageFolder(treeUri: Uri) {
+        val appContext = getApplication<Application>()
+        val permissionFlags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(treeUri, permissionFlags)
+        }
+        val docId = runCatching {
+            android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+        }.getOrNull()
+        val label = when {
+            docId.isNullOrBlank() -> treeUri.lastPathSegment?.substringAfterLast(':')?.ifBlank { "Custom Folder" } ?: "Custom Folder"
+            docId.endsWith(":") && docId.startsWith("primary", ignoreCase = true) -> "Internal Storage"
+            else -> docId.substringAfter(':').ifBlank { docId }
+        }
+        viewModelScope.launch {
+            prefsRepository.setCustomStorageFolder(treeUri.toString(), label)
+            prefsRepository.setDefaultStorageDestination(StorageDestination.CUSTOM_PICKER)
+            _snackbarEvents.tryEmit("Default download folder set to \"$label\"")
+        }
+    }
+
+    fun clearCustomDefaultStorageFolder() {
+        viewModelScope.launch {
+            prefsRepository.setCustomStorageFolder(null, null)
+            if (userSettings.value.defaultStorageDestination == StorageDestination.CUSTOM_PICKER) {
+                prefsRepository.setDefaultStorageDestination(StorageDestination.APP_STORAGE)
+            }
+            _snackbarEvents.tryEmit("Custom download folder cleared")
+        }
+    }
+
     fun setAskStorageLocationBeforeDownload(ask: Boolean) {
         viewModelScope.launch { prefsRepository.setAskStorageLocationBeforeDownload(ask) }
     }
@@ -3987,7 +4135,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     context = appContext,
                     sourceVideoPath = videoFile.absolutePath,
                     displayTitle = item.title,
-                    mediaId = item.id
+                    mediaId = item.id,
+                    artist = item.channelName,
+                    sourcePlatform = item.platformName
                 ).getOrNull()
                 val chosen = videoRef ?: mediaStoreRef
                 if (chosen != null) {
@@ -4012,7 +4162,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sourceAudioPath = audioFile.absolutePath,
                     displayTitle = item.title,
                     mediaId = item.id,
-                    isMp3Cut = item.id.startsWith("cut_")
+                    isMp3Cut = item.id.startsWith("cut_"),
+                    artist = item.channelName,
+                    sourcePlatform = item.platformName
                 ).getOrNull()
                 val chosen = audioRef ?: mediaStoreRef
                 if (chosen != null) {

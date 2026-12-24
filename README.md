@@ -6,6 +6,8 @@ Search and watch videos online (including optional WebView sign-in for session-g
 
 > **Detailed Walkthroughs:** You can also browse the standalone **[User Usage Manual](docs/USER_MANUAL.md)** with screenshots of each major screen.
 
+> **Important Notice:** This app is **99% AI-generated**. It has been tested **only on a Huawei nova 9 running Android 12** — behavior, permissions, background playback, and compatibility on other devices or Android versions have not been verified.
+
 ---
 
 ## Table of Contents
@@ -379,3 +381,5 @@ No broad storage permissions (`READ_EXTERNAL_STORAGE`, `READ_MEDIA_*`) are reque
   DRM-protected or encrypted commercial streams cannot be cached or downloaded.
 - **Third-party mirror availability:**
   Invidious, Piped, and Cobalt public instances change frequently; availability depends on community-operated servers outside this app.
+- **AI-generated codebase & limited device testing:**
+  This app is **99% AI-generated** and has only been tested on a **Huawei nova 9 (Android 12)**. Issues may occur on other manufacturers, screen sizes, or Android versions.

@@ -155,8 +155,18 @@ private val STRIP_KNOWN_EXT_REGEX = Regex(
     RegexOption.IGNORE_CASE
 )
 
-fun normalizeMediaMatchKey(rawNameOrTitle: String): String {
+private val EMBEDDED_BACKUP_ID_SUFFIX_REGEX = Regex(
+    "__(yt_[A-Za-z0-9_-]{6,16}|local_[A-Za-z0-9_-]{4,24}|cut_[A-Za-z0-9_-]{4,24}|ext_[A-Za-z0-9_-]{4,24}|[A-Za-z0-9_-]{11})$",
+    RegexOption.IGNORE_CASE
+)
+
+fun stripEmbeddedBackupId(rawNameOrTitle: String): String {
     val withoutExt = rawNameOrTitle.trim().replace(STRIP_KNOWN_EXT_REGEX, "")
+    return withoutExt.replace(EMBEDDED_BACKUP_ID_SUFFIX_REGEX, "").trim().ifBlank { withoutExt }
+}
+
+fun normalizeMediaMatchKey(rawNameOrTitle: String): String {
+    val withoutExt = stripEmbeddedBackupId(rawNameOrTitle)
     val withoutCutSuffix = withoutExt
         .replace(Regex("_[0-9a-fA-F]{4}$"), "")
         .replace(Regex("_\\d{1,4}$"), "")
@@ -192,8 +202,11 @@ fun buildPermanentBackupFileName(title: String, mediaId: String, extension: Stri
 }
 
 fun extractEmbeddedBackupId(fileName: String): String? {
-    val match = EMBEDDED_BACKUP_ID_REGEX.find(fileName.trim()) ?: return null
-    return match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() }
+    val trimmed = fileName.trim()
+    EMBEDDED_BACKUP_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let {
+        return it
+    }
+    return EMBEDDED_BACKUP_ID_SUFFIX_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
 }
 
 object MediaExportHelper {
@@ -232,7 +245,9 @@ object MediaExportHelper {
     suspend fun exportVideoToDeviceMovies(
         context: Context,
         sourceVideoPath: String,
-        displayTitle: String
+        displayTitle: String,
+        artist: String? = null,
+        sourcePlatform: String? = null
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
             val source = File(sourceVideoPath)
@@ -240,10 +255,18 @@ object MediaExportHelper {
             val ext = source.extension.lowercase().ifBlank { "mp4" }
             val mimeType = resolveMediaShareMimeType(sourceVideoPath, isAudio = false)
             val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Offline_Video")
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotBlank() }
+            val cleanSource = sourcePlatform?.trim()?.takeIf { it.isNotBlank() }
 
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                put(MediaStore.Video.Media.TITLE, cleanTitle)
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                if (cleanArtist != null) put(MediaStore.Video.Media.ARTIST, cleanArtist)
+                if (cleanSource != null) {
+                    put(MediaStore.Video.Media.ALBUM, "Offline Video Tube • $cleanSource")
+                    put(MediaStore.Video.Media.DESCRIPTION, "Source: $cleanSource" + (cleanArtist?.let { " • $it" } ?: ""))
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OfflineVideoTube")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -277,7 +300,9 @@ object MediaExportHelper {
     suspend fun exportAudioToDeviceMusic(
         context: Context,
         sourceAudioPath: String,
-        displayTitle: String
+        displayTitle: String,
+        artist: String? = null,
+        sourcePlatform: String? = null
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
             val source = File(sourceAudioPath)
@@ -285,10 +310,15 @@ object MediaExportHelper {
             val ext = source.extension.lowercase().ifBlank { "mp3" }
             val mimeType = resolveMediaShareMimeType(sourceAudioPath, isAudio = true)
             val cleanTitle = sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio")
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotBlank() }
+            val cleanSource = sourcePlatform?.trim()?.takeIf { it.isNotBlank() }
 
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, "$cleanTitle.$ext")
+                put(MediaStore.Audio.Media.TITLE, cleanTitle)
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                if (cleanArtist != null) put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                if (cleanSource != null) put(MediaStore.Audio.Media.ALBUM, "Offline Video Tube • $cleanSource")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube")
                     put(MediaStore.Audio.Media.IS_PENDING, 1)
@@ -801,13 +831,18 @@ object MediaExportHelper {
         context: Context,
         sourceVideoPath: String,
         displayTitle: String,
-        mediaId: String
+        mediaId: String,
+        artist: String? = null,
+        sourcePlatform: String? = null
     ): Result<PermanentMediaRef> = withContext(Dispatchers.IO) {
         runCatching {
             val source = File(sourceVideoPath)
             require(source.exists() && source.length() > 0L) { "Video file not found" }
             val ext = source.extension.lowercase().ifBlank { "mp4" }
             val fileName = buildPermanentBackupFileName(displayTitle, mediaId, ext)
+            val cleanTitle = sanitizeMediaDisplayTitle(stripEmbeddedBackupId(displayTitle), "Offline_Video")
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotBlank() }
+            val cleanSource = sourcePlatform?.trim()?.takeIf { it.isNotBlank() }
             val relativeFolder = "${Environment.DIRECTORY_MOVIES}/OfflineVideoTube"
             val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -825,7 +860,13 @@ object MediaExportHelper {
             val mimeType = resolveMediaShareMimeType(sourceVideoPath, isAudio = false)
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.TITLE, cleanTitle)
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                if (cleanArtist != null) put(MediaStore.Video.Media.ARTIST, cleanArtist)
+                if (cleanSource != null) {
+                    put(MediaStore.Video.Media.ALBUM, "Offline Video Tube • $cleanSource")
+                    put(MediaStore.Video.Media.DESCRIPTION, "Source: $cleanSource" + (cleanArtist?.let { " • $it" } ?: ""))
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Video.Media.RELATIVE_PATH, relativeFolder)
                     put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -857,13 +898,18 @@ object MediaExportHelper {
         sourceAudioPath: String,
         displayTitle: String,
         mediaId: String,
-        isMp3Cut: Boolean = false
+        isMp3Cut: Boolean = false,
+        artist: String? = null,
+        sourcePlatform: String? = null
     ): Result<PermanentMediaRef> = withContext(Dispatchers.IO) {
         runCatching {
             val source = File(sourceAudioPath)
             require(source.exists() && source.length() > 0L) { "Audio file not found" }
             val ext = source.extension.lowercase().ifBlank { "mp3" }
             val fileName = buildPermanentBackupFileName(displayTitle, mediaId, ext)
+            val cleanTitle = sanitizeMediaDisplayTitle(stripEmbeddedBackupId(displayTitle), "Offline_Audio")
+            val cleanArtist = artist?.trim()?.takeIf { it.isNotBlank() }
+            val cleanSource = sourcePlatform?.trim()?.takeIf { it.isNotBlank() }
             val relativeFolder = if (isMp3Cut) {
                 "${Environment.DIRECTORY_MUSIC}/OfflineVideoTube/mp3Cut"
             } else {
@@ -885,8 +931,10 @@ object MediaExportHelper {
             val mimeType = resolveMediaShareMimeType(sourceAudioPath, isAudio = true)
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Audio.Media.TITLE, sanitizeMediaDisplayTitle(displayTitle, "Offline_Audio"))
+                put(MediaStore.Audio.Media.TITLE, cleanTitle)
                 put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                if (cleanArtist != null) put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                if (cleanSource != null) put(MediaStore.Audio.Media.ALBUM, "Offline Video Tube • $cleanSource")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Audio.Media.RELATIVE_PATH, relativeFolder)
                     put(MediaStore.Audio.Media.IS_PENDING, 1)

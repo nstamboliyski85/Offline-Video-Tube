@@ -6,9 +6,11 @@ import android.provider.OpenableColumns
 import com.example.data.media.DiscoveredOfflineMedia
 import com.example.data.media.MediaExportHelper
 import com.example.data.media.Mp3Id3TagHelper
+import com.example.data.media.extractEmbeddedBackupId
 import com.example.data.media.normalizeMediaMatchKey
 import com.example.data.media.resolveUniqueLocalFile
 import com.example.data.media.sanitizeMediaFileName
+import com.example.data.media.stripEmbeddedBackupId
 import com.example.data.model.DownloadMediaType
 import com.example.data.model.DownloadStatus
 import com.example.data.model.ExtractionStatus
@@ -689,14 +691,26 @@ class MediaRepository(
             path.localAudioPath?.takeIf { File(it).exists() }?.let { File(it).absolutePath }
         }.toMutableSet()
 
+        val byId = linkedMapOf<String, MediaItemEntity>()
+        val byYtId = linkedMapOf<String, MutableList<MediaItemEntity>>()
         val byNormKey = linkedMapOf<String, MutableList<MediaItemEntity>>()
+        val byLooseKey = linkedMapOf<String, MutableList<MediaItemEntity>>()
         fun indexEntity(entity: MediaItemEntity) {
+            byId[entity.id] = entity
+            extractCanonicalYouTubeId(entity.youtubeVideoId, entity.id, entity.sourceUrl)?.let { yt ->
+                byYtId.getOrPut(yt) { mutableListOf() }.add(entity)
+            }
+            val cleanTitle = stripEmbeddedBackupId(entity.title)
             val keys = buildSet {
-                add(normalizeMediaMatchKey(entity.title))
-                add(normalizeMediaMatchKey(sanitizeMediaFileName(entity.title, entity.id)))
+                add(normalizeMediaMatchKey(cleanTitle))
+                add(normalizeMediaMatchKey(sanitizeMediaFileName(cleanTitle, entity.id)))
             }
             keys.filter { it.isNotBlank() }.forEach { key ->
                 byNormKey.getOrPut(key) { mutableListOf() }.add(entity)
+            }
+            val loose = normalizeLooseSongTitleKey(cleanTitle)
+            if (loose.length >= 6) {
+                byLooseKey.getOrPut(loose) { mutableListOf() }.add(entity)
             }
         }
         currentEntities.forEach(::indexEntity)
@@ -713,8 +727,18 @@ class MediaRepository(
                 }
             }
 
-            val matchKey = normalizeMediaMatchKey(item.displayName)
-            val candidateList = if (matchKey.isNotBlank()) byNormKey[matchKey].orEmpty() else emptyList()
+            val embeddedId = extractEmbeddedBackupId(item.displayName)
+            val embeddedYtId = embeddedId?.let { extractCanonicalYouTubeId(null, it, null) }
+            val cleanDisplayName = stripEmbeddedBackupId(item.displayName)
+            val matchKey = normalizeMediaMatchKey(cleanDisplayName)
+            val looseKey = normalizeLooseSongTitleKey(cleanDisplayName)
+
+            val candidateList = buildList {
+                embeddedId?.let { id -> byId[id]?.let(::add) }
+                embeddedYtId?.let { yt -> addAll(byYtId[yt].orEmpty()) }
+                if (matchKey.isNotBlank()) addAll(byNormKey[matchKey].orEmpty())
+                if (looseKey.length >= 6) addAll(byLooseKey[looseKey].orEmpty())
+            }.distinctBy { it.id }
 
             val matchedEntity = candidateList.firstOrNull { candidate ->
                 if (item.isAudio) {
@@ -724,7 +748,7 @@ class MediaRepository(
                 }
             }
 
-            // Skip standalone re-import if an active offline entity with the exact same normalized title & format already exists
+            // Skip standalone re-import if an active offline entity for the same ID, YouTube ID, or clean title & format already exists
             val alreadyHasSameFormatEntity = candidateList.any { candidate ->
                 if (item.isAudio) {
                     !candidate.localAudioPath.isNullOrBlank() && File(candidate.localAudioPath).exists()
@@ -736,7 +760,9 @@ class MediaRepository(
                 continue
             }
 
-            val targetId = matchedEntity?.id ?: "local_${UUID.randomUUID().toString().take(8)}"
+            val targetId = matchedEntity?.id
+                ?: embeddedId?.takeIf { it.isNotBlank() && byId[it] == null }
+                ?: "local_${UUID.randomUUID().toString().take(8)}"
             val resolvedFile: File? = if (directLocal != null) {
                 directLocal
             } else if (item.contentUri != null) {
@@ -746,7 +772,7 @@ class MediaRepository(
                     else -> "offline_videos"
                 }
                 val targetDir = File(context.filesDir, subDirName).apply { mkdirs() }
-                val baseTitle = item.displayName.substringBeforeLast('.').ifBlank { targetId }
+                val baseTitle = cleanDisplayName.ifBlank { targetId }
                 val outFile = resolveUniqueLocalFile(targetDir, baseTitle, item.extension, targetId)
                 val copied = MediaExportHelper.copyContentUriToAppStorage(context, item.contentUri, outFile)
                 if (copied) outFile else null
@@ -774,7 +800,11 @@ class MediaRepository(
                     matchedEntity.copy(
                         localVideoPath = resolvedFile.absolutePath,
                         downloadStatus = DownloadStatus.COMPLETED,
-                        downloadType = DownloadMediaType.VIDEO,
+                        downloadType = if (!matchedEntity.localAudioPath.isNullOrBlank()) {
+                            DownloadMediaType.VIDEO_AND_AUDIO
+                        } else {
+                            DownloadMediaType.VIDEO
+                        },
                         downloadProgress = 100,
                         downloadedBytes = maxOf(matchedEntity.downloadedBytes, resolvedFile.length()),
                         totalBytes = maxOf(matchedEntity.totalBytes, resolvedFile.length()),
@@ -784,21 +814,34 @@ class MediaRepository(
                 dao.upsertMedia(updated)
                 val idx = currentEntities.indexOfFirst { it.id == updated.id }
                 if (idx >= 0) currentEntities[idx] = updated
+                byId[updated.id] = updated
                 if (item.isAudio) existingAudioPaths.add(resolvedFile.absolutePath)
                 else existingVideoPaths.add(resolvedFile.absolutePath)
                 relinkedCount++
             } else {
-                val cleanTitle = item.displayName.substringBeforeLast('.').ifBlank { item.displayName }
+                val cleanTitle = cleanDisplayName.ifBlank { item.displayName.substringBeforeLast('.') }
+                val recoveredYtId = embeddedYtId ?: extractCanonicalYouTubeId(null, targetId, null)
+                val recoveredSourceUrl = recoveredYtId?.let { "https://www.youtube.com/watch?v=$it" }
+                    ?: item.contentUri?.toString()
+                    ?: resolvedFile.toURI().toString()
+                val recoveredThumb = recoveredYtId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
                 val newEntity = MediaItemEntity(
                     id = targetId,
                     title = cleanTitle,
-                    channelName = if (item.locationLabel.contains("mp3Cut", ignoreCase = true)) {
-                        "Restored MP3 Cut"
-                    } else {
-                        "Device OfflineVideoTube"
+                    channelName = when {
+                        item.locationLabel.contains("mp3Cut", ignoreCase = true) -> "Restored MP3 Cut"
+                        !recoveredYtId.isNullOrBlank() -> "YouTube"
+                        else -> "Device OfflineVideoTube"
                     },
-                    sourceUrl = item.contentUri?.toString() ?: resolvedFile.toURI().toString(),
-                    platformName = if (item.isAudio) "Device Audio" else "Device Video",
+                    sourceUrl = recoveredSourceUrl,
+                    youtubeVideoId = recoveredYtId,
+                    thumbnailUrl = recoveredThumb,
+                    platformName = when {
+                        item.locationLabel.contains("mp3Cut", ignoreCase = true) -> "MP3 Cut"
+                        !recoveredYtId.isNullOrBlank() -> "YouTube (Restored)"
+                        item.isAudio -> "Device Audio"
+                        else -> "Device Video"
+                    },
                     watchedAt = System.currentTimeMillis(),
                     downloadStatus = DownloadStatus.COMPLETED,
                     downloadType = if (item.isAudio) DownloadMediaType.AUDIO_ONLY else DownloadMediaType.VIDEO,

@@ -3551,4 +3551,100 @@ class ExampleUnitTest {
         val noApkJson = """{"tag_name":"v1.5","assets":[{"name":"source.zip","browser_download_url":"https://example.com/source.zip","size":10}]}"""
         assertNull(com.example.data.media.parseGitHubReleaseJson(noApkJson))
     }
+
+    @Test
+    fun stripEmbeddedBackupId_and_normalizeMediaMatchKey_ignorePermanentSuffixes() {
+        val rawPermanent = "Papi Hans - Умирам да живея__yt_abc123DEF45.mp4"
+        assertEquals("Papi Hans - Умирам да живея", com.example.data.media.stripEmbeddedBackupId(rawPermanent))
+        assertEquals(
+            normalizeMediaMatchKey("Papi Hans - Умирам да живея"),
+            normalizeMediaMatchKey(rawPermanent)
+        )
+        assertEquals(
+            normalizeMediaMatchKey("Night Drive"),
+            normalizeMediaMatchKey("Night Drive__local_ab12cd34.mp3")
+        )
+        // Legitimate short double-underscore suffixes are preserved
+        assertEquals("Mix__2024", com.example.data.media.stripEmbeddedBackupId("Mix__2024.mp3"))
+    }
+
+    @Test
+    fun findExistingOfflineMatchForClip_detectsExactIdYouTubeIdAndNormalizedTitle() {
+        val tempDir = createTempDirectory("dup_match_test").toFile()
+        try {
+            val videoFile = File(tempDir, "song.mp4").apply { writeBytes(ByteArray(1024)) }
+            val existing = com.example.data.model.MediaItemEntity(
+                id = "local_99aa11bb",
+                title = "Midnight City__yt_dQw4w9WgXcQ",
+                channelName = "Device OfflineVideoTube",
+                sourceUrl = "content://media/external/video/1",
+                platformName = "Device Video",
+                localVideoPath = videoFile.absolutePath,
+                downloadStatus = com.example.data.model.DownloadStatus.COMPLETED
+            )
+            val clipByYtId = YouTubeFeedClip(
+                id = "yt_dQw4w9WgXcQ",
+                title = "Different Title",
+                channelName = "M83",
+                sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                youtubeVideoId = "dQw4w9WgXcQ"
+            )
+            assertEquals(
+                existing.id,
+                com.example.data.media.findExistingOfflineMatchForClip(clipByYtId, listOf(existing))?.id
+            )
+
+            val clipByCleanTitle = YouTubeFeedClip(
+                id = "yt_other123456",
+                title = "Midnight City (Official Video)",
+                channelName = "M83",
+                sourceUrl = "https://music.youtube.com/watch?v=other123456",
+                youtubeVideoId = "other123456"
+            )
+            assertEquals(
+                existing.id,
+                com.example.data.media.findExistingOfflineMatchForClip(clipByCleanTitle, listOf(existing))?.id
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun findLibraryCleanupCandidates_detectsRestoredDuplicateWithEmbeddedIdAndKeepsOriginal() {
+        val tempDir = createTempDirectory("cleanup_dup_test").toFile()
+        try {
+            val f1 = File(tempDir, "orig.mp4").apply { writeBytes(ByteArray(1024)) }
+            val f2 = File(tempDir, "dup.mp4").apply { writeBytes(ByteArray(1024)) }
+            val original = com.example.data.model.MediaItemEntity(
+                id = "yt_dQw4w9WgXcQ",
+                title = "Midnight City",
+                channelName = "M83",
+                sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                youtubeVideoId = "dQw4w9WgXcQ",
+                thumbnailUrl = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                localVideoPath = f1.absolutePath,
+                downloadedBytes = 1024L
+            )
+            val restoredDup = com.example.data.model.MediaItemEntity(
+                id = "local_abcd1234",
+                title = "Midnight City__yt_dQw4w9WgXcQ",
+                channelName = "Device OfflineVideoTube",
+                sourceUrl = "content://media/external/video/2",
+                thumbnailUrl = null,
+                localVideoPath = f2.absolutePath,
+                downloadedBytes = 1024L
+            )
+            val candidates = com.example.data.media.findLibraryCleanupCandidates(
+                allMedia = listOf(restoredDup, original),
+                fileValidator = { file, _, _ -> file != null && file.exists() }
+            )
+            assertEquals(1, candidates.size)
+            assertEquals(com.example.data.media.CleanupCandidateKind.DUPLICATE_ENTRY, candidates[0].kind)
+            assertEquals("local_abcd1234", candidates[0].mediaId)
+            assertEquals("Midnight City", candidates[0].keptTitle)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
