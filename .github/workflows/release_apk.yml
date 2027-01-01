@@ -45,6 +45,30 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare Firebase config (google-services.json)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -f "app/google-services.json" ]; then
+            echo "Using app/google-services.json from repository."
+            echo "CREATED_GS_JSON=false" >> "$GITHUB_ENV"
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON secret."
+            echo "CREATED_GS_JSON=true" >> "$GITHUB_ENV"
+          elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            echo "Injected app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+            echo "CREATED_GS_JSON=true" >> "$GITHUB_ENV"
+          else
+            echo "::error::Missing app/google-services.json. Either commit it to the repo or add a GitHub Actions secret named GOOGLE_SERVICES_JSON (raw JSON contents)."
+            exit 1
+          fi
+          if [ ! -f "app/src/main/res/values/firebase_applet_config.xml" ]; then
+            echo "::warning::app/src/main/res/values/firebase_applet_config.xml is missing — release builds need recaptcha_site_key for Smart Ear App Check."
+          fi
+
       - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -69,9 +93,13 @@ jobs:
           sha256sum OfflineVideoTube-release.apk > OfflineVideoTube-release.apk.sha256
           cat OfflineVideoTube-release.apk.sha256
 
-      - name: Remove decoded keystore
+      - name: Clean up temporary secrets
         if: always()
-        run: rm -f "${{ runner.temp }}/my-upload-key.jks"
+        run: |
+          rm -f "${{ runner.temp }}/my-upload-key.jks"
+          if [ "${CREATED_GS_JSON}" = "true" ]; then
+            rm -f app/google-services.json
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
