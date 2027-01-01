@@ -59,6 +59,10 @@ import com.example.data.media.OfflinePlaybackController
 import com.example.data.media.OfflinePlayerState
 import com.example.data.media.RetryQueueEntry
 import com.example.data.media.RetryQueueManager
+import com.example.data.media.FirebaseSmartHearRepository
+import com.example.data.media.SmartHearAudioRecorder
+import com.example.data.media.SmartHearMatch
+import com.example.data.media.SmartHearRepository
 import com.example.data.media.StorageHeavyItem
 import com.example.data.media.StorageItemCategory
 import com.example.data.media.StorageUsageBreakdown
@@ -184,6 +188,26 @@ data class ExternalUrlSheetState(
     val errorMessage: String? = null
 )
 
+enum class SmartHearPhase {
+    IDLE,
+    LISTENING,
+    ANALYZING,
+    SUCCESS,
+    ERROR
+}
+
+data class SmartHearState(
+    val isSheetOpen: Boolean = false,
+    val phase: SmartHearPhase = SmartHearPhase.IDLE,
+    val amplitude: Float = 0f,
+    val elapsedSeconds: Int = 0,
+    val maxSeconds: Int = SmartHearAudioRecorder.MAX_RECORDING_SECONDS,
+    val heardSummary: String = "",
+    val matches: List<SmartHearMatch> = emptyList(),
+    val errorMessage: String? = null,
+    val descriptionInput: String = ""
+)
+
 data class SleepTimerState(
     val isActive: Boolean = false,
     val remainingSeconds: Long = 0L,
@@ -248,6 +272,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var mp3PrepareJob: Job? = null
     private var suggestionsJob: Job? = null
     private var apkDownloadJob: Job? = null
+    private var smartHearMonitorJob: Job? = null
+    private var smartHearAnalysisJob: Job? = null
 
     private val database = AppDatabase.getInstance(application)
     private val repository = MediaRepository(application, database.mediaDao())
@@ -256,6 +282,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val webViewExtractor = WebViewStreamExtractor(application, feedService)
     private val audioExtractor = AudioExtractor(application)
     private val mp3CutterEngine = Mp3CutterEngine(application)
+    private val smartHearRepository: SmartHearRepository = FirebaseSmartHearRepository()
+    private val smartHearRecorder = SmartHearAudioRecorder(application)
 
     private val retryQueueManager: RetryQueueManager = RetryQueueManager(
         context = application,
@@ -376,6 +404,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _externalUrlSheetState = MutableStateFlow(ExternalUrlSheetState())
     val externalUrlSheetState: StateFlow<ExternalUrlSheetState> = _externalUrlSheetState.asStateFlow()
+
+    private val _smartHearState = MutableStateFlow(SmartHearState())
+    val smartHearState: StateFlow<SmartHearState> = _smartHearState.asStateFlow()
 
     private val _cachedSearchQuery = MutableStateFlow("")
     val cachedSearchQuery: StateFlow<String> = _cachedSearchQuery.asStateFlow()
@@ -981,6 +1012,178 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             searchYouTube(raw)
         }
+    }
+
+    fun openSmartHearSheet() {
+        smartHearMonitorJob?.cancel()
+        smartHearRecorder.cancel()
+        _smartHearState.update {
+            it.copy(
+                isSheetOpen = true,
+                phase = if (it.phase == SmartHearPhase.LISTENING) SmartHearPhase.IDLE else it.phase,
+                amplitude = 0f,
+                elapsedSeconds = 0
+            )
+        }
+    }
+
+    fun dismissSmartHearSheet() {
+        smartHearMonitorJob?.cancel()
+        smartHearAnalysisJob?.cancel()
+        smartHearRecorder.cancel()
+        _smartHearState.value = SmartHearState(isSheetOpen = false)
+    }
+
+    fun startSmartHearListening() {
+        smartHearAnalysisJob?.cancel()
+        smartHearMonitorJob?.cancel()
+
+        val startResult = smartHearRecorder.start()
+        if (startResult.isFailure) {
+            val msg = startResult.exceptionOrNull()?.localizedMessage
+                ?: "Could not access microphone. Check permission and try again."
+            _smartHearState.update {
+                it.copy(
+                    phase = SmartHearPhase.ERROR,
+                    amplitude = 0f,
+                    elapsedSeconds = 0,
+                    errorMessage = msg
+                )
+            }
+            return
+        }
+
+        _smartHearState.update {
+            it.copy(
+                isSheetOpen = true,
+                phase = SmartHearPhase.LISTENING,
+                amplitude = 0f,
+                elapsedSeconds = 0,
+                heardSummary = "",
+                matches = emptyList(),
+                errorMessage = null
+            )
+        }
+
+        smartHearMonitorJob = viewModelScope.launch {
+            while (true) {
+                val elapsedMs = smartHearRecorder.elapsedMillis()
+                val elapsedSec = (elapsedMs / 1000L).toInt().coerceAtMost(SmartHearAudioRecorder.MAX_RECORDING_SECONDS)
+                val amp = smartHearRecorder.pollNormalizedAmplitude()
+                _smartHearState.update {
+                    it.copy(
+                        amplitude = amp,
+                        elapsedSeconds = elapsedSec
+                    )
+                }
+                if (elapsedMs >= SmartHearAudioRecorder.MAX_RECORDING_DURATION_MS) {
+                    stopSmartHearListeningAndAnalyze()
+                    break
+                }
+                delay(100L)
+            }
+        }
+    }
+
+    fun stopSmartHearListeningAndAnalyze() {
+        if (_smartHearState.value.phase != SmartHearPhase.LISTENING) return
+        smartHearMonitorJob?.cancel()
+        smartHearAnalysisJob?.cancel()
+
+        _smartHearState.update {
+            it.copy(
+                phase = SmartHearPhase.ANALYZING,
+                amplitude = 0f,
+                errorMessage = null
+            )
+        }
+
+        smartHearAnalysisJob = viewModelScope.launch {
+            val recorded = smartHearRecorder.stopAndRead()
+            val clip = recorded.getOrElse { err ->
+                _smartHearState.update {
+                    it.copy(
+                        phase = SmartHearPhase.ERROR,
+                        errorMessage = err.localizedMessage ?: "Could not capture audio clip."
+                    )
+                }
+                return@launch
+            }
+
+            val hint = _smartHearState.value.descriptionInput.trim().takeIf { it.isNotBlank() }
+            smartHearRepository.identifyAudio(
+                audioBytes = clip.bytes,
+                mimeType = clip.mimeType,
+                hintText = hint
+            ).onSuccess { result ->
+                _smartHearState.update {
+                    it.copy(
+                        phase = SmartHearPhase.SUCCESS,
+                        heardSummary = result.heardSummary,
+                        matches = result.matches,
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _smartHearState.update {
+                    it.copy(
+                        phase = SmartHearPhase.ERROR,
+                        errorMessage = err.localizedMessage ?: "Smart Ear failed to identify the audio."
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateSmartHearDescriptionInput(text: String) {
+        _smartHearState.update { it.copy(descriptionInput = text) }
+    }
+
+    fun submitSmartHearDescription() {
+        val description = _smartHearState.value.descriptionInput.trim()
+        if (description.isBlank()) return
+        smartHearMonitorJob?.cancel()
+        smartHearRecorder.cancel()
+        smartHearAnalysisJob?.cancel()
+
+        _smartHearState.update {
+            it.copy(
+                phase = SmartHearPhase.ANALYZING,
+                amplitude = 0f,
+                heardSummary = "",
+                matches = emptyList(),
+                errorMessage = null
+            )
+        }
+
+        smartHearAnalysisJob = viewModelScope.launch {
+            smartHearRepository.identifyFromDescription(description)
+                .onSuccess { result ->
+                    _smartHearState.update {
+                        it.copy(
+                            phase = SmartHearPhase.SUCCESS,
+                            heardSummary = result.heardSummary,
+                            matches = result.matches,
+                            errorMessage = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _smartHearState.update {
+                        it.copy(
+                            phase = SmartHearPhase.ERROR,
+                            errorMessage = err.localizedMessage ?: "Could not analyze description."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun applySmartHearMatch(match: SmartHearMatch, audioOnly: Boolean = _watchState.value.searchYouTubeAudioOnly) {
+        val query = match.searchQuery.ifBlank { "${match.artist} ${match.title}".trim() }
+        if (query.isBlank()) return
+        dismissSmartHearSheet()
+        searchYouTube(query = query, audioOnly = audioOnly)
     }
 
     fun setSearchYouTubeAudioOnly(audioOnly: Boolean) {
@@ -4806,6 +5009,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        smartHearMonitorJob?.cancel()
+        smartHearAnalysisJob?.cancel()
+        smartHearRecorder.cancel()
         retryQueueManager.unregister()
         sleepTimerJob?.cancel()
         playbackController.release()

@@ -130,7 +130,9 @@ import com.example.ui.components.CacheDownloadDiagnosticsDialog
 import com.example.ui.components.MirrorHealthSheet
 import com.example.ui.components.QueueSheet
 import com.example.ui.components.SettingsSheet
+import com.example.data.media.configureAppCheck
 import com.example.ui.components.SleepTimerSheet
+import com.example.ui.components.SmartHearSheet
 import com.example.ui.components.StorageLocationSheet
 import com.example.ui.components.YouTubeSignInDialog
 import com.example.widget.MiniPlayerWidgetProvider
@@ -176,6 +178,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure Firebase App Check with launch intent before any UI, ViewModels, or Firebase calls.
+        configureAppCheck(this, intent)
         AppErrorLogger.init(applicationContext)
         enableEdgeToEdge()
         handleIncomingShareIntent(intent)
@@ -306,6 +310,7 @@ fun OfflineYouTubeApp(
     val watchState by viewModel.watchState.collectAsStateWithLifecycle()
     val ytMusicProposals by viewModel.ytMusicProposals.collectAsStateWithLifecycle()
     val externalUrlSheetState by viewModel.externalUrlSheetState.collectAsStateWithLifecycle()
+    val smartHearState by viewModel.smartHearState.collectAsStateWithLifecycle()
     val allMedia by viewModel.allMedia.collectAsStateWithLifecycle()
     val watchedClips by viewModel.watchedClips.collectAsStateWithLifecycle()
     val offlineVideos by viewModel.offlineVideos.collectAsStateWithLifecycle()
@@ -896,6 +901,7 @@ fun OfflineYouTubeApp(
                             composable<WatchRoute> {
                                 WatchScreen(
                                     onSaveFromCache = viewModel::saveClipFromCache,
+                                    onOpenSmartHear = viewModel::openSmartHearSheet,
                                     onToggleSearchAudioOnly = viewModel::setSearchYouTubeAudioOnly,
                                     onSearchYouTubeMusicAlternative = { viewModel.searchYouTubeMusicAlternative() },
                                     ytMusicProposals = ytMusicProposals,
@@ -1652,6 +1658,21 @@ fun OfflineYouTubeApp(
             onCacheAudioOnly = { viewModel.cacheAudioOnlyResolvedExternalClip() },
             onDownload = { viewModel.downloadResolvedExternalClip() },
             onDismiss = viewModel::dismissPasteExternalUrlSheet
+        )
+    }
+
+    if (smartHearState.isSheetOpen) {
+        SmartHearSheet(
+            state = smartHearState,
+            onDismiss = viewModel::dismissSmartHearSheet,
+            onStartListening = viewModel::startSmartHearListening,
+            onStopAndAnalyze = viewModel::stopSmartHearListeningAndAnalyze,
+            onDescriptionChange = viewModel::updateSmartHearDescriptionInput,
+            onSubmitDescription = viewModel::submitSmartHearDescription,
+            onSelectMatch = { match, audioOnly ->
+                viewModel.applySmartHearMatch(match, audioOnly)
+                navigateTab(WatchRoute)
+            }
         )
     }
 

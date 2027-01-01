@@ -1,8 +1,8 @@
 # Offline Video Tube
 
-**Offline Video Tube** (`v1.1`, `versionCode 2`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
+**Offline Video Tube** (`v1.3`, `versionCode 4`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
 
-Search and watch videos online (including optional WebView sign-in for session-gated content), paste or share links from other apps, batch-cache streams with automatic failover, convert videos to MP3 with ID3 tags, trim audio in the **MP3 Cutter Studio**, monitor space with a dual-ring **Storage Gauge & Breakdown Dashboard**, organize media across folders and multi-playlist collections, play offline videos in **Picture-in-Picture (PiP)** with touch gestures, and inspect detailed **Download & App Error Diagnostics**.
+Search and watch videos online across **All YouTube** or **YouTube Audio** (including optional WebView sign-in for session-gated content and automatic YouTube Music fallback proposals), paste or share links from other apps, batch-cache streams with automatic failover, convert videos to MP3 with ID3 tags, trim audio in the **MP3 Cutter Studio**, monitor space with a dual-ring **Storage Gauge & Breakdown Dashboard**, organize media across folders and multi-playlist collections, back up & relink permanent offline files without duplicates, update directly from GitHub Releases or local APKs, play offline videos in **Picture-in-Picture (PiP)** with touch gestures, and inspect detailed **Download & App Error Diagnostics**.
 
 > **Detailed Walkthroughs:** You can also browse the standalone **[User Usage Manual](docs/USER_MANUAL.md)** with screenshots of each major screen.
 
@@ -21,7 +21,7 @@ Search and watch videos online (including optional WebView sign-in for session-g
    - [Cutter Tab — MP3 Cutter Studio & Ringtone Export](#4-cutter-tab--mp3-cutter-studio--ringtone-export)
    - [Cached Tab — Downloads & Storage Dashboard](#5-cached-tab--downloads--storage-dashboard)
    - [Offline Player — Gestures, PiP, Visualizers, EQ & Queue](#6-offline-player--gestures-pip-visualizers-eq--queue)
-   - [Settings & Backup/Restore](#7-settings--backuprestore)
+   - [Settings, Backup/Restore & In-App Updates](#7-settings-backuprestore--in-app-updates)
    - [Diagnostics & App Error Logs](#8-diagnostics--app-error-logs)
 3. [Technologies Used](#technologies-used)
 4. [How Things Work](#how-things-work)
@@ -67,16 +67,19 @@ The app uses a **5-tab NavigationBar** on phones (automatically switching to a *
 - **Info (`i` with alert badge)** — Opens **Cache & Download Diagnostics** (`Downloads` and `App Errors` tabs).
 - **Link (`Paste Clip URL`)** — Opens the **Open Clip from Any URL** sheet to inspect, watch, cache, or download external links.
 - **Theme Toggle** — Cycles between **System**, **Dark**, and **Light** modes quickly (more themes live in **Settings → Appearance**).
-- **Settings (Gear)** — Opens the 4-tab Settings sheet (**Appearance**, **Audio & Play**, **Storage & Cache**, **Backup & Restore**).
+- **Settings (Gear)** — Opens the 5-tab Settings sheet (**Appearance**, **Audio & Play**, **Storage & Cache**, **Backup & Restore**, **Updates**).
 
 ---
 
 ### 1. Watch Tab — Search, Sign-In & Batch Cache
 
-- **Search & History:** Tap the search field to view **Latest searches** or type keywords to search. Results display **10 videos per page** with **Previous / Next** and numbered page controls at **both the top and bottom** of the list. Tap **Clear** to return to your recent/cached feed, or switch between **All** and **Watched** filters.
+- **Search & Source Filters:** Tap the search field to view **Latest searches** or type keywords to search. Use the **All YouTube** and **YouTube Audio** filter chips right below the search bar to prioritize full video results or audio-focused YouTube Music tracks. Results display **10 videos per page** with **Previous / Next** and numbered page controls at **both the top and bottom** of the list. Tap **Clear** to return to your recent/cached feed, or switch between **All** and **Watched** filters.
+- **YouTube Music Fallback Proposals:** If a YouTube clip is unavailable or caching fails, the app searches for and proposes a matching **YouTube Music** audio alternative so you can still listen or cache it.
+- **Duplicate Download Confirmation:** Before re-downloading a clip that already matches an existing offline video or audio file (by ID, canonical YouTube ID, or normalized title), the app asks for confirmation with **Open Existing**, **Cancel**, and **Download Anyway**.
 - **Account Sign-In (optional):** Tap **Account Sign-In** in the quick-action bar to open the WebView sign-in dialog. Once it reports an active session, tap **Done**. Sign-in cookies are stored locally in WebView (excluded from cloud backup) and help unlock account-gated or age-restricted streams. Tap **Signed In → Sign Out** to clear them.
 - **Paste or Share External URLs:** Tap the top-bar **Link** button or use Android's **Share → Offline Video Tube** (`ACTION_SEND` `text/plain`) from any browser or app. Inspect the URL, then pick **Watch**, **Cache** (temporary stream cache), or **Download** (caches and exports to offline storage).
 - **Batch Caching:** Tap **Batch Cache**, select multiple clips (or **All**), optionally enable **Auto-save MP4** and/or **Auto-extract Audio**, then tap **Cache & Save Offline**. Up to **3 clips** download in parallel.
+- **Smart Ear *(currently hidden)*:** Source code for microphone-based AI audio, humming, lyric, and voice-search identification (powered by Firebase AI Logic) is kept in the repository for future use, but its search bar button is currently removed from the UI.
 
 ---
 
@@ -90,14 +93,14 @@ The app uses a **5-tab NavigationBar** on phones (automatically switching to a *
 
 ### 3. Library Tab — Offline Media & Folder Recovery
 
-- **Filter & Inspect:** Filter saved media by **All**, **Videos**, **Audio**, or **Playlists**. View exact `Saved:` device locations, export/share MP4 or MP3 copies, extract MP3s from saved videos, or send a file straight to **MP3 Cutter**.
-- **Folder Recovery Scan:** After reinstalling or moving files, tap **Scan** in **Library** (or **Pick Folder** in **Settings → Storage & Cache**) to scan `OfflineVideoTube` directories (`Movies`, `Music`, `mp3Cut`, `Downloads`, or a custom SAF folder) and relink surviving media automatically.
+- **Filter, Source Tags & Inspect:** Filter saved media by **All**, **Videos**, **Audio**, or **Playlists**. Cards display origin tag badges (**`YOUTUBE`**, **`YT MUSIC`**, **`RESTORED`**, **`MP3 CUT`**, **`DEVICE`**) and exported MediaStore files include artist and source platform tags. View exact `Saved:` device locations, export/share MP4 or MP3 copies, extract MP3s from saved videos, or send a file straight to **MP3 Cutter**.
+- **Import & Folder Recovery Scan:** Use the horizontal **Import** and **Scan Folders** buttons at the top of **Library** (or **Pick Folder** in **Settings → Storage & Cache**) to import media files or scan `OfflineVideoTube` directories (`Movies`, `Music`, `mp3Cut`, `Downloads`, or a custom SAF folder). Discovered files are relinked by ID, canonical YouTube ID, or normalized title (stripping embedded `__<id>` backup suffixes) while preserving clean titles and thumbnails.
 
 ---
 
 ### 4. Cutter Tab — MP3 Cutter Studio & Ringtone Export
 
-1. Pick an offline clip via **Choose Clip / MP3**, or tap **Import** to load a local audio file via the system picker (videos without an MP3 track are converted to MP3 first).
+1. Pick an offline clip via **Choose Clip / MP3**—use the live **search bar** and format filter chips (**All**, **MP3 Ready**, **Needs Convert**) to find tracks quickly—or tap **Import** to load a local audio file via the system picker (videos without an MP3 track are converted to MP3 first).
 2. Adjust the waveform **RangeSlider** handles or fine-tune with **-1s / +1s** nudge buttons. Use **Play Selection** to preview and toggle **Fade In (2s)** / **Fade Out (2s)**.
 3. Edit **ID3v2.3 & ID3v1 tags** (**Track Title**, **Artist**, **Album**). You can either save tags directly to the loaded MP3 or set a custom **Cut File Title**.
 4. Choose a destination (**`Music/OfflineVideoTube/mp3Cut`** default, **`Downloads/OfflineVideoTube/mp3Cut`**, **`Ringtones`**, **`Alarms`**, **`App Storage`**, or a custom folder) and tap **Cut & Save MP3**. The original source file is never overwritten.
@@ -133,16 +136,23 @@ The app uses a **5-tab NavigationBar** on phones (automatically switching to a *
 
 ---
 
-### 7. Settings & Backup/Restore
+### 7. Settings, Backup/Restore & In-App Updates
 
-Tap the top-right **Settings** gear to open four tabs:
+Tap the top-right **Settings** gear to open five tabs:
 
 1. **Appearance:** Choose from **18 themes** (*System*, *Dark*, *Light*, *Cyberpunk*, *Aurora*, *Synthwave*, *Nebula*, *Tropical*, *Emerald*, *Jungle*, *Sunset*, *Lava Gold*, *Midnight*, *Candy Pop*, *Lagoon*, *Citrus*, *Sakura*, *Prism*), visualizer style, vinyl turntable theme, and FX animation mode.
 2. **Audio & Play:** MP3 bitrate (**128 / 192 / 320 kbps**), **Auto-extract Audio on Download**, **Crossfade** (`Off`, `2s`, `4s`, `6s`), **Loudness Normalization**, **Keep Screen Awake**, **Background Playback**, **Equalizer**, and **Sleep Timer**.
-3. **Storage & Cache:** Default storage destination (`App Storage`, `Movies / Music`, `Downloads`, or always ask), **Maximum Cache Limit** (`2–20 GB`), **Auto-Cleanup Unpinned Streams** (`Off`, `7`, `14`, `30 Days`), **Remove from Cache After Saving**, **Smart Storage Policy**, and **Pick Folder** for recovery scans.
+3. **Storage & Cache:**
+   - **Download Storage Destination:** Choose `App Offline Storage`, `Device Movies & Music`, `Device Downloads`, or `Custom Folder / Location`, plus **Ask Storage Path Before Download**.
+   - **Default Custom Folder:** Tap **Choose Folder** / **Change Folder** to persist any folder via Android's system folder picker (SAF), or **Clear** to reset. When a default custom folder is set and **Custom Folder / Location** is active, both batch downloads and clips saved from cache copy automatically into `videos/` and `audio/` subfolders (if unset, a one-off file picker opens instead).
+   - **Cache Controls:** **Maximum Cache Limit** (`2–20 GB`), **Auto-Cleanup Unpinned Streams** (`Off`, `7`, `14`, `30 Days`), **Remove from Cache After Saving**, **Smart Storage Policy**, and **Pick Folder** for recovery scans.
 4. **Backup & Restore:**
    - **Save Backup File** exports a `.json` file with settings, equalizer presets, search history, sign-in profile metadata, **clip URLs, folders, and playlist memberships**.
-   - **Load Backup File** scans local folders to relink surviving media first, then lets you batch re-download missing clips while keeping playlist and folder assignments intact.
+   - **Save Backup with Media (Folder)** copies downloaded offline videos and MP3s into permanent SAF storage alongside the backup manifest so restoring can reuse local files without re-downloading.
+   - **Load Backup File** scans accessible permanent folders to relink surviving media first (matching by ID, canonical YouTube ID, and normalized title while stripping backup `__<id>` suffixes), marks restored clips as already downloaded to avoid duplicates, and lets you batch re-download only missing items while keeping playlist and folder assignments intact.
+5. **Updates:**
+   - **GitHub Releases:** Enter your repository (`owner/repo`), check for newer releases, download the APK with optional **SHA-256 checksum verification**, and launch Android's package installer—or open the release page in a browser.
+   - **Internal Storage APKs:** Scan accessible APK files or pick an `.apk` directly via the system file picker; the app verifies package name, version, and signing-key compatibility before launching the installer (no `REQUEST_INSTALL_PACKAGES` permission needed).
 
 ---
 
@@ -178,10 +188,11 @@ Exact versions configured in `gradle/libs.versions.toml` and `app/build.gradle.k
 | **Serialization** | `kotlinx.serialization-json` | `1.8.0` |
 | **Images** | Coil Compose | `2.7.0` |
 | **Background Scheduling** | AndroidX WorkManager (`work-runtime-ktx`) | `2.10.1` |
+| **Firebase AI Logic *(Smart Ear, currently hidden)*** | Firebase BoM (`firebase-ai`, `firebase-appcheck-recaptcha`, `firebase-appcheck-debug`) | `35.1.0` |
 | **Core & Sharing** | AndroidX Core KTX, `FileProvider`, Storage Access Framework (SAF), `MediaStore`, PiP | `1.18.0` |
 | **Testing** | JUnit 4 (`4.13.2`), Robolectric (`4.16.1`), Coroutines Test (`1.10.2`), Compose UI Test, AndroidX Test Core/JUnit | See TOML |
 
-> **Note:** Several optional dependencies (Firebase, Retrofit, Moshi, CameraX, Location, Media3 Transformer) remain commented out in `app/build.gradle.kts` and are not bundled into the APK.
+> **Note:** Several optional dependencies (Firestore, Firebase Auth, Retrofit, Moshi, CameraX, Location, Media3 Transformer) remain commented out in `app/build.gradle.kts` and are not bundled into the APK.
 
 ---
 
@@ -222,11 +233,15 @@ app/src/main/java/com/example/
 │       ├── MediaExportHelper.kt         # MediaStore / SAF export, Ringtones/Alarms, folder recovery scan
 │       ├── OfflinePlaybackController.kt # MediaController bridge, queue, shuffle/repeat, sleep timer, crossfade
 │       ├── PlaybackService.kt           # Media3 MediaSessionService foreground playback service
-│       └── AppEqualizerManager.kt       # 5-band Equalizer, presets, BassBoost, Virtualizer, LoudnessEnhancer
+│       ├── AppEqualizerManager.kt       # 5-band Equalizer, presets, BassBoost, Virtualizer, LoudnessEnhancer
+│       ├── AppUpdateManager.kt          # GitHub Releases updater, SHA-256 verification, local APK inspector
+│       ├── AppCheckInit.kt              # Firebase App Check setup (debug token & release reCAPTCHA)
+│       ├── SmartHearAudioRecorder.kt    # Compact AAC/M4A MediaRecorder wrapper (Smart Ear, button hidden)
+│       └── SmartHearRepository.kt       # Gemini AI audio/voice/lyric recognition via Firebase AI Logic (button hidden)
 └── ui/
     ├── MainViewModel.kt         # Central state orchestrator for all tabs, player, jobs, and dialogs
     ├── screens/                 # WatchScreen, PlaylistsScreen, LibraryScreen, Mp3CutterScreen, CachedScreen
-    ├── components/              # WatchPlayerCard, PlayerOverlays, AudioVisualizer, StorageDashboard, DialogsAndSheets
+    ├── components/              # WatchPlayerCard, PlayerOverlays, AudioVisualizer, StorageDashboard, DialogsAndSheets, SmartHearSheet
     ├── theme/                   # Color.kt, Theme.kt (18 themes), Type.kt
     └── util/                    # FormatUtils.kt
 ```
@@ -353,18 +368,35 @@ User taps Watch / Cache / Download (or Share Intent / Paste URL)
 
 # Build debug APK
 ./gradlew :app:assembleDebug
+
+# Build signed release APK (requires KEYSTORE_PATH, STORE_PASSWORD, KEY_PASSWORD)
+./gradlew :app:assembleRelease
 ```
+
+### Automated Release APK (GitHub Actions)
+The included `.github/workflows/release_apk.yml` workflow builds a signed Release APK (`app-release.apk`) and SHA-256 checksum (compatible with the in-app updater).
+
+1. Generate a release keystore once locally with alias `upload` (keep it private; `*.jks` is gitignored):
+   ```bash
+   keytool -genkey -v -keystore my-upload-key.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+   ```
+2. Add these 3 secrets under **GitHub → Settings → Secrets and variables → Actions**:
+   - `KEYSTORE_BASE64` — Base64-encoded contents of `my-upload-key.jks`
+   - `STORE_PASSWORD` — Keystore password
+   - `KEY_PASSWORD` — Key password for alias `upload`
+3. Trigger manually from the **Actions** tab to download the APK artifact, or push a tag like `v1.3` to publish a GitHub Release with the APK and `.sha256` file attached.
 
 ### Android Manifest Permissions
 | Permission | Purpose |
 | :--- | :--- |
-| `INTERNET` | Stream playback, search, mirror failover, and downloads |
+| `INTERNET` | Stream playback, search, mirror failover, updates, and downloads |
 | `ACCESS_NETWORK_STATE` | Network type reporting in diagnostics (`Wi-Fi`, `Cellular`, etc.) |
 | `POST_NOTIFICATIONS` | Foreground media playback notifications (runtime prompt on Android 13+) |
+| `RECORD_AUDIO` | Microphone capture for **Smart Ear** *(only requested at runtime if re-enabled and used)* |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Background audio playback via `PlaybackService` |
 | `WAKE_LOCK` | Keep CPU awake during uninterrupted audio playback |
 
-No broad storage permissions (`READ_EXTERNAL_STORAGE`, `READ_MEDIA_*`) are requested—imports and exports use Android's **Storage Access Framework (SAF)** and **`MediaStore`**, and `usesCleartextTraffic` is explicitly `false`.
+No broad storage permissions (`READ_EXTERNAL_STORAGE`, `READ_MEDIA_*`) or `REQUEST_INSTALL_PACKAGES` are requested—imports, exports, and custom storage folders use Android's **Storage Access Framework (SAF)** and **`MediaStore`**, and `usesCleartextTraffic` is explicitly `false`.
 
 ---
 

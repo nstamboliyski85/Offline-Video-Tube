@@ -168,6 +168,7 @@ fun WatchScreen(
     onFindYtMusicForClip: (YouTubeFeedClip) -> Unit = {},
     onCacheYtMusicProposal: (String, YouTubeFeedClip) -> Unit = { _, _ -> },
     previouslyDownloadedIds: Set<String> = emptySet(),
+    onOpenSmartHear: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current

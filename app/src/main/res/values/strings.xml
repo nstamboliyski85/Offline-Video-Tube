@@ -8,4 +8,18 @@
     <string name="widget_prev_desc">Previous track</string>
     <string name="widget_play_pause_desc">Play or pause</string>
     <string name="widget_next_desc">Next track</string>
+    <string name="smart_hear_title">Smart Ear</string>
+    <string name="smart_hear_subtitle">Play a song, hum a melody, speak a search, or recite lyrics</string>
+    <string name="smart_hear_button_label">Smart Ear</string>
+    <string name="smart_hear_button_desc">Smart Ear: listen to a song, hum, or use voice search</string>
+    <string name="smart_hear_permission_needed">Microphone permission is needed to listen for songs or voice search. You can still type lyrics or describe the song below.</string>
+    <string name="smart_hear_grant_permission">Allow Microphone</string>
+    <string name="smart_hear_listen_start">Tap to listen</string>
+    <string name="smart_hear_listen_stop">Stop &amp; search</string>
+    <string name="smart_hear_analyzing">Listening &amp; identifying…</string>
+    <string name="smart_hear_try_again">Listen again</string>
+    <string name="smart_hear_lyrics_hint">Or type lyrics / describe the song</string>
+    <string name="smart_hear_lyrics_search">Find Song</string>
+    <string name="smart_hear_audio_action">Audio</string>
+    <string name="smart_hear_search_action">Search</string>
 </resources>
