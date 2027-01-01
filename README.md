@@ -1,6 +1,6 @@
 # Offline Video Tube
 
-**Offline Video Tube** (`v1.3`, `versionCode 4`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
+**Offline Video Tube** (`v1.4`, `versionCode 5`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
 
 Search and watch videos online across **All YouTube** or **YouTube Audio** (including optional WebView sign-in for session-gated content and automatic YouTube Music fallback proposals), paste or share links from other apps, batch-cache streams with automatic failover, convert videos to MP3 with ID3 tags, trim audio in the **MP3 Cutter Studio**, monitor space with a dual-ring **Storage Gauge & Breakdown Dashboard**, organize media across folders and multi-playlist collections, back up & relink permanent offline files without duplicates, update directly from GitHub Releases or local APKs, play offline videos in **Picture-in-Picture (PiP)** with touch gestures, and inspect detailed **Download & App Error Diagnostics**.
 
@@ -79,7 +79,7 @@ The app uses a **5-tab NavigationBar** on phones (automatically switching to a *
 - **Account Sign-In (optional):** Tap **Account Sign-In** in the quick-action bar to open the WebView sign-in dialog. Once it reports an active session, tap **Done**. Sign-in cookies are stored locally in WebView (excluded from cloud backup) and help unlock account-gated or age-restricted streams. Tap **Signed In → Sign Out** to clear them.
 - **Paste or Share External URLs:** Tap the top-bar **Link** button or use Android's **Share → Offline Video Tube** (`ACTION_SEND` `text/plain`) from any browser or app. Inspect the URL, then pick **Watch**, **Cache** (temporary stream cache), or **Download** (caches and exports to offline storage).
 - **Batch Caching:** Tap **Batch Cache**, select multiple clips (or **All**), optionally enable **Auto-save MP4** and/or **Auto-extract Audio**, then tap **Cache & Save Offline**. Up to **3 clips** download in parallel.
-- **Smart Ear *(currently hidden)*:** Source code for microphone-based AI audio, humming, lyric, and voice-search identification (powered by Firebase AI Logic) is kept in the repository for future use, but its search bar button is currently removed from the UI.
+- **Smart Ear:** Tap the ear icon beside the search bar to listen for up to **12 seconds** (songs playing nearby, humming, voice search, or spoken lyrics) or type lyrics/descriptions to get ranked YouTube & YouTube Music search suggestions powered by Firebase AI Logic.
 
 ---
 
@@ -188,7 +188,7 @@ Exact versions configured in `gradle/libs.versions.toml` and `app/build.gradle.k
 | **Serialization** | `kotlinx.serialization-json` | `1.8.0` |
 | **Images** | Coil Compose | `2.7.0` |
 | **Background Scheduling** | AndroidX WorkManager (`work-runtime-ktx`) | `2.10.1` |
-| **Firebase AI Logic *(Smart Ear, currently hidden)*** | Firebase BoM (`firebase-ai`, `firebase-appcheck-recaptcha`, `firebase-appcheck-debug`) | `35.1.0` |
+| **Firebase AI Logic *(Smart Ear)*** | Firebase BoM (`firebase-ai`, `firebase-appcheck-recaptcha`, `firebase-appcheck-debug`) | `35.1.0` |
 | **Core & Sharing** | AndroidX Core KTX, `FileProvider`, Storage Access Framework (SAF), `MediaStore`, PiP | `1.18.0` |
 | **Testing** | JUnit 4 (`4.13.2`), Robolectric (`4.16.1`), Coroutines Test (`1.10.2`), Compose UI Test, AndroidX Test Core/JUnit | See TOML |
 
@@ -236,8 +236,8 @@ app/src/main/java/com/example/
 │       ├── AppEqualizerManager.kt       # 5-band Equalizer, presets, BassBoost, Virtualizer, LoudnessEnhancer
 │       ├── AppUpdateManager.kt          # GitHub Releases updater, SHA-256 verification, local APK inspector
 │       ├── AppCheckInit.kt              # Firebase App Check setup (debug token & release reCAPTCHA)
-│       ├── SmartHearAudioRecorder.kt    # Compact AAC/M4A MediaRecorder wrapper (Smart Ear, button hidden)
-│       └── SmartHearRepository.kt       # Gemini AI audio/voice/lyric recognition via Firebase AI Logic (button hidden)
+│       ├── SmartHearAudioRecorder.kt    # Compact AAC/M4A MediaRecorder wrapper for Smart Ear
+│       └── SmartHearRepository.kt       # Gemini AI audio/voice/lyric recognition via Firebase AI Logic
 └── ui/
     ├── MainViewModel.kt         # Central state orchestrator for all tabs, player, jobs, and dialogs
     ├── screens/                 # WatchScreen, PlaylistsScreen, LibraryScreen, Mp3CutterScreen, CachedScreen
