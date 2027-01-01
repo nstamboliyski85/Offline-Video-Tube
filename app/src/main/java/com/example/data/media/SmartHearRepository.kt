@@ -150,7 +150,14 @@ class FirebaseSmartHearRepository : SmartHearRepository {
         hintText: String?
     ): Result<SmartHearResult> {
         if (audioBytes.isEmpty()) {
-            return Result.failure(IllegalArgumentException("No audio was captured. Hold the mic closer and try again."))
+            val msg = "No audio was captured. Hold the mic closer and try again."
+            AppErrorLogger.recordMessage(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear audio input empty",
+                message = msg,
+                contextDetails = "Mode: audio | MimeType: $mimeType | Bytes: 0"
+            )
+            return Result.failure(IllegalArgumentException(msg))
         }
         val cleanedHint = hintText?.trim().orEmpty()
         val prompt = content {
@@ -166,7 +173,8 @@ class FirebaseSmartHearRepository : SmartHearRepository {
                 }
             )
         }
-        return runStructuredQuery(prompt)
+        val contextSummary = "Mode: audio | MimeType: $mimeType | Bytes: ${audioBytes.size} | HasHint: ${cleanedHint.isNotBlank()}"
+        return runStructuredQuery(prompt, contextSummary)
     }
 
     override suspend fun identifyFromDescription(
@@ -174,19 +182,34 @@ class FirebaseSmartHearRepository : SmartHearRepository {
     ): Result<SmartHearResult> {
         val cleaned = description.trim()
         if (cleaned.isBlank()) {
-            return Result.failure(IllegalArgumentException("Enter lyrics or describe the song first."))
+            val msg = "Enter lyrics or describe the song first."
+            AppErrorLogger.recordMessage(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear description empty",
+                message = msg,
+                contextDetails = "Mode: description | Length: 0"
+            )
+            return Result.failure(IllegalArgumentException(msg))
         }
         val prompt = content {
             text(
                 "Identify likely songs or YouTube videos matching these lyrics, phrase, or description:\n\"$cleaned\"\nRespond with ranked YouTube search matches matching the JSON schema."
             )
         }
-        return runStructuredQuery(prompt)
+        val contextSummary = "Mode: description | Length: ${cleaned.length}"
+        return runStructuredQuery(prompt, contextSummary)
     }
 
-    private suspend fun runStructuredQuery(prompt: com.google.firebase.ai.type.Content): Result<SmartHearResult> {
+    private suspend fun runStructuredQuery(
+        prompt: com.google.firebase.ai.type.Content,
+        requestContext: String
+    ): Result<SmartHearResult> {
+        var lastModelName = PRIMARY_MODEL_NAME
         return try {
-            val jsonString = runWithFallback { model ->
+            val jsonString = runWithFallback(
+                onModelAttempt = { modelName -> lastModelName = modelName },
+                requestContext = requestContext
+            ) { model ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
@@ -194,20 +217,68 @@ class FirebaseSmartHearRepository : SmartHearRepository {
                 buffer.toString()
             }
             if (jsonString.isBlank()) {
-                return Result.failure(IllegalStateException("Smart Ear returned an empty response. Please try again."))
+                val msg = "Smart Ear returned an empty response. Please try again."
+                AppErrorLogger.recordMessage(
+                    category = AppErrorCategory.SMART_EAR,
+                    title = "Smart Ear empty AI response",
+                    message = msg,
+                    contextDetails = "Model: $lastModelName | $requestContext"
+                )
+                return Result.failure(IllegalStateException(msg))
             }
-            Result.success(parseSmartHearJson(jsonString))
+            val parsed = try {
+                parseSmartHearJson(jsonString)
+            } catch (parseErr: Exception) {
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.SMART_EAR,
+                    title = "Smart Ear JSON parse failed",
+                    error = parseErr,
+                    contextDetails = "Model: $lastModelName | $requestContext | RawSnippet: ${jsonString.take(400)}"
+                )
+                throw parseErr
+            }
+            Result.success(parsed)
         } catch (e: TimeoutCancellationException) {
             Log.e(SMART_HEAR_TAG, "Smart Ear timed out after fallback attempt", e)
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear request timed out",
+                error = e,
+                contextDetails = "Model: $lastModelName | PrimaryTimeoutMs: $PRIMARY_TIMEOUT_MS | FallbackTimeoutMs: $FALLBACK_TIMEOUT_MS | $requestContext"
+            )
             Result.failure(IllegalStateException("Smart Ear timed out. Check your connection and try again.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(SMART_HEAR_TAG, "Smart Ear Gemini request failed", e)
+            val causeChain = buildCauseChain(e)
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear AI request failed",
+                error = e,
+                contextDetails = "Model: $lastModelName | $requestContext | Causes: $causeChain"
+            )
             val friendlyMessage = e.localizedMessage?.takeIf { it.isNotBlank() }
                 ?: "Could not analyze audio right now. Please try again."
             Result.failure(IllegalStateException(friendlyMessage, e))
         }
+    }
+
+    private fun buildCauseChain(error: Throwable): String {
+        val parts = mutableListOf<String>()
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 4) {
+            val detail = current.message?.take(200).orEmpty()
+            parts += if (detail.isNotBlank()) {
+                "${current::class.java.simpleName}: $detail"
+            } else {
+                current::class.java.simpleName
+            }
+            current = current.cause
+            depth++
+        }
+        return parts.joinToString(" -> ")
     }
 
     private fun parseSmartHearJson(rawJson: String): SmartHearResult {
@@ -261,13 +332,23 @@ class FirebaseSmartHearRepository : SmartHearRepository {
     }
 
     private suspend fun <T> runWithFallback(
+        onModelAttempt: (String) -> Unit,
+        requestContext: String,
         block: suspend (GenerativeModel) -> T
     ): T {
         try {
+            onModelAttempt(PRIMARY_MODEL_NAME)
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(SMART_HEAR_TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear primary model timed out (falling back)",
+                error = e,
+                contextDetails = "PrimaryModel: $PRIMARY_MODEL_NAME | FallbackModel: $FALLBACK_MODEL_NAME | TimeoutMs: $PRIMARY_TIMEOUT_MS | $requestContext",
+                dedupeKey = "smart_ear_primary_timeout"
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -275,7 +356,20 @@ class FirebaseSmartHearRepository : SmartHearRepository {
                 throw e
             }
             Log.w(SMART_HEAR_TAG, "Primary model hit transient error; falling back", e)
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear primary model failover",
+                error = e,
+                contextDetails = "PrimaryModel: $PRIMARY_MODEL_NAME | FallbackModel: $FALLBACK_MODEL_NAME | $requestContext",
+                dedupeKey = "smart_ear_primary_failover"
+            )
         }
+        onModelAttempt(FALLBACK_MODEL_NAME)
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+    }
+
+    private companion object {
+        const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+        const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
     }
 }

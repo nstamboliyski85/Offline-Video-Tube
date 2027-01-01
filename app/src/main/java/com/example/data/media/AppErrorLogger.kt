@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.util.Log
 import com.example.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,17 +21,22 @@ import java.io.PrintWriter
 import java.io.StringWriter
 import java.util.UUID
 
-const val MAX_ERROR_LOG_ENTRIES = 50
+const val MAX_ERROR_LOG_ENTRIES = 100
 const val MAX_ERROR_STACK_TRACE_CHARS = 6000
 
 @Serializable
 enum class AppErrorCategory(val displayLabel: String) {
     CRASH("Crash"),
+    SMART_EAR("Smart Ear"),
     PLAYBACK("Playback"),
     DOWNLOAD("Download"),
     MUXING("Muxing"),
     AUDIO_EXPORT("Audio Export"),
+    MP3_CUTTER("MP3 Cutter"),
+    EQUALIZER("Equalizer"),
+    SEARCH("Search"),
     STORAGE("Storage"),
+    UPDATE("Update"),
     BACKUP("Backup"),
     GENERAL("General")
 }
@@ -272,6 +278,17 @@ object AppErrorLogger {
             contextDetails = contextDetails,
             timestampMs = System.currentTimeMillis()
         )
+        runCatching {
+            val summary = buildString {
+                append("[${category.displayLabel}] ${entry.title} — ${entry.message}")
+                val ctxDetail = entry.contextDetails?.takeIf { it.isNotBlank() }
+                if (ctxDetail != null) {
+                    append(" | ")
+                    append(ctxDetail.replace('\n', ' '))
+                }
+            }
+            Log.e("AppErrorLogger", summary)
+        }
         val snapshot: List<AppErrorLogEntry>
         synchronized(lock) {
             snapshot = appendErrorLogEntry(_entries.value, entry)

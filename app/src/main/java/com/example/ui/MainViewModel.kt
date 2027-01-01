@@ -1244,11 +1244,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     searchContinuationToken = result.continuationToken,
                     searchContinuationIsYtMusic = result.isYtMusic,
                     searchError = if (finalClips.isEmpty()) {
-                        if (audioOnly) {
+                        val errMsg = if (audioOnly) {
                             "No YouTube Music audio tracks found for \"$cleaned\". Try another title or artist."
                         } else {
                             "Song not available from YouTube. Try proposing a YouTube Music audio alternative for \"$cleaned\"."
                         }
+                        AppErrorLogger.recordMessage(
+                            category = AppErrorCategory.SEARCH,
+                            title = if (audioOnly) "YouTube Music search returned no results" else "YouTube search returned no results",
+                            message = errMsg,
+                            contextDetails = "Query: \"$cleaned\" | AudioOnly: $audioOnly",
+                            dedupeKey = "search_empty_${if (audioOnly) "audio" else "video"}"
+                        )
+                        errMsg
                     } else null
                 )
             }
@@ -1379,6 +1387,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _snackbarEvents.tryEmit(statusHint)
             } else {
+                AppErrorLogger.recordMessage(
+                    category = AppErrorCategory.SEARCH,
+                    title = "URL could not be resolved",
+                    message = "Input did not resolve to a supported video or audio URL.",
+                    contextDetails = "Input: ${url.take(300)}",
+                    dedupeKey = "url_resolve_failed"
+                )
                 _snackbarEvents.tryEmit("Enter a valid video or audio link (Vimeo, Dailymotion, Streamable, Archive.org, MP4/MP3, YouTube, or web URL)")
             }
         }
@@ -1435,6 +1450,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         errorMessage = null
                     )
                 } else {
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.SEARCH,
+                        title = "External URL preview resolve failed",
+                        message = "Could not recognize a valid URL.",
+                        contextDetails = "Input: ${raw.take(300)}",
+                        dedupeKey = "external_url_preview_failed"
+                    )
                     it.copy(
                         isResolving = false,
                         resolvedClip = null,
@@ -2466,7 +2488,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     resolvedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                                     _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube: \"${clip.title}\"")
                                 }
-                                .onFailure { _snackbarEvents.tryEmit("Export to Music folder failed: ${it.localizedMessage}") }
+                                .onFailure {
+                                    AppErrorLogger.recordError(
+                                        category = AppErrorCategory.STORAGE,
+                                        title = "Save to Music folder failed",
+                                        error = it,
+                                        contextDetails = "Clip: ${clip.title} (${clip.id}) | File: ${outFile.absolutePath}"
+                                    )
+                                    _snackbarEvents.tryEmit("Export to Music folder failed: ${it.localizedMessage}")
+                                }
                         } else {
                             MediaExportHelper.exportVideoToDeviceMovies(
                                 context = context,
@@ -2479,7 +2509,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     resolvedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                                     _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube: \"${clip.title}\"")
                                 }
-                                .onFailure { _snackbarEvents.tryEmit("Export to Movies folder failed: ${it.localizedMessage}") }
+                                .onFailure {
+                                    AppErrorLogger.recordError(
+                                        category = AppErrorCategory.STORAGE,
+                                        title = "Save to Movies folder failed",
+                                        error = it,
+                                        contextDetails = "Clip: ${clip.title} (${clip.id}) | File: ${outFile.absolutePath}"
+                                    )
+                                    _snackbarEvents.tryEmit("Export to Movies folder failed: ${it.localizedMessage}")
+                                }
                         }
                     }
                     StorageDestination.DEVICE_DOWNLOADS -> {
@@ -2493,7 +2531,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 resolvedLocationLabel = "Downloads/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                                 _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube: \"${clip.title}\"")
                             }
-                            .onFailure { _snackbarEvents.tryEmit("Export to Downloads failed: ${it.localizedMessage}") }
+                            .onFailure {
+                                AppErrorLogger.recordError(
+                                    category = AppErrorCategory.STORAGE,
+                                    title = "Save to Downloads folder failed",
+                                    error = it,
+                                    contextDetails = "Clip: ${clip.title} (${clip.id}) | AudioOnly: $isAudioOnly | File: ${outFile.absolutePath}"
+                                )
+                                _snackbarEvents.tryEmit("Export to Downloads failed: ${it.localizedMessage}")
+                            }
                     }
                     StorageDestination.CUSTOM_PICKER -> {
                         val savedTreeUriStr = userSettings.value.customStorageTreeUri?.takeIf { it.isNotBlank() }
@@ -2504,7 +2550,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     resolvedLocationLabel = "Custom Location ($pickedName)"
                                     _snackbarEvents.tryEmit("Saved to selected custom location: \"${clip.title}\"")
                                 }
-                                .onFailure { _snackbarEvents.tryEmit("Saving to custom location failed: ${it.localizedMessage}") }
+                                .onFailure {
+                                    AppErrorLogger.recordError(
+                                        category = AppErrorCategory.STORAGE,
+                                        title = "Save to custom URI failed",
+                                        error = it,
+                                        contextDetails = "Clip: ${clip.title} (${clip.id}) | Uri: $customUri"
+                                    )
+                                    _snackbarEvents.tryEmit("Saving to custom location failed: ${it.localizedMessage}")
+                                }
                         } else if (savedTreeUriStr != null) {
                             val treeUri = Uri.parse(savedTreeUriStr)
                             val folderLabel = userSettings.value.customStorageFolderLabel?.takeIf { it.isNotBlank() }
@@ -2521,6 +2575,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     _snackbarEvents.tryEmit("Saved to $folderLabel: \"${clip.title}\"")
                                 }
                                 .onFailure {
+                                    AppErrorLogger.recordError(
+                                        category = AppErrorCategory.STORAGE,
+                                        title = "Save to custom folder failed",
+                                        error = it,
+                                        contextDetails = "Clip: ${clip.title} (${clip.id}) | Folder: $folderLabel | TreeUri: $savedTreeUriStr"
+                                    )
                                     _snackbarEvents.tryEmit("Saved in app storage; export to $folderLabel failed: ${it.localizedMessage}")
                                 }
                         } else {
@@ -2821,6 +2881,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarEvents.tryEmit("Saved audio to Music/OfflineVideoTube")
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.STORAGE,
+                        title = "Export audio to Music failed",
+                        error = err,
+                        contextDetails = "Item: ${item.title} (${item.id}) | Path: $audioPath"
+                    )
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
                 }
         }
@@ -2842,6 +2908,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarEvents.tryEmit("Saved video to Movies/OfflineVideoTube")
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.STORAGE,
+                        title = "Export video to Movies failed",
+                        error = err,
+                        contextDetails = "Item: ${item.title} (${item.id}) | Path: $videoPath"
+                    )
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
                 }
         }
@@ -2858,6 +2930,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarEvents.tryEmit("Saved to Downloads/OfflineVideoTube")
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.STORAGE,
+                        title = "Export media to Downloads failed",
+                        error = err,
+                        contextDetails = "Item: ${item.title} (${item.id}) | IsAudio: $isAudio | Path: $path"
+                    )
                     _snackbarEvents.tryEmit("Export failed: ${err.localizedMessage}")
                 }
         }
@@ -2877,6 +2955,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             title = item.title,
             isAudio = audioOnly
         ).onFailure { err ->
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.STORAGE,
+                title = "Share offline media failed",
+                error = err,
+                contextDetails = "Item: ${item.title} (${item.id}) | AudioOnly: $audioOnly | Path: $path"
+            )
             _snackbarEvents.tryEmit("Share failed: ${err.localizedMessage}")
         }
     }
@@ -2888,6 +2972,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarEvents.tryEmit("Imported \"${imported.title}\" to offline library")
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.STORAGE,
+                        title = "Local media import failed",
+                        error = err,
+                        contextDetails = "Uri: $uri"
+                    )
                     _snackbarEvents.tryEmit("Import failed: ${err.localizedMessage}")
                 }
         }
@@ -2905,7 +2995,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             uris.forEach { uri ->
                 runCatching { repository.importLocalMediaUri(uri) }
                     .onSuccess { importedCount++ }
-                    .onFailure { failedCount++ }
+                    .onFailure { err ->
+                        failedCount++
+                        AppErrorLogger.recordError(
+                            category = AppErrorCategory.STORAGE,
+                            title = "Batch local media import item failed",
+                            error = err,
+                            contextDetails = "Uri: $uri | BatchSize: ${uris.size}"
+                        )
+                    }
             }
             val msg = buildString {
                 append("Imported $importedCount device file${if (importedCount == 1) "" else "s"} to Library")
@@ -2993,6 +3091,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _snackbarEvents.tryEmit(message)
             }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.STORAGE,
+                    title = "Device folder scan failed",
+                    error = err,
+                    contextDetails = "TreeUri: ${treeUri ?: "public_folders"}"
+                )
                 _snackbarEvents.tryEmit("Folder scan failed: ${err.localizedMessage}")
             }
             _isScanningDeviceFolders.value = false
@@ -3459,6 +3563,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     is AudioExtractionResult.Failure -> {
+                        AppErrorLogger.recordMessage(
+                            category = AppErrorCategory.MP3_CUTTER,
+                            title = "MP3 Cutter preparation conversion failed",
+                            message = res.reason,
+                            contextDetails = "Item: ${latest.title} (${latest.id}) | Source: ${sourceForConvert.absolutePath} | Bitrate: ${bitrate}kbps"
+                        )
                         _mp3CutterState.update {
                             it.copy(
                                 isPreparingMp3 = false,
@@ -3507,6 +3617,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectMediaForMp3Cutter(imported)
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.MP3_CUTTER,
+                        title = "MP3 Cutter local import failed",
+                        error = err,
+                        contextDetails = "Uri: $uri"
+                    )
                     _snackbarEvents.tryEmit("Import failed: ${err.localizedMessage}")
                 }
         }
@@ -3567,6 +3683,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _snackbarEvents.tryEmit("Updated ID3 tags for \"$cleanTitle\"")
             }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.MP3_CUTTER,
+                    title = "ID3 tag update failed",
+                    error = err,
+                    contextDetails = "ItemId: $itemId | Path: $mp3FilePath | Title: $cleanTitle"
+                )
                 _mp3CutterState.update { it.copy(isSavingTags = false) }
                 _snackbarEvents.tryEmit("Failed to update ID3 tags: ${err.localizedMessage}")
             }
@@ -3604,6 +3726,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _snackbarEvents.tryEmit("Saved ${toneType.label.lowercase()}: $pathLabel")
             }.onFailure { err ->
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.MP3_CUTTER,
+                    title = "System tone export failed",
+                    error = err,
+                    contextDetails = "ToneType: ${toneType.label} | Title: $cleanTitle | Path: $path"
+                )
                 _mp3CutterState.update { it.copy(isExportingTone = false) }
                 _snackbarEvents.tryEmit("Could not save ${toneType.label.lowercase()}: ${err.localizedMessage}")
             }
@@ -3666,6 +3794,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             ) {
                 is Mp3CutResult.Failure -> {
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.MP3_CUTTER,
+                        title = "MP3 cut failed",
+                        message = cutRes.reason,
+                        contextDetails = "Title: $cleanTitle | Range: ${startMs}ms-${endMs}ms | Source: $sourceMp3Path | Destination: $destination"
+                    )
                     _mp3CutterState.update {
                         it.copy(
                             isCutting = false,
@@ -3690,6 +3824,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ).onSuccess { (_, pathLabel) ->
                                 savedLabel = pathLabel
                             }.onFailure { err ->
+                                AppErrorLogger.recordError(
+                                    category = AppErrorCategory.MP3_CUTTER,
+                                    title = "Cut MP3 export to Music failed",
+                                    error = err,
+                                    contextDetails = "Title: $cleanTitle | Path: ${cutRes.outputPath}"
+                                )
                                 _snackbarEvents.tryEmit("Saved in App mp3Cut; Music export notice: ${err.localizedMessage}")
                             }
                         }
@@ -3702,6 +3842,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ).onSuccess { (_, pathLabel) ->
                                 savedLabel = pathLabel
                             }.onFailure { err ->
+                                AppErrorLogger.recordError(
+                                    category = AppErrorCategory.MP3_CUTTER,
+                                    title = "Cut MP3 export to Downloads failed",
+                                    error = err,
+                                    contextDetails = "Title: $cleanTitle | Path: ${cutRes.outputPath}"
+                                )
                                 _snackbarEvents.tryEmit("Saved in App mp3Cut; Downloads export notice: ${err.localizedMessage}")
                             }
                         }
@@ -3719,6 +3865,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 savedLabel = pathLabel
                                 savedTone = SystemToneType.RINGTONE
                             }.onFailure { err ->
+                                AppErrorLogger.recordError(
+                                    category = AppErrorCategory.MP3_CUTTER,
+                                    title = "Cut MP3 export to Ringtones failed",
+                                    error = err,
+                                    contextDetails = "Title: $cleanTitle | Path: ${cutRes.outputPath}"
+                                )
                                 _snackbarEvents.tryEmit("Saved in App mp3Cut; Ringtone export notice: ${err.localizedMessage}")
                             }
                         }
@@ -3733,6 +3885,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 savedLabel = pathLabel
                                 savedTone = SystemToneType.ALARM
                             }.onFailure { err ->
+                                AppErrorLogger.recordError(
+                                    category = AppErrorCategory.MP3_CUTTER,
+                                    title = "Cut MP3 export to Alarms failed",
+                                    error = err,
+                                    contextDetails = "Title: $cleanTitle | Path: ${cutRes.outputPath}"
+                                )
                                 _snackbarEvents.tryEmit("Saved in App mp3Cut; Alarm export notice: ${err.localizedMessage}")
                             }
                         }
@@ -3744,6 +3902,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         savedLabel = "Custom Location ($picked)"
                                     }
                                     .onFailure { err ->
+                                        AppErrorLogger.recordError(
+                                            category = AppErrorCategory.MP3_CUTTER,
+                                            title = "Cut MP3 export to custom URI failed",
+                                            error = err,
+                                            contextDetails = "Title: $cleanTitle | Uri: $customTargetUri"
+                                        )
                                         _snackbarEvents.tryEmit("Custom save notice: ${err.localizedMessage}")
                                     }
                             }
@@ -3961,6 +4125,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val onlineCount = results.count { it.isOnline }
                 _snackbarEvents.tryEmit("Mirror check done: $onlineCount/${results.size} online")
             } catch (e: Exception) {
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.SEARCH,
+                    title = "Mirror health check failed",
+                    error = e,
+                    dedupeKey = "mirror_health_check_failed"
+                )
                 _snackbarEvents.tryEmit("Mirror check failed: ${e.message ?: "unknown error"}")
             } finally {
                 _isProbingMirrors.value = false
@@ -4512,6 +4682,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.UPDATE,
+                        title = "GitHub release update check failed",
+                        error = err,
+                        contextDetails = "Repo: $normalized | CurrentVersion: ${BuildConfig.VERSION_NAME}"
+                    )
                     _appUpdateState.value = AppUpdateState.Error(
                         message = err.localizedMessage ?: "Failed to check GitHub Releases",
                         releaseUrl = "https://github.com/$normalized/releases"
@@ -4560,6 +4736,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     digestVerified = digestVerified
                 )
                 val msg = if (digestVerified == false) {
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.UPDATE,
+                        title = "Update APK SHA-256 mismatch",
+                        message = "Downloaded APK SHA-256 did not match GitHub release metadata.",
+                        contextDetails = "Tag: ${release.tagName} | File: ${release.apkName} | ExpectedSha256: ${release.apkSha256}"
+                    )
                     "Warning: APK SHA-256 did not match GitHub release metadata"
                 } else {
                     "Update APK downloaded and saved to Downloads/OfflineVideoTube"
@@ -4570,6 +4752,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _appUpdateState.value = AppUpdateState.Idle
                     return@onFailure
                 }
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.UPDATE,
+                    title = "Update APK download failed",
+                    error = err,
+                    contextDetails = "Tag: ${release.tagName} | Url: ${release.apkDownloadUrl} | File: ${release.apkName}"
+                )
                 _appUpdateState.value = AppUpdateState.Error(
                     message = err.localizedMessage ?: "APK download failed",
                     releaseUrl = release.htmlUrl
@@ -4635,6 +4823,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _snackbarEvents.tryEmit(verdict)
                 }
                 .onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.UPDATE,
+                        title = "APK import from device storage failed",
+                        error = err,
+                        contextDetails = "Uri: $uri | DisplayName: ${displayName ?: "unknown"}"
+                    )
                     _appUpdateState.value = AppUpdateState.Error(
                         err.localizedMessage ?: "Failed to read selected APK file"
                     )
@@ -4646,6 +4840,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val appContext = getApplication<Application>()
         val file = File(apkFilePath)
         if (!file.exists() || file.length() <= 0L) {
+            AppErrorLogger.recordMessage(
+                category = AppErrorCategory.UPDATE,
+                title = "APK file missing before install",
+                message = "Selected APK file does not exist or is empty.",
+                contextDetails = "File: ${file.absolutePath}"
+            )
             _snackbarEvents.tryEmit("APK file is missing. Download or pick it again.")
             return
         }
@@ -4654,7 +4854,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appContext.startActivity(intent)
         }.onFailure { err ->
             AppErrorLogger.recordError(
-                category = AppErrorCategory.GENERAL,
+                category = AppErrorCategory.UPDATE,
                 title = "APK installer handoff failed",
                 error = err,
                 contextDetails = "File: ${file.absolutePath}"

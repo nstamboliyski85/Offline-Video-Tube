@@ -66,6 +66,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Audiofx EQ not supported on this session: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "Equalizer AudioFX attach failed",
+                error = e,
+                contextDetails = "AudioSessionId: $sessionId | Enabled: $enabled",
+                dedupeKey = "eq_attach_session"
+            )
         }
         try {
             loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
@@ -74,6 +81,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "LoudnessEnhancer not supported on this session: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "LoudnessEnhancer attach failed",
+                error = e,
+                contextDetails = "AudioSessionId: $sessionId | Normalized: $loudnessNormalized",
+                dedupeKey = "eq_loudness_attach"
+            )
         }
     }
 
@@ -95,6 +109,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error updating equalizer: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "Equalizer settings update failed",
+                error = e,
+                contextDetails = "AudioSessionId: $currentSessionId | Enabled: $enabled",
+                dedupeKey = "eq_update_settings"
+            )
         }
         try {
             loudnessEnhancer?.let { enhancer ->
@@ -103,6 +124,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error updating loudness enhancer: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "LoudnessEnhancer update failed",
+                error = e,
+                contextDetails = "AudioSessionId: $currentSessionId | Normalized: $loudnessNormalized",
+                dedupeKey = "eq_loudness_update"
+            )
         }
     }
 
@@ -118,6 +146,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error applying bands: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "Equalizer band apply failed",
+                error = e,
+                contextDetails = "AudioSessionId: $currentSessionId | Bands: $bands",
+                dedupeKey = "eq_apply_bands"
+            )
         }
     }
 
@@ -130,6 +165,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error applying bass boost: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "BassBoost apply failed",
+                error = e,
+                contextDetails = "AudioSessionId: $currentSessionId | Strength: $strength",
+                dedupeKey = "eq_apply_bass_boost"
+            )
         }
     }
 
@@ -142,6 +184,13 @@ class AppEqualizerManager {
             }
         } catch (e: Exception) {
             Log.w("AppEqualizerManager", "Error applying virtualizer: ${e.message}")
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.EQUALIZER,
+                title = "Virtualizer apply failed",
+                error = e,
+                contextDetails = "AudioSessionId: $currentSessionId | Strength: $strength",
+                dedupeKey = "eq_apply_virtualizer"
+            )
         }
     }
 

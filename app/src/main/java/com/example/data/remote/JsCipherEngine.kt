@@ -9,6 +9,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.data.media.AppErrorCategory
+import com.example.data.media.AppErrorLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -187,6 +189,12 @@ object JsCipherEngine {
             }
         }.onFailure { err ->
             lastDiagStatus = "webview_init_err=${err::class.java.simpleName}"
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.DOWNLOAD,
+                title = "Cipher WebView init failed",
+                error = err,
+                dedupeKey = "cipher_webview_init_failed"
+            )
         }.getOrNull()
     }
 
@@ -1327,6 +1335,12 @@ object JsCipherEngine {
                     )
                 }.onFailure { err ->
                     lastDiagStatus = "loadDataErr=${err::class.java.simpleName}"
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.DOWNLOAD,
+                        title = "Cipher WebView loadData failed",
+                        error = err,
+                        dedupeKey = "cipher_webview_load_failed"
+                    )
                     latch.countDown()
                 }
             }
@@ -1605,6 +1619,12 @@ object JsCipherEngine {
                 }
             }.onFailure { err ->
                 resultRef.set(EvalResult(EvalStatus.DISPATCH_ERROR, null, err::class.java.simpleName))
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.DOWNLOAD,
+                    title = "Cipher WebView JS eval dispatch failed",
+                    error = err,
+                    dedupeKey = "cipher_webview_eval_failed"
+                )
                 latch.countDown()
             }
         }

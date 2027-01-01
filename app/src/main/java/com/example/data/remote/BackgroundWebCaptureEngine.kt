@@ -19,6 +19,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.data.media.AppCache
+import com.example.data.media.AppErrorCategory
+import com.example.data.media.AppErrorLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -538,8 +540,15 @@ object BackgroundWebCaptureEngine {
                             .take(220)
                         probeDone.complete(cleaned)
                     }
-                }.onFailure {
-                    probeDone.complete("probe-err:${it::class.java.simpleName}")
+                }.onFailure { err ->
+                    AppErrorLogger.recordError(
+                        category = AppErrorCategory.DOWNLOAD,
+                        title = "Background WebView probe failed",
+                        error = err,
+                        contextDetails = "Phase: $phaseTag",
+                        dedupeKey = "bg_webview_probe_failed"
+                    )
+                    probeDone.complete("probe-err:${err::class.java.simpleName}")
                 }
             }
             val summary = withTimeoutOrNull(1200L) { probeDone.await() }.orEmpty()

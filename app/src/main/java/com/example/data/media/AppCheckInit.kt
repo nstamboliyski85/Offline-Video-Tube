@@ -42,6 +42,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
                 Log.w(TAG, "No debug token found in Intent extra.")
+                AppErrorLogger.recordMessage(
+                    category = AppErrorCategory.SMART_EAR,
+                    title = "App Check debug token missing",
+                    message = "No FIREBASE_APPCHECK_DEBUG_TOKEN found in launch Intent (debug build).",
+                    contextDetails = "Build: DEBUG | Package: ${context.packageName}",
+                    dedupeKey = "app_check_debug_token_missing"
+                )
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
@@ -63,12 +70,33 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.SMART_EAR,
+                        title = "App Check reCAPTCHA key blank",
+                        message = "recaptcha_site_key resource string is blank in release build.",
+                        contextDetails = "Build: RELEASE | Package: ${context.packageName}",
+                        dedupeKey = "app_check_recaptcha_blank"
+                    )
                 }
             } else {
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                AppErrorLogger.recordMessage(
+                    category = AppErrorCategory.SMART_EAR,
+                    title = "App Check reCAPTCHA key missing",
+                    message = "recaptcha_site_key string resource was not found in package.",
+                    contextDetails = "Build: RELEASE | Package: ${context.packageName}",
+                    dedupeKey = "app_check_recaptcha_missing"
+                )
             }
         }
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+        AppErrorLogger.recordError(
+            category = AppErrorCategory.SMART_EAR,
+            title = "Firebase App Check initialization failed",
+            error = e,
+            contextDetails = "Build: ${if (BuildConfig.DEBUG) "DEBUG" else "RELEASE"} | Package: ${context.packageName}",
+            dedupeKey = "app_check_init"
+        )
     }
 }

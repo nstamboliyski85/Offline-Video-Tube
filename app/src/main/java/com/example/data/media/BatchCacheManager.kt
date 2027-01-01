@@ -1884,6 +1884,12 @@ class BatchCacheManager(
                             savedLocationLabel = "Music/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                         }
                         .onFailure { err ->
+                            AppErrorLogger.recordError(
+                                category = AppErrorCategory.STORAGE,
+                                title = "Auto-export to Music folder failed",
+                                error = err,
+                                contextDetails = "Clip: ${clip.title} (${clip.id}) | File: ${outFile.absolutePath}"
+                            )
                             onNotify("Saved in app storage; Music export failed: ${err.localizedMessage}")
                         }
                 } else {
@@ -1898,6 +1904,12 @@ class BatchCacheManager(
                             savedLocationLabel = "Movies/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                         }
                         .onFailure { err ->
+                            AppErrorLogger.recordError(
+                                category = AppErrorCategory.STORAGE,
+                                title = "Auto-export to Movies folder failed",
+                                error = err,
+                                contextDetails = "Clip: ${clip.title} (${clip.id}) | File: ${outFile.absolutePath}"
+                            )
                             onNotify("Saved in app storage; Movies export failed: ${err.localizedMessage}")
                         }
                 }
@@ -1913,6 +1925,12 @@ class BatchCacheManager(
                         savedLocationLabel = "Downloads/OfflineVideoTube/${outFile.nameWithoutExtension}.${outFile.extension}"
                     }
                     .onFailure { err ->
+                        AppErrorLogger.recordError(
+                            category = AppErrorCategory.STORAGE,
+                            title = "Auto-export to Downloads folder failed",
+                            error = err,
+                            contextDetails = "Clip: ${clip.title} (${clip.id}) | AudioOnly: $isAudioOnly | File: ${outFile.absolutePath}"
+                        )
                         onNotify("Saved in app storage; Downloads export failed: ${err.localizedMessage}")
                     }
             }
@@ -1932,6 +1950,12 @@ class BatchCacheManager(
                         }
                         .onFailure { err ->
                             val label = getCustomStorageFolderLabel().orEmpty().ifBlank { "custom folder" }
+                            AppErrorLogger.recordError(
+                                category = AppErrorCategory.STORAGE,
+                                title = "Auto-export to custom folder failed",
+                                error = err,
+                                contextDetails = "Clip: ${clip.title} (${clip.id}) | Folder: $label | TreeUri: $customTreeUriStr"
+                            )
                             onNotify("Saved in app storage; export to $label failed: ${err.localizedMessage}")
                         }
                 }

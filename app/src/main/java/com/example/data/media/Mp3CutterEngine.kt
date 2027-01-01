@@ -516,6 +516,12 @@ class Mp3CutterEngine(private val context: Context) {
             if (tempFile.exists()) tempFile.delete()
             if (outputFile.exists()) outputFile.delete()
             if (e is kotlinx.coroutines.CancellationException) throw e
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.MP3_CUTTER,
+                title = "MP3 Cutter engine exception",
+                error = e,
+                contextDetails = "Input: $inputAudioPath | Range: ${startMs}ms-${endMs}ms | Bitrate: ${bitrateKbps}kbps"
+            )
             Mp3CutResult.Failure(e.localizedMessage ?: "MP3 cutting failed")
         } finally {
             runCatching { encoder?.close() }

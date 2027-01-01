@@ -58,6 +58,12 @@ class SmartHearAudioRecorder(private val context: Context) {
             runCatching { mediaRecorder.release() }
             runCatching { file.delete() }
             Log.e(TAG, "Failed to start Smart Hear recorder", e)
+            AppErrorLogger.recordError(
+                category = AppErrorCategory.SMART_EAR,
+                title = "Smart Ear microphone start failed",
+                error = e,
+                contextDetails = "Output: ${file.name} | API: ${Build.VERSION.SDK_INT}"
+            )
             throw e
         }
     }
@@ -92,7 +98,16 @@ class SmartHearAudioRecorder(private val context: Context) {
 
             if (active != null) {
                 runCatching { active.stop() }
-                    .onFailure { Log.w(TAG, "MediaRecorder stop warning", it) }
+                    .onFailure {
+                        Log.w(TAG, "MediaRecorder stop warning", it)
+                        AppErrorLogger.recordError(
+                            category = AppErrorCategory.SMART_EAR,
+                            title = "Smart Ear recorder stop warning",
+                            error = it,
+                            contextDetails = "ElapsedMs: $elapsedMs | FileExists: ${capturedFile?.exists() == true} | SizeBytes: ${capturedFile?.length() ?: 0L}",
+                            dedupeKey = "smart_ear_recorder_stop_warning"
+                        )
+                    }
                 runCatching { active.reset() }
                 runCatching { active.release() }
             }
@@ -103,9 +118,24 @@ class SmartHearAudioRecorder(private val context: Context) {
                 ?: error("No active recording found.")
             try {
                 if (!file.exists() || file.length() < MIN_VALID_AUDIO_BYTES) {
+                    val exists = file.exists()
+                    val size = if (exists) file.length() else 0L
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.SMART_EAR,
+                        title = "Smart Ear recording too short or silent",
+                        message = "Captured audio file did not meet minimum size threshold ($size bytes).",
+                        contextDetails = "ElapsedMs: $elapsedMs | Exists: $exists | SizeBytes: $size | MinRequired: $MIN_VALID_AUDIO_BYTES"
+                    )
                     error("The clip was too short or silent. Hold the mic closer and try again.")
                 }
                 if (file.length() > MAX_INLINE_AUDIO_BYTES) {
+                    val size = file.length()
+                    AppErrorLogger.recordMessage(
+                        category = AppErrorCategory.SMART_EAR,
+                        title = "Smart Ear recording too large",
+                        message = "Captured audio clip exceeded max inline size ($size bytes).",
+                        contextDetails = "ElapsedMs: $elapsedMs | SizeBytes: $size | MaxAllowed: $MAX_INLINE_AUDIO_BYTES"
+                    )
                     error("Recorded audio clip is too large to analyze.")
                 }
                 RecordedSmartHearAudio(
@@ -115,6 +145,15 @@ class SmartHearAudioRecorder(private val context: Context) {
                 )
             } finally {
                 runCatching { file.delete() }
+            }
+        }.onFailure { err ->
+            if (capturedFile == null) {
+                AppErrorLogger.recordError(
+                    category = AppErrorCategory.SMART_EAR,
+                    title = "Smart Ear recording read failed",
+                    error = err,
+                    contextDetails = "ElapsedMs: $elapsedMs | Reason: No active recording file"
+                )
             }
         }
     }

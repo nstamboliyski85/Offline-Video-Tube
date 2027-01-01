@@ -178,9 +178,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppErrorLogger.init(applicationContext)
         // Configure Firebase App Check with launch intent before any UI, ViewModels, or Firebase calls.
         configureAppCheck(this, intent)
-        AppErrorLogger.init(applicationContext)
         enableEdgeToEdge()
         handleIncomingShareIntent(intent)
         requestNotificationPermissionIfNeeded()

@@ -1,6 +1,6 @@
 # Offline Video Tube
 
-**Offline Video Tube** (`v1.4`, `versionCode 5`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
+**Offline Video Tube** (`v1.2.1`, `versionCode 6`) is an Android offline video and audio player, resilient stream cacher, MP3 converter/trimmer, ringtone studio, and playlist organizer built with **Kotlin**, **Jetpack Compose**, and **Material Design 3**.
 
 Search and watch videos online across **All YouTube** or **YouTube Audio** (including optional WebView sign-in for session-gated content and automatic YouTube Music fallback proposals), paste or share links from other apps, batch-cache streams with automatic failover, convert videos to MP3 with ID3 tags, trim audio in the **MP3 Cutter Studio**, monitor space with a dual-ring **Storage Gauge & Breakdown Dashboard**, organize media across folders and multi-playlist collections, back up & relink permanent offline files without duplicates, update directly from GitHub Releases or local APKs, play offline videos in **Picture-in-Picture (PiP)** with touch gestures, and inspect detailed **Download & App Error Diagnostics**.
 
